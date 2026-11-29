@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "trug"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2649,11 +2649,11 @@ dependencies = [
 
 [[package]]
 name = "trug-include"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "trug-manual"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "musli",
  "pulldown-cmark",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "trug-module"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "musli",
 ]
