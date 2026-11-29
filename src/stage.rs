@@ -1,0 +1,457 @@
+//! What build steps produce, as data, and [`stage`], which writes it into staging and holds
+//! every check of one step's files against another's.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::build::{Assets, Error, Output, OutputKind, copy_dir};
+use crate::modules::step::ModuleRun;
+
+/// A build step whose outputs go into staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StepId {
+    Hooks,
+    Style(usize),
+    Module(usize),
+    Static(usize),
+    WasmOpt,
+    Output,
+}
+
+impl StepId {
+    /// Where its files go in [`stage`]'s order.
+    fn rank(self) -> u8 {
+        match self {
+            StepId::Hooks => 0,
+            StepId::Style(_) => 1,
+            StepId::Module(_) => 2,
+            StepId::WasmOpt => 3,
+            StepId::Static(_) => 4,
+            StepId::Output => 5,
+        }
+    }
+}
+
+/// The contents of one output.
+#[derive(Clone, Debug)]
+pub(crate) enum Blob {
+    Bytes(Arc<[u8]>),
+    /// A file or directory in an immutable, content-keyed cache: the wasm-bindgen output.
+    Cached(PathBuf),
+    /// A copy-file, copy-dir or icon source, copied again when staged.
+    Source(PathBuf),
+    /// Already in staging, written there by a hook; never reported.
+    Staged,
+}
+
+/// One file or directory a step puts in dist.
+#[derive(Clone, Debug)]
+pub(crate) struct File {
+    /// Relative to dist.
+    pub path: PathBuf,
+    pub blob: Blob,
+    /// For a directory, the count in [`OutputKind::Assets`] is filled in when it is staged.
+    pub kind: OutputKind,
+}
+
+/// A value a step hands to later steps or the report.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Value {
+    #[default]
+    None,
+    Module(ModuleRun),
+    Assets(Assets),
+}
+
+/// What a step produced: enough to assemble staging without running it again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Outputs {
+    pub files: Vec<File>,
+    /// The replacement tag of each directive, by its index in the document.
+    pub links: Vec<(usize, String)>,
+    pub value: Value,
+}
+
+impl Outputs {
+    pub fn file(mut self, path: impl Into<PathBuf>, blob: Blob, kind: OutputKind) -> Self {
+        self.files.push(File {
+            path: path.into(),
+            blob,
+            kind,
+        });
+        self
+    }
+
+    /// Over the files, links and value: two outputs with the same hash stage the same dist,
+    /// as long as the sources and caches they point at are unchanged.
+    // Read by the early cutoff of the pipeline's next phase.
+    #[allow(dead_code)]
+    pub fn hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for file in &self.files {
+            hasher.update(file.path.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            hasher.update(format!("{:?}", file.kind));
+            match &file.blob {
+                Blob::Bytes(bytes) => {
+                    hasher.update(b"b");
+                    hasher.update(Sha256::digest(bytes));
+                }
+                Blob::Cached(path) | Blob::Source(path) => {
+                    hasher.update(b"p");
+                    hasher.update(path.as_os_str().as_encoded_bytes());
+                }
+                Blob::Staged => hasher.update(b"s"),
+            }
+            hasher.update([0]);
+        }
+        for (at, link) in &self.links {
+            hasher.update(at.to_le_bytes());
+            hasher.update(link);
+            hasher.update([0]);
+        }
+        // Debug output is stable within one binary, which is all in-memory records need.
+        hasher.update(format!("{:?}", self.value));
+        hasher.finalize().into()
+    }
+}
+
+/// Writes every step's files into `staging`, failing before writing anything when two of them
+/// collide. Hook files come first, then styles, modules, the wasm-bindgen files, statics and
+/// the html, each kind in the order given:
+///
+/// - a module writing where an earlier step already wrote, or where another module writes;
+/// - a step after the modules writing over a module's file;
+/// - a copy-file link writing `index.html`, which the output step writes.
+///
+/// A path collides with another when either is the other or a directory above it. Any other
+/// overlap is written over in order. Returns what was written, for the report.
+pub(crate) fn stage(steps: &[(StepId, &Outputs)], staging: &Path) -> Result<Vec<Output>, Error> {
+    let mut steps = steps.to_vec();
+    steps.sort_by_key(|(id, _)| id.rank());
+    check(&steps)?;
+    let mut out = Vec::new();
+    for (_, outputs) in &steps {
+        for file in &outputs.files {
+            if let Some(output) = write(file, staging)? {
+                out.push(output);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check(steps: &[(StepId, &Outputs)]) -> Result<(), Error> {
+    let mut written: Vec<(&Path, StepId, &Outputs)> = Vec::new();
+    for &(id, outputs) in steps {
+        for file in &outputs.files {
+            let path = file.path.as_path();
+            if let StepId::Static(_) = id
+                && path == Path::new("index.html")
+            {
+                let from = match &file.blob {
+                    Blob::Source(from) => from.display().to_string(),
+                    _ => path.display().to_string(),
+                };
+                return Err(Error::Html(format!(
+                    "rel=\"copy-file\" {from:?} would replace dist/index.html"
+                )));
+            }
+            let overlap = |other: &Path| path.starts_with(other) || other.starts_with(path);
+            if let StepId::Module(_) = id {
+                let earlier = written.iter().find(|(other, ..)| overlap(other));
+                if let Some((_, other_id, other)) = earlier {
+                    let name = module_name(outputs);
+                    let message = match (other_id, &other.value) {
+                        (StepId::Module(_), Value::Module(run)) => format!(
+                            "{name} writes {}, which module {} also writes",
+                            path.display(),
+                            run.name
+                        ),
+                        _ => format!(
+                            "{name} writes {}, which another build step already wrote",
+                            path.display()
+                        ),
+                    };
+                    return Err(modules_error(message));
+                }
+            } else if let Some((module, ..)) = written.iter().find(|(other, other_id, _)| {
+                matches!(other_id, StepId::Module(_)) && overlap(other)
+            }) {
+                return Err(modules_error(format!(
+                    "a module writes {}, which the output step also writes as {}",
+                    module.display(),
+                    path.display()
+                )));
+            }
+            written.push((path, id, outputs));
+        }
+    }
+    Ok(())
+}
+
+fn module_name(outputs: &Outputs) -> &str {
+    match &outputs.value {
+        Value::Module(run) => &run.name,
+        _ => "a module",
+    }
+}
+
+fn modules_error(message: String) -> Error {
+    Error::Modules(crate::modules::Error::Config(message))
+}
+
+fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
+    let to = staging.join(&file.path);
+    let from = match &file.blob {
+        Blob::Staged => return Ok(None),
+        Blob::Bytes(bytes) => {
+            create_parent(&to)?;
+            std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
+            return Ok(Some(Output {
+                kind: file.kind,
+                path: file.path.clone(),
+                size: bytes.len() as u64,
+            }));
+        }
+        Blob::Cached(from) | Blob::Source(from) => from,
+    };
+    let (kind, size) = if let OutputKind::Assets(_) = file.kind {
+        let (count, size) = copy_dir(from, &to)?;
+        (OutputKind::Assets(count), size)
+    } else {
+        create_parent(&to)?;
+        let size = std::fs::copy(from, &to).map_err(|e| Error::Io(from.clone(), e))?;
+        (file.kind, size)
+    };
+    Ok(Some(Output {
+        kind,
+        path: file.path.clone(),
+        size,
+    }))
+}
+
+fn create_parent(to: &Path) -> Result<(), Error> {
+    match to.parent() {
+        Some(parent) => {
+            std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_owned(), e))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The paths of the files under `dir`, relative to it, in order.
+pub(crate) fn files_under(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+    let mut out = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let at = dir.join(&rel);
+        let entries = std::fs::read_dir(&at).map_err(|e| Error::Io(at.clone(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::Io(at.clone(), e))?;
+            let path = rel.join(entry.file_name());
+            if entry.path().is_dir() {
+                pending.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(path: &str, kind: OutputKind) -> File {
+        File {
+            path: path.into(),
+            blob: Blob::Bytes(Arc::from(&b"x"[..])),
+            kind,
+        }
+    }
+
+    fn module(name: &str, files: &[&str]) -> Outputs {
+        Outputs {
+            files: files.iter().map(|f| bytes(f, OutputKind::Module)).collect(),
+            value: Value::Module(ModuleRun {
+                name: name.into(),
+                ..ModuleRun::default()
+            }),
+            ..Outputs::default()
+        }
+    }
+
+    fn of(files: Vec<File>) -> Outputs {
+        Outputs {
+            files,
+            ..Outputs::default()
+        }
+    }
+
+    fn error(steps: &[(StepId, &Outputs)]) -> String {
+        check(steps).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn collisions() {
+        let hooks = of(vec![File {
+            path: "gen/a.txt".into(),
+            blob: Blob::Staged,
+            kind: OutputKind::File,
+        }]);
+        let style = of(vec![bytes("main-1.css", OutputKind::Style)]);
+        let a = module("a", &["a/one.json", "shared.json"]);
+        let b = module("b", &["shared.json"]);
+        let html = of(vec![bytes("index.html", OutputKind::Html)]);
+        let snippets = of(vec![File {
+            path: "snippets".into(),
+            blob: Blob::Cached("/cache/snippets".into()),
+            kind: OutputKind::Assets(0),
+        }]);
+
+        // Steps that touch nothing of each other's.
+        check(&[
+            (StepId::Hooks, &hooks),
+            (StepId::Style(0), &style),
+            (StepId::Module(0), &a),
+            (StepId::Output, &html),
+        ])
+        .unwrap();
+
+        // Module vs module.
+        assert_eq!(
+            error(&[(StepId::Module(0), &a), (StepId::Module(1), &b)]),
+            "[[module]]: b writes shared.json, which module a also writes"
+        );
+        let nested = module("c", &["a"]);
+        assert_eq!(
+            error(&[(StepId::Module(0), &a), (StepId::Module(1), &nested)]),
+            "[[module]]: c writes a, which module a also writes"
+        );
+
+        // A module over an earlier step's file, a hook's included.
+        let over_style = module("c", &["main-1.css"]);
+        assert_eq!(
+            error(&[(StepId::Style(0), &style), (StepId::Module(0), &over_style)]),
+            "[[module]]: c writes main-1.css, which another build step already wrote"
+        );
+        let over_hook = module("c", &["gen"]);
+        assert_eq!(
+            error(&[(StepId::Hooks, &hooks), (StepId::Module(0), &over_hook)]),
+            "[[module]]: c writes gen, which another build step already wrote"
+        );
+
+        // A later step over a module's file, a directory above it included.
+        let index = module("c", &["index.html"]);
+        assert_eq!(
+            error(&[(StepId::Module(0), &index), (StepId::Output, &html)]),
+            "[[module]]: a module writes index.html, which the output step also writes as index.html"
+        );
+        let in_snippets = module("c", &["snippets/x.js"]);
+        assert_eq!(
+            error(&[
+                (StepId::Module(0), &in_snippets),
+                (StepId::WasmOpt, &snippets)
+            ]),
+            "[[module]]: a module writes snippets/x.js, which the output step also writes as snippets"
+        );
+
+        // copy-file onto index.html, whether or not anything else writes it.
+        let copy = of(vec![File {
+            path: "index.html".into(),
+            blob: Blob::Source("/app/index.html".into()),
+            kind: OutputKind::File,
+        }]);
+        assert_eq!(
+            error(&[(StepId::Static(0), &copy)]),
+            "rel=\"copy-file\" \"/app/index.html\" would replace dist/index.html"
+        );
+
+        // Other overlaps are written over in order, as a static over a hook's file.
+        let over = of(vec![File {
+            path: "gen/a.txt".into(),
+            blob: Blob::Source("/app/a.txt".into()),
+            kind: OutputKind::File,
+        }]);
+        check(&[(StepId::Hooks, &hooks), (StepId::Static(0), &over)]).unwrap();
+    }
+
+    #[test]
+    fn stages_in_order_and_reports_all_but_hook_files() {
+        let tmp = std::env::temp_dir().join(format!("trug-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src/dir/sub")).unwrap();
+        std::fs::create_dir_all(tmp.join("out")).unwrap();
+        std::fs::write(tmp.join("src/file.txt"), "file").unwrap();
+        std::fs::write(tmp.join("src/dir/a"), "a").unwrap();
+        std::fs::write(tmp.join("src/dir/sub/b"), "bb").unwrap();
+        std::fs::write(tmp.join("out/hook.txt"), "hook").unwrap();
+        let hooks = of(vec![File {
+            path: "hook.txt".into(),
+            blob: Blob::Staged,
+            kind: OutputKind::File,
+        }]);
+        let statics = of(vec![
+            File {
+                path: "nested/file.txt".into(),
+                blob: Blob::Source(tmp.join("src/file.txt")),
+                kind: OutputKind::File,
+            },
+            File {
+                path: "assets".into(),
+                blob: Blob::Source(tmp.join("src/dir")),
+                kind: OutputKind::Assets(0),
+            },
+        ]);
+        let html = of(vec![bytes("index.html", OutputKind::Html)]);
+        let written = stage(
+            &[
+                (StepId::Hooks, &hooks),
+                (StepId::Static(0), &statics),
+                (StepId::Output, &html),
+            ],
+            &tmp.join("out"),
+        )
+        .unwrap();
+        let kinds: Vec<_> = written.iter().map(|o| (o.kind, o.size)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (OutputKind::File, 4),
+                (OutputKind::Assets(2), 3),
+                (OutputKind::Html, 1)
+            ]
+        );
+        assert_eq!(
+            files_under(&tmp.join("out")).unwrap(),
+            [
+                PathBuf::from("assets/a"),
+                "assets/sub/b".into(),
+                "hook.txt".into(),
+                "index.html".into(),
+                "nested/file.txt".into()
+            ]
+        );
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn hashes_follow_contents() {
+        let a = of(vec![bytes("a.css", OutputKind::Style)]);
+        let mut b = a.clone();
+        assert_eq!(a.hash(), b.hash());
+        b.links.push((0, "<link>".into()));
+        assert_ne!(a.hash(), b.hash());
+        let c = of(vec![File {
+            path: "a.css".into(),
+            blob: Blob::Bytes(Arc::from(&b"y"[..])),
+            kind: OutputKind::Style,
+        }]);
+        assert_ne!(a.hash(), c.hash());
+    }
+}

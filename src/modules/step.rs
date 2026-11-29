@@ -1,6 +1,6 @@
 //! The `modules` build step: resolves and obtains each `[[module]]`, runs it
-//! (or replays its verified trace from the output cache) and writes its files
-//! into staging. See `docs/wasm-modules.md` §4 and §5.
+//! (or replays its verified trace from the output cache) and returns its files
+//! for staging. See `docs/wasm-modules.md` §4 and §5.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -50,12 +50,18 @@ pub struct ModuleRun {
     pub watch: Vec<PathBuf>,
 }
 
-/// Runs every module of `modules` and writes their files into `staging`.
+/// One `[[module]]` entry's run and the files it wrote, relative to dist.
+pub struct ModuleOutput {
+    pub run: ModuleRun,
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Runs every module of `modules`; `staging` stays unreadable to them.
 pub fn run(
     modules: &[Module],
     request: &StepRequest<'_>,
     staging: &Path,
-) -> Result<Vec<ModuleRun>, Error> {
+) -> Result<Vec<ModuleOutput>, Error> {
     if modules.is_empty() {
         return Ok(Vec::new());
     }
@@ -70,8 +76,7 @@ pub fn run(
         .cache
         .as_ref()
         .map(|dir| Cache::new(dir.join("out")));
-    let mut written: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut runs: Vec<ModuleRun> = Vec::new();
+    let mut runs: Vec<ModuleOutput> = Vec::new();
     for (module, module_root) in modules.iter().zip(&roots) {
         let key = normalize(&module.package);
         let Some(package) = resolved.iter().find(|r| normalize(&r.name) == key) else {
@@ -118,8 +123,10 @@ pub fn run(
                     runtime
                         .run_traced(&loaded, &sandbox, &input)
                         .map_err(|(error, trace)| {
-                            let mut watch: Vec<PathBuf> =
-                                runs.iter().flat_map(|r| r.watch.iter().cloned()).collect();
+                            let mut watch: Vec<PathBuf> = runs
+                                .iter()
+                                .flat_map(|r| r.run.watch.iter().cloned())
+                                .collect();
                             watch.extend(watch_paths(&trace, &sandbox));
                             watch.sort();
                             watch.dedup();
@@ -145,38 +152,25 @@ pub fn run(
             )));
         }
         let dir = output_dir(module)?;
-        let mut files = Vec::new();
-        for (rel, bytes) in &outcome.files {
-            let path = dir.join(rel);
-            if let Some(other) = written.get(&path) {
-                return Err(Error::Config(format!(
-                    "{} writes {}, which module {other} also writes",
-                    package.name,
-                    path.display()
-                )));
-            }
-            let to = staging.join(&path);
-            if to.exists() {
-                return Err(Error::Config(format!(
-                    "{} writes {}, which another build step already wrote",
-                    package.name,
-                    path.display()
-                )));
-            }
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_owned(), e))?;
-            }
-            std::fs::write(&to, bytes).map_err(|e| Error::Io(to.clone(), e))?;
-            written.insert(path.clone(), package.name.clone());
-            files.push((path, bytes.len() as u64));
-        }
-        runs.push(ModuleRun {
-            name: package.name.clone(),
-            obtained: how.label(),
-            cached,
+        let watch = watch_paths(&outcome.trace, &sandbox);
+        let files: Vec<_> = outcome
+            .files
+            .into_iter()
+            .map(|(rel, bytes)| (dir.join(rel), bytes))
+            .collect();
+        runs.push(ModuleOutput {
+            run: ModuleRun {
+                name: package.name.clone(),
+                obtained: how.label(),
+                cached,
+                files: files
+                    .iter()
+                    .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
+                    .collect(),
+                denied: outcome.denied,
+                watch,
+            },
             files,
-            denied: outcome.denied.clone(),
-            watch: watch_paths(&outcome.trace, &sandbox),
         });
     }
     Ok(runs)

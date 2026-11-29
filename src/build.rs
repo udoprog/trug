@@ -18,6 +18,7 @@ use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
 use crate::packages::{Query, StylePackage};
 use crate::report::{Event, Reporter, command_line};
+use crate::stage::{Blob, Outputs, StepId, Value, stage};
 
 pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
@@ -231,7 +232,8 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
     }
 }
 
-/// Builds, adding to `inputs` what each step reads as it goes.
+/// Builds, adding to `inputs` what each step reads as it goes. Every step returns its
+/// [`Outputs`]; [`stage`] writes them all into staging once the last has run.
 fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
     let paths = request.config.paths(&request.root);
     let mut report = Report {
@@ -253,6 +255,7 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
     plan.sources(inputs);
 
     let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
+    let mut steps: Vec<(StepId, Outputs)> = Vec::new();
 
     if !request.config.hooks.is_empty() {
         timer.step("hooks", true, || {
@@ -261,6 +264,7 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
             }
             Ok(())
         })?;
+        steps.push((StepId::Hooks, hook_outputs(staging.path())?));
     }
 
     let mut query = request.query.clone();
@@ -270,11 +274,8 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
     // One `cargo metadata` per build. The styles step runs it when it needs packages, so its
     // errors are reported there, as a failed stylesheet.
     let mut metadata = None;
-    let mut files = Vec::new();
-    let links = if plan.styles.is_empty() {
-        HashMap::new()
-    } else {
-        timer.step("styles", false, || {
+    if !plan.styles.is_empty() {
+        let styles = timer.step("styles", false, || {
             let packages = match plan.styles.iter().find(|style| style.scss) {
                 Some(style) => {
                     let css = |e: crate::packages::Error| {
@@ -294,18 +295,22 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
                 }
                 None => Some(Vec::new()),
             };
-            stage_styles(
+            run_styles(
                 &plan.styles,
                 packages.as_deref(),
-                staging.path(),
                 &public_url,
                 !request.release,
                 reporter,
-                &mut files,
                 inputs,
             )
-        })?
-    };
+        })?;
+        steps.extend(
+            styles
+                .into_iter()
+                .enumerate()
+                .map(|(n, outputs)| (StepId::Style(n), outputs)),
+        );
+    }
 
     let metadata = match metadata {
         None if plan.rust_app => Some(query.metadata()?),
@@ -316,18 +321,25 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
         let runs = timer.step("modules", true, || {
             run_modules(request, &paths, &query, metadata.as_ref(), staging.path())
         })?;
-        for run in &runs {
-            files.extend(run.files.iter().map(|(path, size)| Output {
-                kind: OutputKind::Module,
-                path: path.clone(),
-                size: *size,
-            }));
-            inputs.trees.extend(run.watch.iter().cloned());
+        for (n, output) in runs.into_iter().enumerate() {
+            inputs.trees.extend(output.run.watch.iter().cloned());
+            timer.report.modules.push(output.run.clone());
+            let mut outputs = Outputs {
+                value: Value::Module(output.run),
+                ..Outputs::default()
+            };
+            for (path, bytes) in output.files {
+                outputs = outputs.file(path, Blob::Bytes(bytes.into()), OutputKind::Module);
+            }
+            steps.push((StepId::Module(n), outputs));
         }
-        timer.report.modules = runs;
     }
 
-    let mut bindgen = None;
+    for (n, (at, item)) in plan.statics.iter().enumerate() {
+        let outputs = static_outputs(item, *at, &directives, &public_url)?;
+        steps.push((StepId::Static(n), outputs));
+    }
+
     if let Some(metadata) = &metadata {
         let wasm = timer.step("cargo", true, || {
             let wasm = cargo_build(&query, request);
@@ -351,19 +363,20 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
             }
             timer.report.wasm_opt = ran;
         }
-        bindgen = Some(built);
+        steps.push((StepId::WasmOpt, built.outputs()?));
     } else {
         timer.report.wasm_opt = WasmOpt::NoApp;
     }
 
-    timer.step("output", false, || {
-        let module_files = files.len();
-        let assets = match &bindgen {
-            Some(bindgen) => Some(bindgen.stage(staging.path(), &mut files)?),
-            None => None,
-        };
-        let mut links = links;
-        links.extend(plan.stage_statics(staging.path(), &public_url, &directives, &mut files)?);
+    let files = timer.step("output", false, || {
+        let assets = steps.iter().find_map(|(_, outputs)| match &outputs.value {
+            Value::Assets(assets) => Some(assets),
+            _ => None,
+        });
+        let links: HashMap<usize, String> = steps
+            .iter()
+            .flat_map(|(_, outputs)| outputs.links.iter().cloned())
+            .collect();
         let mut extra = Vec::new();
         if let Some(base) = &base {
             let tag = html::tag(
@@ -378,19 +391,19 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
             &html,
             &directives,
             &plan,
-            assets.as_ref(),
+            assets,
             &links,
             &public_url,
             extra,
         );
-        let index = staging.path().join("index.html");
-        files.push(Output {
-            kind: OutputKind::Html,
-            path: "index.html".into(),
-            size: out.len() as u64,
-        });
-        check_module_outputs(&files, module_files)?;
-        std::fs::write(&index, out).map_err(|e| Error::Io(index, e))
+        let output = Outputs::default().file(
+            "index.html",
+            Blob::Bytes(out.into_bytes().into()),
+            OutputKind::Html,
+        );
+        steps.push((StepId::Output, output));
+        let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
+        stage(&steps, staging.path())
     })?;
 
     timer.step("swap", false, || {
@@ -401,6 +414,15 @@ fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
     Ok(report)
 }
 
+/// What the hooks wrote into staging.
+fn hook_outputs(staging: &Path) -> Result<Outputs, Error> {
+    let mut outputs = Outputs::default();
+    for path in crate::stage::files_under(staging)? {
+        outputs = outputs.file(path, Blob::Staged, OutputKind::File);
+    }
+    Ok(outputs)
+}
+
 /// Runs the `modules` step into staging; the app's dist, target dir and staging stay unreadable.
 fn run_modules(
     request: &BuildRequest,
@@ -408,7 +430,7 @@ fn run_modules(
     query: &Query,
     metadata: Option<&Metadata>,
     staging: &Path,
-) -> Result<Vec<crate::modules::step::ModuleRun>, Error> {
+) -> Result<Vec<crate::modules::step::ModuleOutput>, Error> {
     let target = match metadata {
         Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
         None => request.root.join("target"),
@@ -439,22 +461,6 @@ fn run_modules(
         reporter: &request.reporter,
     };
     crate::modules::step::run(&request.config.modules, &step, staging).map_err(Error::Modules)
-}
-
-/// Fails when a later step wrote over a module's file: `files[..modules]` holds the earlier
-/// steps' outputs and every module file, the rest are the output step's.
-fn check_module_outputs(files: &[Output], modules: usize) -> Result<(), Error> {
-    let (before, after) = files.split_at(modules.min(files.len()));
-    for module in before.iter().filter(|f| f.kind == OutputKind::Module) {
-        if let Some(other) = after.iter().find(|o| module.path.starts_with(&o.path)) {
-            return Err(Error::Modules(crate::modules::Error::Config(format!(
-                "a module writes {}, which the output step also writes as {}",
-                module.path.display(),
-                other.path.display()
-            ))));
-        }
-    }
-    Ok(())
 }
 
 /// The public URL a build of `request` would use, without building: `--public-url`, else the
@@ -523,81 +529,58 @@ impl Plan {
             }
         }
     }
+}
 
-    /// Copies the static files into staging; returns the replacement for each icon link.
-    fn stage_statics(
-        &self,
-        staging: &Path,
-        public_url: &str,
-        directives: &[Directive],
-        files: &mut Vec<Output>,
-    ) -> Result<HashMap<usize, String>, Error> {
-        let mut links = HashMap::new();
-        for (at, item) in &self.statics {
-            match item {
-                Static::CopyDir { from, to } => {
-                    let (count, size) = copy_dir(from, &staging.join(to))?;
-                    files.push(Output {
-                        kind: OutputKind::Assets(count),
-                        path: to.clone(),
-                        size,
-                    });
-                }
-                Static::CopyFile { from, to } => {
-                    if !from.is_file() {
-                        return Err(Error::Html(format!(
-                            "rel=\"copy-file\" source {} is not a file",
-                            from.display()
-                        )));
-                    }
-                    let target = staging.join(to);
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| Error::Io(parent.to_owned(), e))?;
-                    }
-                    let size =
-                        std::fs::copy(from, &target).map_err(|e| Error::Io(from.clone(), e))?;
-                    files.push(Output {
-                        kind: OutputKind::File,
-                        path: to.clone(),
-                        size,
-                    });
-                }
-                Static::Icon { from } => {
-                    let bytes = std::fs::read(from).map_err(|e| Error::Io(from.clone(), e))?;
-                    let stem = from
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let ext = from
-                        .extension()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let name = hashed_name(&stem, &ext, &bytes);
-                    let to = staging.join(&name);
-                    files.push(Output {
-                        kind: OutputKind::Icon,
-                        path: name.clone().into(),
-                        size: bytes.len() as u64,
-                    });
-                    std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
-                    let directive = &directives[*at];
-                    let tag = html::tag(
-                        "link",
-                        &directive.attrs,
-                        &["data-trug"],
-                        ("href", &format!("{public_url}{name}")),
-                    );
-                    links.insert(*at, tag);
-                }
-            }
+/// What a copy-dir, copy-file or icon link puts in dist; an icon's link is directive `at`.
+fn static_outputs(
+    item: &Static,
+    at: usize,
+    directives: &[Directive],
+    public_url: &str,
+) -> Result<Outputs, Error> {
+    let outputs = Outputs::default();
+    Ok(match item {
+        Static::CopyDir { from, to } => {
+            outputs.file(to, Blob::Source(from.clone()), OutputKind::Assets(0))
         }
-        Ok(links)
-    }
+        Static::CopyFile { from, to } => {
+            if !from.is_file() {
+                return Err(Error::Html(format!(
+                    "rel=\"copy-file\" source {} is not a file",
+                    from.display()
+                )));
+            }
+            outputs.file(to, Blob::Source(from.clone()), OutputKind::File)
+        }
+        Static::Icon { from } => {
+            let bytes = std::fs::read(from).map_err(|e| Error::Io(from.clone(), e))?;
+            let stem = from
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ext = from
+                .extension()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = hashed_name(&stem, &ext, &bytes);
+            let directive = directives
+                .get(at)
+                .ok_or_else(|| Error::Html(format!("no directive {at} for {}", from.display())))?;
+            let tag = html::tag(
+                "link",
+                &directive.attrs,
+                &["data-trug"],
+                ("href", &format!("{public_url}{name}")),
+            );
+            let mut outputs = outputs.file(name, Blob::Bytes(bytes.into()), OutputKind::Icon);
+            outputs.links.push((at, tag));
+            outputs
+        }
+    })
 }
 
 /// Copies `from` into `to`; returns how many files and bytes it copied.
-fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::Io(to.to_owned(), e))?;
     let entries = std::fs::read_dir(from).map_err(|e| Error::Io(from.to_owned(), e))?;
     let (mut count, mut size) = (0, 0);
@@ -701,11 +684,6 @@ impl Plan {
                         Some(path) => relative_target(path)?,
                         None => copy_file_target(href)?,
                     };
-                    if to == Path::new("index.html") {
-                        return Err(Error::Html(format!(
-                            "rel=\"copy-file\" {href:?} would replace dist/index.html"
-                        )));
-                    }
                     statics.push((
                         at,
                         Static::CopyFile {
@@ -750,22 +728,17 @@ impl Plan {
     }
 }
 
-/// Compiles or copies each style into the staging dir under a hashed name; returns the link
-/// replacing each directive, by directive index. Without `packages` (no Cargo project),
-/// `pkg:` URLs fail.
-// Phase 3 of the pipeline redesign returns the files and inputs as the step's outputs.
-#[allow(clippy::too_many_arguments)]
-fn stage_styles(
+/// Compiles or copies each style under a hashed name, with the link replacing its directive.
+/// Without `packages` (no Cargo project), `pkg:` URLs fail.
+fn run_styles(
     styles: &[Style],
     packages: Option<&[StylePackage]>,
-    staging: &Path,
     public_url: &str,
     source_map: bool,
     reporter: &Reporter,
-    files: &mut Vec<Output>,
     inputs: &mut Inputs,
-) -> Result<HashMap<usize, String>, Error> {
-    let mut links = HashMap::new();
+) -> Result<Vec<Outputs>, Error> {
+    let mut out = Vec::new();
     for style in styles {
         let contents = if style.scss {
             crate::compile_with_inputs(
@@ -788,19 +761,16 @@ fn stage_styles(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let name = hashed_name(&stem, "css", contents.as_bytes());
-        let to = staging.join(&name);
-        files.push(Output {
-            kind: OutputKind::Style,
-            path: name.clone().into(),
-            size: contents.len() as u64,
-        });
-        std::fs::write(&to, contents).map_err(|e| Error::Io(to, e))?;
-        links.insert(
-            style.at,
-            format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">"),
+        let link = format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">");
+        let mut outputs = Outputs::default().file(
+            name,
+            Blob::Bytes(contents.into_bytes().into()),
+            OutputKind::Style,
         );
+        outputs.links.push((style.at, link));
+        out.push(outputs);
     }
-    Ok(links)
+    Ok(out)
 }
 
 fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> Result<(), Error> {
@@ -1099,44 +1069,24 @@ impl Bindgen {
         Ok(ran)
     }
 
-    fn stage(&self, staging: &Path, files: &mut Vec<Output>) -> Result<Assets, Error> {
-        let mut copy = |file: String, stem: &str, ext: &str, kind| -> Result<String, Error> {
-            let from = self.dir.join(&file);
+    /// The wasm, the js and any snippets, under the names the html loads them by.
+    fn outputs(&self) -> Result<Outputs, Error> {
+        let named = |file: &str, stem: &str, ext: &str| -> Result<(String, PathBuf), Error> {
+            let from = self.dir.join(file);
             let bytes = std::fs::read(&from).map_err(|e| Error::Io(from.clone(), e))?;
-            let name = hashed_name(stem, ext, &bytes);
-            let to = staging.join(&name);
-            files.push(Output {
-                kind,
-                path: name.clone().into(),
-                size: bytes.len() as u64,
-            });
-            std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
-            Ok(name)
+            Ok((hashed_name(stem, ext, &bytes), from))
         };
-        let assets = Assets {
-            wasm: copy(
-                self.wasm.clone(),
-                &format!("{}_bg", self.name),
-                "wasm",
-                OutputKind::Wasm,
-            )?,
-            js: copy(
-                format!("{}.js", self.name),
-                &self.name,
-                "js",
-                OutputKind::Js,
-            )?,
-        };
+        let (wasm, wasm_from) = named(&self.wasm, &format!("{}_bg", self.name), "wasm")?;
+        let (js, js_from) = named(&format!("{}.js", self.name), &self.name, "js")?;
+        let mut outputs = Outputs::default()
+            .file(&wasm, Blob::Cached(wasm_from), OutputKind::Wasm)
+            .file(&js, Blob::Cached(js_from), OutputKind::Js);
         let snippets = self.dir.join("snippets");
         if snippets.is_dir() {
-            let (count, size) = copy_dir(&snippets, &staging.join("snippets"))?;
-            files.push(Output {
-                kind: OutputKind::Assets(count),
-                path: "snippets".into(),
-                size,
-            });
+            outputs = outputs.file("snippets", Blob::Cached(snippets), OutputKind::Assets(0));
         }
-        Ok(assets)
+        outputs.value = Value::Assets(Assets { js, wasm });
+        Ok(outputs)
     }
 }
 
@@ -1310,6 +1260,17 @@ mod tests {
         }
     }
 
+    /// Stages `steps` into `to`; returns what was written and every step's links.
+    fn staged(steps: &[(StepId, Outputs)], to: &Path) -> (Vec<Output>, HashMap<usize, String>) {
+        let refs: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
+        let files = stage(&refs, to).unwrap();
+        let links = steps
+            .iter()
+            .flat_map(|(_, outputs)| outputs.links.iter().cloned())
+            .collect();
+        (files, links)
+    }
+
     fn plan_for(html: &str) -> (Vec<Directive>, Plan) {
         let directives = html::directives(html);
         let paths = Config::default().paths(Path::new("/app"));
@@ -1415,10 +1376,16 @@ mod tests {
         let directives = html::directives(html);
         let paths = Config::default().paths(&tmp);
         let plan = Plan::new(&directives, &paths).unwrap();
-        let mut files = Vec::new();
-        let links = plan
-            .stage_statics(&tmp.join("out"), "/app/", &directives, &mut files)
-            .unwrap();
+        let steps: Vec<_> = plan
+            .statics
+            .iter()
+            .enumerate()
+            .map(|(n, (at, item))| {
+                let outputs = static_outputs(item, *at, &directives, "/app/").unwrap();
+                (StepId::Static(n), outputs)
+            })
+            .collect();
+        let (files, links) = staged(&steps, &tmp.join("out"));
         let kinds: Vec<_> = files.iter().map(|f| f.kind).collect();
         assert_eq!(
             kinds,
@@ -1489,7 +1456,6 @@ mod tests {
             "<link data-trug rel=\"copy-file\" href=\"../a.html\">",
             "<link data-trug rel=\"copy-file\" href=\"/a.html\">",
             "<link data-trug rel=\"copy-file\" href=\"a\" data-target-path=\"../a\">",
-            "<link data-trug rel=\"copy-file\" href=\"index.html\">",
         ] {
             assert!(plan(bad).is_err(), "{bad}");
         }
@@ -1540,20 +1506,23 @@ mod tests {
             features: ["extra".to_owned()].into(),
             gate: Default::default(),
         }];
-        let mut outputs = Vec::new();
         let mut inputs = Inputs::new();
-        let links = stage_styles(
+        let outputs = run_styles(
             &plan.styles,
             Some(&packages),
-            &staging,
             "/pub/",
             false,
             &Reporter::default(),
-            &mut outputs,
             &mut inputs,
         )
         .unwrap();
         assert_eq!(outputs.len(), 2);
+        let steps: Vec<_> = outputs
+            .into_iter()
+            .enumerate()
+            .map(|(n, outputs)| (StepId::Style(n), outputs))
+            .collect();
+        let (_, links) = staged(&steps, &staging);
         // The entry, which the compiler reads itself, every file loaded, and the directories
         // the URLs were resolved in.
         let dir = &packages[0].dir;

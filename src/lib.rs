@@ -160,6 +160,7 @@ pub mod packages;
 pub mod proxy;
 pub mod report;
 pub mod serve;
+mod stage;
 mod tools;
 pub mod update;
 pub mod watch;
