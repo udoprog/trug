@@ -186,6 +186,64 @@ fn runs_trug_manual() {
     );
 }
 
+#[test]
+fn trug_manual_ships_images() {
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = build_manual_module(&runtime);
+    let root = work_dir().join("manual-images");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("manual")).unwrap();
+    std::fs::create_dir_all(root.join("images")).unwrap();
+    std::fs::create_dir_all(root.join("secret")).unwrap();
+    let gif = b"GIF89a\x20\x00\x10\x00\x00\x00\x00;".to_vec();
+    std::fs::write(root.join("images/demo.gif"), &gif).unwrap();
+    std::fs::write(root.join("secret/x.gif"), &gif).unwrap();
+    std::fs::write(
+        root.join("manual/README.md"),
+        "# Manual\n\n![demo](../images/demo.gif) [file](../images/demo.gif)\n",
+    )
+    .unwrap();
+
+    let sandbox = |root: &std::path::Path| {
+        let grants = Grants {
+            read: vec!["manual/**/*.md".into(), "images/**".into()],
+            env: Vec::new(),
+        };
+        Arc::new(Sandbox::new(root, &grants).unwrap())
+    };
+
+    let outcome = runtime.run(&loaded, &sandbox(&root), MANUAL_INPUT).unwrap();
+    assert_eq!(outcome.files["images/demo.gif"], gif);
+    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
+    let html = manual["pages"][0]["html"].as_str().unwrap();
+    assert!(
+        html.contains(r#"<img src="images/demo.gif" alt="demo" width="32" height="16" />"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"href="https://example.com/blob/main/images/demo.gif""#),
+        "{html}"
+    );
+
+    std::fs::write(
+        root.join("manual/README.md"),
+        "# Manual\n\n![x](../secret/x.gif) ![gone](../images/gone.png)\n",
+    )
+    .unwrap();
+    let error = runtime
+        .run(&loaded, &sandbox(&root), MANUAL_INPUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("manual/README.md: broken link `../secret/x.gif`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("manual/README.md: broken link `../images/gone.png`"),
+        "{error}"
+    );
+}
+
 /// Prints the fuel and read quota a 20-page manual uses; run with `--ignored --nocapture`.
 #[test]
 #[ignore]

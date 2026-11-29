@@ -42,11 +42,22 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         more: config.more.as_deref().unwrap_or("More pages"),
     };
 
-    let manual = render::manual(&files, &options)?;
+    let render::Rendered { manual, files } = render::manual(&files, &options, &mut |path| {
+        ctx.read(path).map_err(String::from)
+    })?;
+
+    for (path, data) in &files {
+        ctx.write(path, data)?;
+    }
+
     let json = manual.to_json().map_err(|e| e.to_string())?;
     let out = config.out.as_deref().unwrap_or("manual.json");
     ctx.write(out, json)?;
-    ctx.info(&format!("rendered {} pages into {out}", manual.pages.len()));
+    ctx.info(&format!(
+        "rendered {} pages into {out} with {} images",
+        manual.pages.len(),
+        files.len()
+    ));
     Ok(())
 }
 

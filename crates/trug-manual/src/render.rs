@@ -6,6 +6,8 @@ use pulldown_cmark::{
 
 use crate::{Group, Item, Manual, Page};
 
+mod size;
+
 const README: &str = "README.md";
 
 pub(crate) struct Options<'a> {
@@ -255,6 +257,27 @@ impl Site<'_> {
         Ok(format!("{blob}{}{suffix}", located.file))
     }
 
+    /// The file an image on `page` embeds, below the module root, and the
+    /// fragment to keep on it; `None` for a URL with a scheme.
+    fn image<'d>(&self, page: &str, dest: &'d str) -> Result<Option<(String, &'d str)>, String> {
+        if has_scheme(dest) {
+            return Ok(None);
+        }
+
+        let (path, suffix) = match dest.find('#') {
+            Some(at) => dest.split_at(at),
+            None => (dest, ""),
+        };
+
+        if path.is_empty() {
+            return Err("an image needs a file".into());
+        }
+
+        let file = resolve(&join(self.options.source, page), path)
+            .ok_or("it leads out of the module's root")?;
+        Ok(Some((file, suffix)))
+    }
+
     /// The text of each link on `page` to another whole page, by that page's path.
     fn labels(&self, page: &str, source: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -437,9 +460,28 @@ impl Tree<'_> {
     }
 }
 
+/// A file an image embeds.
+struct Image {
+    data: Vec<u8>,
+    size: Option<(u32, u32)>,
+}
+
+/// A rendered manual and the files its images embed.
+pub(crate) struct Rendered {
+    pub(crate) manual: Manual,
+    /// Each embedded file once, by its path below the module root, which is
+    /// also its path in the site.
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+}
+
 /// Renders the manual: `files` are its markdown files by their path relative
-/// to its directory. Fails with every broken link.
-pub(crate) fn manual(files: &[(String, String)], options: &Options<'_>) -> Result<Manual, String> {
+/// to its directory, and `read` gives the bytes of a file below the module
+/// root that an image embeds. Fails with every broken link.
+pub(crate) fn manual(
+    files: &[(String, String)],
+    options: &Options<'_>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Rendered, String> {
     let pages = files
         .iter()
         .map(|(path, source)| (path.as_str(), parse(source)))
@@ -507,33 +549,95 @@ pub(crate) fn manual(files: &[(String, String)], options: &Options<'_>) -> Resul
 
     let mut broken = Vec::new();
     let mut rewritten = BTreeMap::new();
+    let mut images = BTreeMap::<String, Result<Image, String>>::new();
 
     for (path, parsed) in &site.pages {
-        let mut events = parsed.events.clone();
+        let broken_link = |dest: &str, reason: &str| {
+            format!(
+                "{}: broken link `{dest}`: {reason}",
+                join(options.source, path)
+            )
+        };
 
-        for event in &mut events {
-            if let Event::Start(
-                Tag::Link {
+        let mut events = Vec::with_capacity(parsed.events.len());
+        let mut source = parsed.events.iter().cloned();
+
+        while let Some(mut event) = source.next() {
+            match &mut event {
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    let embedded = match site.image(path, dest_url) {
+                        Ok(embedded) => embedded,
+                        Err(reason) => {
+                            broken.push(broken_link(dest_url, &reason));
+                            None
+                        }
+                    };
+
+                    let Some((file, suffix)) = embedded else {
+                        events.push(event);
+                        continue;
+                    };
+
+                    let image = images.entry(file.clone()).or_insert_with(|| {
+                        read(&file).map(|data| Image {
+                            size: size::size(&data),
+                            data,
+                        })
+                    });
+
+                    if let Err(error) = image {
+                        broken.push(broken_link(dest_url, error));
+                    }
+
+                    let size = image.as_ref().ok().and_then(|image| image.size);
+                    *dest_url = CowStr::from(format!("{file}{suffix}"));
+
+                    let mut tag = vec![event];
+                    let mut depth = 0usize;
+
+                    for event in source.by_ref() {
+                        let end = matches!(event, Event::End(TagEnd::Image));
+
+                        if matches!(event, Event::Start(Tag::Image { .. })) {
+                            depth = depth.saturating_add(1);
+                        }
+
+                        tag.push(event);
+
+                        if end {
+                            match depth.checked_sub(1) {
+                                Some(outer) => depth = outer,
+                                None => break,
+                            }
+                        }
+                    }
+
+                    let mut html = String::new();
+                    pulldown_cmark::html::push_html(&mut html, tag.into_iter());
+
+                    if let Some((width, height)) = size
+                        && let Some(open) = html.strip_suffix(" />")
+                    {
+                        html = format!("{open} width=\"{width}\" height=\"{height}\" />");
+                    }
+
+                    events.push(Event::InlineHtml(CowStr::from(html)));
+                    continue;
+                }
+                Event::Start(Tag::Link {
                     link_type,
                     dest_url,
                     ..
+                }) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
+                    match site.link(path, dest_url) {
+                        Ok(url) => *dest_url = CowStr::from(url),
+                        Err(reason) => broken.push(broken_link(dest_url, &reason)),
+                    }
                 }
-                | Tag::Image {
-                    link_type,
-                    dest_url,
-                    ..
-                },
-            ) = event
-                && !matches!(link_type, LinkType::Autolink | LinkType::Email)
-            {
-                match site.link(path, dest_url) {
-                    Ok(url) => *dest_url = CowStr::from(url),
-                    Err(reason) => broken.push(format!(
-                        "{}: broken link `{dest_url}`: {reason}",
-                        join(options.source, path)
-                    )),
-                }
+                _ => {}
             }
+
+            events.push(event);
         }
 
         rewritten.insert(*path, events);
@@ -570,10 +674,16 @@ pub(crate) fn manual(files: &[(String, String)], options: &Options<'_>) -> Resul
         });
     }
 
-    Ok(Manual {
-        prefix: options.prefix.to_owned(),
-        pages,
-        navigation,
+    Ok(Rendered {
+        manual: Manual {
+            prefix: options.prefix.to_owned(),
+            pages,
+            navigation,
+        },
+        files: images
+            .into_iter()
+            .filter_map(|(path, image)| Some((path, image.ok()?.data)))
+            .collect(),
     })
 }
 

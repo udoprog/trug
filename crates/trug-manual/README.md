@@ -16,8 +16,12 @@ file at startup with the `client` feature and renders it however it likes.
 - **Reads as it does on GitHub.** Links between pages become site routes,
   headings get GitHub's anchors, and links to the rest of the repository go
   to its blob URL, so the same markdown works in both places.
-- **Checked.** A link to a page that doesn't exist, or to a heading a page
-  doesn't have, fails the build and names the page and the link.
+- **Ships its images.** A file an image embeds is copied into the site at
+  its path in the repository and sized from its header, so the page doesn't
+  shift as it loads.
+- **Checked.** A link to a page that doesn't exist, to a heading a page
+  doesn't have, or an image that can't be read, fails the build and names
+  the page and the link.
 - **One schema.** The module and the app share the [`Manual`] types.
 
 <br>
@@ -30,7 +34,7 @@ In `Trug.toml`:
 [[module]]
 package = "trug-manual"
 version = "0.1"
-read = ["manual/**/*.md"]
+read = ["manual/**/*.md", "images/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/trug/blob/main/" }
 ```
 
@@ -48,6 +52,16 @@ page links to goes under it, so a reference split into
 `reference/config.md` and `reference/config/*.md` nests by itself. Any
 page still unplaced goes into the `more` group. A `README.md` is its
 directory's page: `reference/README.md` has the route `reference/`.
+
+An image, `![WSL](../images/wsl.png)`, is resolved from its page like a
+link. The file is written to `dist` at its path relative to the module's
+root (`images/wsl.png`), once however many pages embed it, and the `<img>`
+gets that site-relative `src`. The `read` grant must cover the files images
+embed, as `images/**` does above, and one that is missing, ungranted or
+outside the root fails the build. PNG, GIF, JPEG, WebP and SVG images also
+get `width` and `height` from their header; other formats go without.
+Images with a URL scheme are left alone, and a plain link to an image goes
+to its blob URL like any other file.
 
 <br>
 
