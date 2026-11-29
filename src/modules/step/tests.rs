@@ -353,3 +353,62 @@ fn a_root_must_be_a_directory() {
     assert_eq!(module_root(&module, &site).unwrap(), site);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Reads `a.txt`, includes it as `inc/a.txt` and writes `done` to `out.txt` (ABI 1.1).
+fn includer() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "trug" "read" (func $read (param i32 i32) (result i64)))
+  (import "trug" "write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "trug" "include" (func $include (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $heap (mut i32) (i32.const 65536))
+  (func (export "trug_abi") (result i32) (i32.const 0x10001))
+  (func (export "trug_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $p))
+  (func (export "trug_run") (param i32 i32) (result i32)
+    (local $r i64)
+    (local.set $r (call $read (i32.const 0) (i32.const 5)))
+    (drop (call $include (i32.const 8) (i32.const 9)
+      (i32.wrap_i64 (i64.shr_u (local.get $r) (i64.const 32)))
+      (i32.wrap_i64 (local.get $r))))
+    (call $write (i32.const 24) (i32.const 7) (i32.const 32) (i32.const 4)))
+  (data (i32.const 0) "a.txt")
+  (data (i32.const 8) "inc/a.txt")
+  (data (i32.const 24) "out.txt")
+  (data (i32.const 32) "done"))"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_cache_replays_includes() {
+    let root = temp("include-cache");
+    let cache = Cache::new(root.join("cache"));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "one").unwrap();
+    let wasm = includer();
+    let granted = grants(&["a.txt"]);
+    let sandbox = Arc::new(Sandbox::new(&project, &granted).unwrap());
+    let key = cache_key(&wasm, b"{}", &granted, &Limits::default());
+    assert!(cache.lookup(&key, &sandbox).is_none());
+
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = runtime.load("includer", &wasm).unwrap();
+    let outcome = runtime.run(&loaded, &sandbox, b"{}").unwrap();
+    assert_eq!(outcome.includes["inc/a.txt"], b"one");
+    cache.store(&key, &outcome);
+
+    let replayed = cache.lookup(&key, &sandbox).unwrap();
+    assert_eq!(replayed.files, outcome.files);
+    assert_eq!(replayed.includes, outcome.includes);
+
+    // The included file's source changed: the trace misses and the module runs again.
+    std::fs::write(project.join("a.txt"), "two").unwrap();
+    assert!(cache.lookup(&key, &sandbox).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}

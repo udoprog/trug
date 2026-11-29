@@ -84,7 +84,7 @@ crate-type = ["cdylib", "rlib"]
 trug-module = "0.1"
 
 [package.metadata.trug.module]
-abi = "1.0"
+abi = "1.1"
 ```
 
 ```rust
@@ -112,8 +112,12 @@ trug_module::export!(run);
   or `None` for a site without a Rust app; `input.release` says whether this is
   a `--release` build.
 - `ctx` is everything the module can do: `read`, `read_to_string`, `list`,
-  `stat`, `env`, `write`, `info` and `warn`. Each fails with a `Denied` error
-  when the grants do not cover it.
+  `stat`, `env`, `write`, `include`, `info` and `warn`. The reads fail with a
+  `Denied` error when the grants do not cover them.
+- `export!(run)` exports the newest ABI the `trug-module` you build against
+  speaks, which must equal `abi`. To be loadable by older trugs, declare the
+  oldest ABI with everything you use and pass it on:
+  `export!(run, abi = (1, 0))` with `abi = "1.0"`. `include` needs `1.1`.
 - Returning `Err` fails the build with your message.
 
 Try it from an app with a path dependency, which always builds from source:
@@ -125,6 +129,37 @@ path = "../readme-copy"
 read = ["README.md"]
 ```
 
+### Files the app compiles in
+
+A file in `dist` is fetched by the app after it starts. A module can instead
+hand a file to the app's own build with `ctx.include(path, bytes)`, so the app
+compiles it in and has it on first render, with no request. trug writes the
+module's includes to `<target>/trug/include/` before it runs cargo, and names
+that directory in `TRUG_INCLUDE_DIR`. The app's `build.rs` copies the file
+into `OUT_DIR` with the [trug-include](https://docs.rs/trug-include) crate:
+
+```toml
+[build-dependencies]
+trug-include = "0.1"
+```
+
+```rust
+// build.rs
+fn main() -> Result<(), trug_include::Error> {
+    trug_include::include("manual.json", b"{}")?;
+    Ok(())
+}
+```
+
+```rust
+// src/lib.rs
+static MANUAL: &str = include_str!(concat!(env!("OUT_DIR"), "/manual.json"));
+```
+
+When an include changes, `trug build` and `trug serve` rebuild the app. Under
+plain `cargo build`, `cargo test` or rust-analyzer `TRUG_INCLUDE_DIR` is unset;
+the build script then uses the fallback you gave and prints a warning.
+
 ### Publishing a prebuilt wasm
 
 Building a module from source needs the `wasm32-unknown-unknown` target and a
@@ -133,7 +168,7 @@ instead:
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.0"
+abi = "1.1"
 wasm = "trug/module.wasm"
 ```
 

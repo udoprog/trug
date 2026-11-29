@@ -28,7 +28,10 @@ use wasmtime::{
 };
 
 /// The host ABI version.
-pub const ABI: Abi = Abi::new(1, 0);
+pub const ABI: Abi = Abi::new(1, 1);
+
+/// The ABI that added the `include` import; a module importing it must declare at least this.
+pub const INCLUDE_ABI: Abi = Abi::new(1, 1);
 
 /// A module ABI version, `major.minor` (`docs/wasm-modules.md` §3).
 ///
@@ -104,6 +107,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("stat", "ii->I"),
     ("env", "ii->I"),
     ("write", "iiii->i"),
+    ("include", "iiii->i"),
     ("log", "iii->"),
     ("fail", "ii->"),
     ("last_error", "->I"),
@@ -305,7 +309,10 @@ pub enum Level {
 /// Everything a successful run produced.
 #[derive(Debug, Default)]
 pub struct Outcome {
+    /// What `write` added, relative to the module's `dir` in dist.
     pub files: BTreeMap<String, Vec<u8>>,
+    /// What `include` added, relative to the include dir the app's build reads.
+    pub includes: BTreeMap<String, Vec<u8>>,
     pub trace: Vec<Observation>,
     pub logs: Vec<(Level, String)>,
     /// Paths and variable names that were denied, in call order, for the build report.
@@ -583,6 +590,8 @@ pub struct Loaded {
     module: Module,
     sha256: String,
     declared: Option<Abi>,
+    /// Whether it imports `include`, which needs [`INCLUDE_ABI`].
+    includes: bool,
 }
 
 impl Loaded {
@@ -649,11 +658,15 @@ impl Runtime {
             }
         };
         check_shape(&module).map_err(load)?;
+        let includes = module
+            .imports()
+            .any(|i| i.module() == "trug" && i.name() == "include");
         Ok(Loaded {
             name: name.to_owned(),
             module,
             sha256,
             declared: None,
+            includes,
         })
     }
 
@@ -774,6 +787,12 @@ impl Runtime {
             )));
         }
         abi.check(ABI).map_err(mismatch)?;
+        if loaded.includes && abi < INCLUDE_ABI {
+            return Err(mismatch(format!(
+                "imports `trug::include`, added in module ABI {INCLUDE_ABI}, but declares ABI {abi}; \
+                 declare abi = \"{INCLUDE_ABI}\" or newer"
+            )));
+        }
         let len = i32::try_from(input.len()).map_err(|_| Error::Trap {
             module: loaded.name.clone(),
             message: "input too large".into(),
@@ -1083,9 +1102,26 @@ fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
     }
 }
 
-fn write(caller: &mut Caller<'_, State>, raw: &str, data: Vec<u8>) -> wasmtime::Result<i32> {
+/// Which output set `write` or `include` adds to.
+#[derive(Clone, Copy)]
+enum Set {
+    Dist,
+    Include,
+}
+
+/// Adds a file to the `write` or `include` set; both share the write quotas.
+fn write(
+    caller: &mut Caller<'_, State>,
+    set: Set,
+    raw: &str,
+    data: Vec<u8>,
+) -> wasmtime::Result<i32> {
     let state = caller.data_mut();
     let limits = state.sandbox.limits;
+    let (call, inside) = match set {
+        Set::Dist => ("wrote", "dist"),
+        Set::Include => ("included", "the include dir"),
+    };
     let fail = |state: &mut State, code: i64, message: String| -> i32 {
         state.error(code, message);
         code as i32
@@ -1094,13 +1130,22 @@ fn write(caller: &mut Caller<'_, State>, raw: &str, data: Vec<u8>) -> wasmtime::
         return Ok(fail(
             state,
             INVALID_PATH,
-            format!("invalid output path {raw:?}: must be a relative path inside dist"),
+            format!("invalid output path {raw:?}: must be a relative path inside {inside}"),
         ));
     };
-    if state.outcome.files.contains_key(&rel) {
-        return Err(wasmtime::Error::msg(format!("wrote {rel:?} twice")));
+    let files = match set {
+        Set::Dist => &state.outcome.files,
+        Set::Include => &state.outcome.includes,
+    };
+    if files.contains_key(&rel) {
+        return Err(wasmtime::Error::msg(format!("{call} {rel:?} twice")));
     }
-    if state.outcome.files.len() >= limits.write_files {
+    let count = state
+        .outcome
+        .files
+        .len()
+        .saturating_add(state.outcome.includes.len());
+    if count >= limits.write_files {
         return Ok(fail(
             state,
             QUOTA,
@@ -1119,7 +1164,10 @@ fn write(caller: &mut Caller<'_, State>, raw: &str, data: Vec<u8>) -> wasmtime::
         ));
     }
     state.write_bytes = total;
-    state.outcome.files.insert(rel, data);
+    match set {
+        Set::Dist => state.outcome.files.insert(rel, data),
+        Set::Include => state.outcome.includes.insert(rel, data),
+    };
     Ok(0)
 }
 
@@ -1163,7 +1211,16 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         |mut caller: Caller<'_, State>, ptr: i32, len: i32, data: i32, data_len: i32| {
             let path = guest_str(&mut caller, ptr, len)?;
             let data = guest_bytes(&mut caller, data, data_len)?;
-            write(&mut caller, &path, data)
+            write(&mut caller, Set::Dist, &path, data)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "include",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32, data: i32, data_len: i32| {
+            let path = guest_str(&mut caller, ptr, len)?;
+            let data = guest_bytes(&mut caller, data, data_len)?;
+            write(&mut caller, Set::Include, &path, data)
         },
     )?;
     linker.func_wrap(

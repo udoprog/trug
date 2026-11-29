@@ -561,7 +561,14 @@ impl Pipeline {
                                     .map(|output| {
                                         seen.inputs.extend(output.run.inputs.clone());
                                         seen.watch.extend(output.run.watch.iter().cloned());
-                                        let mut outputs = Outputs::default();
+                                        let mut outputs = Outputs {
+                                            includes: output
+                                                .includes
+                                                .into_iter()
+                                                .map(|(path, bytes)| (path, bytes.into()))
+                                                .collect(),
+                                            ..Outputs::default()
+                                        };
                                         for (path, bytes) in output.files {
                                             outputs = outputs.file(
                                                 path,
@@ -594,6 +601,14 @@ impl Pipeline {
             }
         }
 
+        // Checked whether or not there is an app to read them.
+        let includes = crate::stage::include_set(
+            steps
+                .iter()
+                .filter(|(id, _)| matches!(id, StepId::Module(_)))
+                .map(|(_, outputs)| outputs),
+        )?;
+
         records
             .statics
             .resize_with(plan.statics.len(), Slot::default);
@@ -623,9 +638,13 @@ impl Pipeline {
         if let Some((metadata, metadata_hash)) = &metadata {
             // A hook can write anywhere, so cargo's own fingerprints are the check.
             let hooks = !request.config.hooks.is_empty();
+            // Under the target dir, which cargo's dep-info inputs leave out: the key holds it.
+            let include_dir = include_dir(metadata);
+            let include_hash = crate::stage::stage_includes(&includes, &include_dir)?;
             let key = Key::new("cargo")
                 .debug(&(&query, request.release, request.jobs))
                 .bytes(metadata_hash)
+                .bytes(&include_hash)
                 .finish();
             let wasm = match records.cargo.reuse(&key, &walk) {
                 Some(found) => {
@@ -640,7 +659,7 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let wasm = cargo_build(&query, request);
+                                let wasm = cargo_build(&query, request, &include_dir);
                                 let (inputs, found) = cargo_inputs(metadata, wasm.as_ref().ok());
                                 seen.inputs = inputs;
                                 seen.inputs.extend(metadata_inputs);
@@ -1226,7 +1245,24 @@ fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> 
     }
 }
 
-fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> {
+/// Where the modules' include set is staged for the app's build: `<target>/trug/include`,
+/// passed to cargo as `TRUG_INCLUDE_DIR`.
+fn include_dir(metadata: &Metadata) -> PathBuf {
+    metadata
+        .target_directory
+        .as_std_path()
+        .join("trug")
+        .join("include")
+}
+
+/// The environment variable that names the include dir to the app's build scripts.
+pub const INCLUDE_DIR_ENV: &str = "TRUG_INCLUDE_DIR";
+
+fn cargo_build(
+    query: &Query,
+    request: &BuildRequest,
+    include_dir: &Path,
+) -> Result<PathBuf, Error> {
     let manifest = query
         .manifest_path
         .as_ref()
@@ -1263,6 +1299,7 @@ fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> 
             command.arg(flag);
         }
     }
+    command.env(INCLUDE_DIR_ENV, include_dir);
     if io::stderr().is_terminal() {
         // Cargo draws no progress bar when its stderr is a pipe.
         command.env("CARGO_TERM_PROGRESS_WHEN", "always");

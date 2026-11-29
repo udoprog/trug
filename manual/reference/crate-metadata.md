@@ -66,7 +66,7 @@ table = "table"
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.0"
+abi = "1.1"
 wasm = "trug/module.wasm"
 capabilities = ["read"]
 ```

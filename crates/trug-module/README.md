@@ -9,8 +9,9 @@ Write [trug](https://crates.io/crates/trug) build modules.
 
 A module is a `cdylib` built for `wasm32-unknown-unknown` that trug runs in
 a sandbox during a build. It sees the project only through a [`Context`],
-which checks every call against the grants in `Trug.toml`, and adds files
-to `dist` with [`Context::write`].
+which checks every call against the grants in `Trug.toml`, adds files to
+`dist` with [`Context::write`], and hands files to the app's own build with
+[`Context::include`].
 
 ```rust
 use trug_module::musli::Decode;
@@ -42,7 +43,7 @@ The module crate opts in with `crate-type = ["cdylib", "rlib"]` and:
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.0"
+abi = "1.1"
 ```
 
 The `abi` is the module ABI version, `major.minor`, and must equal what the
@@ -52,8 +53,14 @@ trug speaks may declare that one instead, with `export!(run, abi = (1, 0))`,
 so that trug loads it too. A trug speaking `H.h` loads a module built for
 `M.m` when `M == H` and `m <= h`.
 
+| ABI | adds |
+|---|---|
+| `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
+| `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
+
 [`Context`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html
 [`Context::write`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html#method.write
+[`Context::include`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html#method.include
 [`musli::json`]: https://docs.rs/musli/latest/musli/json/index.html
 [`musli::Decode`]: https://docs.rs/musli/latest/musli/trait.Decode.html
 [`musli`]: https://docs.rs/musli/latest/musli/index.html

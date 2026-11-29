@@ -1,6 +1,7 @@
 # Wasm modules
 
 Status: design of card df7511eb; phases 1 and 2 (sections 1 to 7) are implemented.
+ABI 1.1 (the `include` import, section 4) is card 218c4ca2.
 The four decisions the user made on card 3477607b (2026-11-29) are marked
 **(user)**. The rest are design calls made here, each with its alternatives.
 
@@ -209,6 +210,7 @@ error code has a matching `last_error` message.
 | `stat` | `(path_ptr, path_len) -> i64` | `{kind, len}` as JSON, or `-2` |
 | `env` | `(name_ptr, name_len) -> i64` | the value of a granted environment variable, or `-2` if it is unset |
 | `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | adds a file to the module's output set |
+| `include` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | **1.1.** adds a file to the module's include set, for the app's build (section 4) |
 | `log` | `(level: i32, ptr, len)` | a warning or info line in the build report |
 | `fail` | `(ptr, len)` | sets the failure message |
 | `last_error` | `() -> i64` | the message for the last error code |
@@ -237,6 +239,10 @@ what the cache records (section 5).
   checked as `data-target-path` is today. They land in `dist/<dir>`
   through staging. Writing the same path twice is an error, as is two
   modules (or a module and another step) writing the same path.
+- **Includes** (1.1) add to a separate include set under the same path
+  rules, relative to the include dir; `dir` does not apply. Including a path
+  twice is an error, as is two modules including the same path (or one a
+  directory above the other's). They share the write quotas.
 - **Denials** fail the call, not the build. The module decides what to do
   with the error. trug also lists each denied path in the build report
   ("module X was denied `docs/a.md`; grant it with `read = [...]`"), so a
@@ -277,7 +283,8 @@ trug_module::export!(run);
 ```
 
 It lives in the trug repository, which becomes a workspace, and is published
-before the first registry module needs it.
+before the first registry module needs it. `ctx.include` (1.1) wraps the
+`include` import.
 
 ### Host side
 
@@ -350,6 +357,39 @@ config = { platforms = ["x86_64-linux", "aarch64-macos"], windows = "zip" }
   `output`. The step shows in the build report, and a failure names the
   module.
 
+**Includes: output the app compiles in (ABI 1.1).** A file in `dist` reaches
+the app only as a request after the wasm starts. For data the app needs on
+first render (trug-manual's `manual.json`: the navigation, the window title)
+that costs a request, a loading state and layout shift. Modules already run
+before cargo, so trug hands their include sets to the app's build:
+
+- After the modules step, trug merges every module's include set, failing on
+  a collision, and makes `<target>/trug/include/` hold exactly that set. A
+  file whose bytes are unchanged is not rewritten, so its modification time
+  stays and cargo does not rerun a build script for it; stale files are
+  removed. Without a Rust app the set is checked and written nowhere.
+- trug runs cargo with `TRUG_INCLUDE_DIR=<target>/trug/include`. The path is
+  stable, so cargo's `rerun-if-env-changed` does not fire between trug builds.
+- The cargo step's key holds the include set's hash. cargo's dep-info, which
+  the step's inputs come from, drops paths under the target dir, so without
+  this a changed include would reuse a stale wasm and `trug serve` would not
+  rebuild.
+- The app's `build.rs` uses the `trug-include` crate (`crates/trug-include`):
+  `trug_include::include(path, fallback)` copies the file into `OUT_DIR`,
+  emits `cargo::rerun-if-env-changed=TRUG_INCLUDE_DIR` and
+  `cargo::rerun-if-changed=<file>`, and returns where it went. With the
+  variable unset (`cargo test`, clippy, rust-analyzer) it writes the caller's
+  fallback and emits a `cargo::warning`; set but without the file, it fails,
+  since no module included it. A separate crate rather than a feature of
+  `trug-module`: build scripts are host code and need nothing of the guest
+  crate or musli.
+
+Alternatives: a `data-trug` directive inlining the file into index.html (the
+app would still decode it at run time, and the html grows with every page);
+having modules write into the app's source tree (breaks the sandbox's
+write-only-to-dist rule and dirties the checkout); a `TRUG_INCLUDE_DIR` per
+module (more variables, no gain once collisions are checked).
+
 There is no `data-trug` directive in this phase, because nothing a module
 emits yet needs a tag in index.html. A later `<link data-trug rel="module"
 data-package=...>`, replaced by markup the module returns, can be added
@@ -382,8 +422,8 @@ without breaking anything.
   | `stat p` | `{kind, len}`, or the error code |
   | `env n` | sha256 of the value, or unset |
 
-  The entry under `$TRUG_CACHE_DIR/modules/out/<key>/` stores the trace and
-  the output files. On a later build with the same key, trug replays the
+  The entry under `$TRUG_CACHE_DIR/modules/out/<key>/` stores the trace,
+  the output files and the includes. On a later build with the same key, trug replays the
   trace by repeating each observation against the file system and
   environment, without running wasm. If every one matches, it copies the
   stored files into staging. On the first mismatch, the module runs again
@@ -586,6 +626,13 @@ style opt-in that works today changes. New surface:
   `wasm` and `capabilities`.
 - CLI: `--locked` on build and serve, and `trug modules update`.
 - Rust-less builds, which are an error today.
+- ABI 1.1, additive: the `include` import (`ctx.include` in `trug-module`),
+  `TRUG_INCLUDE_DIR` in the app's cargo environment, and the `trug-include`
+  build-script crate. 1.0 modules load and run unchanged. A module importing
+  `include` must declare `abi = "1.1"`. `trug-module`'s `ABI` is now 1.1, so
+  `export!(run)` exports 1.1: a module whose metadata still says `"1.0"` and
+  that calls `export!(run)` without `abi = (1, 0)` is refused after it
+  upgrades `trug-module`, until it declares one or the other.
 
 `Trug.toml` is parsed with `deny_unknown_fields`, so older trug releases
 reject a `Trug.toml` that uses `[[module]]`. `[build] manifest` from the

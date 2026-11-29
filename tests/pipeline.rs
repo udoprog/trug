@@ -195,6 +195,11 @@ static FULL_APP: Mutex<()> = Mutex::new(());
 
 /// full-app and dep-a beside it, with `Trug.toml` as given.
 fn full_app(name: &str, toml: Option<&str>) -> (PathBuf, Builder) {
+    full_app_with(name, toml, |_| {})
+}
+
+/// [`full_app`], with `edit` run on the app's directory before the first build.
+fn full_app_with(name: &str, toml: Option<&str>, edit: impl FnOnce(&Path)) -> (PathBuf, Builder) {
     setup();
     let root = work_dir().join(name);
     let _ = std::fs::remove_dir_all(&root);
@@ -204,6 +209,7 @@ fn full_app(name: &str, toml: Option<&str>) -> (PathBuf, Builder) {
     if let Some(toml) = toml {
         std::fs::write(app.join("Trug.toml"), toml).unwrap();
     }
+    edit(&app);
     let config = Config::load(&app.join("Trug.toml")).unwrap();
     let builder = Builder::new(&app, config);
     (root, builder)
@@ -273,5 +279,79 @@ fn hooks_always_run_and_so_does_cargo() {
     assert!(again.reused.contains(&StepId::Bindgen));
     assert!(again.reused.contains(&StepId::Style(0)));
     builder.assert_fresh();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The bytes of the wasm in `dist`.
+fn dist_wasm(dist: &Path) -> Vec<u8> {
+    snapshot(dist)
+        .into_iter()
+        .find(|(path, _)| path.extension().is_some_and(|e| e == "wasm"))
+        .map(|(_, bytes)| bytes)
+        .unwrap()
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+// A module includes a file the app compiles in through `trug-include`: an edit to what the module
+// reads reruns the module and cargo, and the new bytes reach the wasm.
+#[test]
+#[ignore]
+fn module_includes_reach_the_app_build() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let includer = manifest.join("tests/modules/includer");
+    let helper = manifest.join("crates/trug-include");
+    let toml = format!(
+        "[[module]]\npackage = \"includer-module\"\npath = {includer:?}\nroot = \"..\"\nread = [\"include.txt\"]\n"
+    );
+    let (root, mut builder) = full_app_with("pipeline-include", Some(&toml), |app| {
+        append(
+            &app.join("Cargo.toml"),
+            &format!("\n[build-dependencies]\ntrug-include = {{ path = {helper:?} }}\n"),
+        );
+        std::fs::write(
+            app.join("build.rs"),
+            "fn main() -> Result<(), trug_include::Error> {\n    \
+             trug_include::include(\"include.txt\", b\"fallback\")?;\n    Ok(())\n}\n",
+        )
+        .unwrap();
+        let lib = std::fs::read_to_string(app.join("src/lib.rs")).unwrap();
+        let lib = lib.replace(
+            "show(\"wasm ran 42\");",
+            "show(include_str!(concat!(env!(\"OUT_DIR\"), \"/include.txt\")));",
+        );
+        std::fs::write(app.join("src/lib.rs"), lib).unwrap();
+        // Outside the app's package, which its build script makes a watched tree: only the
+        // include set's hash in the cargo key reruns cargo.
+        std::fs::write(app.join("../include.txt"), "marker-one").unwrap();
+    });
+    let first = builder.build();
+    assert!(first.started.contains(&"modules"), "{:?}", first.started);
+    let dist = builder.request.config.paths(&builder.request.root).dist;
+    let wasm = dist_wasm(&dist);
+    assert!(contains(&wasm, "marker-one"));
+    assert!(!contains(&wasm, "fallback"));
+    assert_eq!(std::fs::read(dist.join("included.txt")).unwrap(), b"yes");
+
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"]);
+    assert!(again.reused.contains(&StepId::Cargo), "{:?}", again.reused);
+
+    std::fs::write(root.join("include.txt"), "marker-two").unwrap();
+    let included = builder.build();
+    assert_eq!(
+        included.started,
+        ["modules", "cargo", "wasm-bindgen", "output", "swap"]
+    );
+    let wasm = dist_wasm(&dist);
+    assert!(contains(&wasm, "marker-two"));
+    assert!(!contains(&wasm, "marker-one"));
+    builder.assert_fresh();
+
     let _ = std::fs::remove_dir_all(&root);
 }

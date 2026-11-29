@@ -23,6 +23,8 @@ fn file(root: &Path, rel: &str, contents: &str) {
 struct Wat {
     data: Vec<u8>,
     body: String,
+    /// Imports `include`; the module then exports this ABI, 1.1 unless set.
+    include: Option<Abi>,
 }
 
 impl Wat {
@@ -53,6 +55,18 @@ impl Wat {
         self
     }
 
+    fn include(mut self, path: &str, data: &str) -> Self {
+        let (p, l) = self.str(path);
+        let (d, dl) = self.str(data);
+        writeln!(
+            self.body,
+            "(call $code (call $include (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl})))"
+        )
+        .unwrap();
+        self.include.get_or_insert(INCLUDE_ABI);
+        self
+    }
+
     fn raw(mut self, body: &str) -> Self {
         self.body.push_str(body);
         self
@@ -60,6 +74,13 @@ impl Wat {
 
     fn build(self) -> Vec<u8> {
         let data: String = self.data.iter().map(|b| format!("\\{b:02x}")).collect();
+        let (include, abi) = match self.include {
+            Some(abi) => (
+                r#"(import "trug" "include" (func $include (param i32 i32 i32 i32) (result i32)))"#,
+                abi.encode(),
+            ),
+            None => ("", Abi::new(1, 0).encode()),
+        };
         let wat = format!(
             r#"(module
   (import "trug" "read" (func $read (param i32 i32) (result i64)))
@@ -70,9 +91,10 @@ impl Wat {
   (import "trug" "log" (func $log (param i32 i32 i32)))
   (import "trug" "fail" (func $fail (param i32 i32)))
   (import "trug" "last_error" (func $last_error (result i64)))
+  {include}
   (memory (export "memory") 2)
   (global $heap (mut i32) (i32.const 65536))
-  (func (export "trug_abi") (result i32) (i32.const 0x10000))
+  (func (export "trug_abi") (result i32) (i32.const {abi}))
   (func (export "trug_alloc") (param $len i32) (result i32)
     (local $p i32)
     (local.set $p (global.get $heap))
@@ -297,6 +319,69 @@ fn writes_collect_outputs() {
     assert_eq!(out.files["a/b.txt"], b"b");
     warn(&out, 0, "invalid output path");
     warn(&out, 1, "invalid output path");
+}
+
+#[test]
+fn includes_collect_apart_from_writes() {
+    let root = temp("include");
+    let wat = Wat::default()
+        .write("manual.json", "dist")
+        .include("manual.json", "app")
+        .include("a/b.json", "b")
+        .include("../x", "x")
+        .include("", "x");
+    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    assert_eq!(out.files.len(), 1);
+    assert_eq!(out.files["manual.json"], b"dist");
+    assert_eq!(out.includes.len(), 2);
+    assert_eq!(out.includes["manual.json"], b"app");
+    assert_eq!(out.includes["a/b.json"], b"b");
+    warn(&out, 0, "inside the include dir");
+    warn(&out, 1, "inside the include dir");
+}
+
+#[test]
+fn including_a_path_twice_fails_the_run() {
+    let root = temp("include-twice");
+    let wat = Wat::default().include("a.json", "1").include("a.json", "2");
+    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    assert!(
+        matches!(&error, Error::Trap { message, .. } if message.contains("included \"a.json\" twice")),
+        "{error}"
+    );
+}
+
+#[test]
+fn includes_share_the_write_quotas() {
+    let root = temp("include-quota");
+    let limits = Limits {
+        write_bytes: 4,
+        write_files: 2,
+        ..Limits::default()
+    };
+    let wat = Wat::default()
+        .write("a", "12")
+        .include("b", "123")
+        .include("c", "1")
+        .include("d", "1");
+    let out = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap();
+    warn(&out, 0, "write quota");
+    warn(&out, 1, "quota of 2 files");
+    assert_eq!(out.files.len(), 1);
+    assert_eq!(out.includes.len(), 1);
+}
+
+#[test]
+fn include_needs_abi_1_1() {
+    let root = temp("include-abi");
+    let mut wat = Wat::default().include("a.json", "1");
+    wat.include = Some(Abi::new(1, 0));
+    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "module test: imports `trug::include`, added in module ABI 1.1, but declares ABI 1.0; \
+         declare abi = \"1.1\" or newer"
+    );
 }
 
 #[test]

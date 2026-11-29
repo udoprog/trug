@@ -59,7 +59,7 @@ Anything else is refused with the module's name and what is wrong.
 
 ## ABI versions
 
-The ABI version is `major.minor`; this trug speaks `1.0`. A trug speaking
+The ABI version is `major.minor`; this trug speaks `1.1`. A trug speaking
 `H.h` loads a module built for `M.m` when `M == H` and `m <= h`. Otherwise the
 error says which side is newer: an older module needs rebuilding against the
 current `trug-module`, a newer one needs a newer trug.
@@ -68,6 +68,11 @@ A minor bump is additive (a new optional import or input field); a major bump
 is anything an existing module would misread. A module declares the oldest
 minor that has everything it uses, so older trugs of the same major still load
 it: `trug_module::export!(run, abi = (1, 0))`.
+
+| ABI | Adds |
+| --- | --- |
+| `1.0` | The exports, the input and the imports `read`, `list`, `stat`, `env`, `write`, `log`, `fail` and `last_error`. |
+| `1.1` | The `include` import. A module that imports it must declare `1.1` or newer; one declaring `1.0` is refused. |
 
 ## Guest exports
 
@@ -109,6 +114,7 @@ negative result is an error code, and `last_error` returns its message.
 | `stat` | `(path_ptr, path_len) -> i64` | `{"kind", "len"}` as JSON; `kind` is `"file"`, `"dir"` or `"other"`. |
 | `env` | `(name_ptr, name_len) -> i64` | The value of a granted environment variable; `-2` when it is unset. |
 | `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | Adds a file to the module's output. `0` on success. |
+| `include` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | ABI 1.1. Adds a file to the module's [include set](#includes), for the app's build. `0` on success. |
 | `log` | `(level: i32, ptr, len)` | A line in the build output: level `0` info, `1` warning. |
 | `fail` | `(ptr, len)` | Sets the message the build fails with when `trug_run` returns non-zero. |
 | `last_error` | `() -> i64` | The message of the last error code. |
@@ -142,15 +148,51 @@ There is no clock, randomness, network or process spawning, and no way to read
   relative and inside `dist`; writing the same path twice fails the run. Two
   modules, or a module and another build step, writing the same file fails the
   build.
+- **Includes** follow the same path rules, relative to the include dir (the
+  entry's `dir` does not apply). Including the same path twice fails the run;
+  two modules including the same path, or one a directory above the other's,
+  fails the build. A module's includes and its writes are apart: both may use
+  `manual.json`.
 - **Denied calls** fail the call, not the build. Each is also printed as a
   warning naming the grant that would allow it.
 - **Limits:** fuel (a run that uses it up fails with "out of fuel"), memory,
-  and quotas on bytes read, bytes written and files written. Defaults and keys
-  are in [Trug.toml](trug-toml.md#module).
+  and quotas on bytes read, bytes written and files written. Writes and
+  includes count against the same write quotas. Defaults and keys are in
+  [Trug.toml](trug-toml.md#module).
 
 A module built from source also runs its build scripts and proc macros when
 cargo builds it, outside the sandbox, like any Rust dependency. A prebuilt
 module runs nothing outside it.
+
+## Includes
+
+A module's include set is files for the app's own build to compile in,
+rather than files in `dist`. When the build has a Rust app, trug writes the
+include sets of every module to `<target>/trug/include/` after the modules
+run and before cargo, and runs cargo with `TRUG_INCLUDE_DIR` set to that
+directory. The directory then holds exactly the current set: a file whose
+bytes did not change is not rewritten, so its modification time stays, and a
+file no module includes any more is removed. Without a Rust app the include
+sets are checked but written nowhere.
+
+The cargo step's key holds the include set's hash. cargo's own dep-info leaves
+out paths under the target dir, so a changed include reruns cargo through this
+key; `trug serve` rebuilds the app when an include changes.
+
+The app reads a file from its `build.rs` with the
+[trug-include](https://docs.rs/trug-include) crate:
+`trug_include::include("manual.json", fallback)` copies
+`$TRUG_INCLUDE_DIR/manual.json` to `$OUT_DIR/manual.json` and prints
+`cargo::rerun-if-env-changed=TRUG_INCLUDE_DIR` and
+`cargo::rerun-if-changed=<the file>`. A build script that prints a `rerun-if`
+line no longer reruns on every change in its package, so one that relies on
+that prints its own `rerun-if-changed` lines.
+
+| `TRUG_INCLUDE_DIR` | `include` |
+| --- | --- |
+| set, file present | copies it |
+| set, file missing | fails: no module included it |
+| unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` and prints a `cargo::warning` |
 
 ## Caching
 
@@ -161,7 +203,8 @@ module runs nothing outside it.
   the limits. While a module runs, every `read`, `list`, `stat` and `env` call
   is recorded with a hash of its answer. On a later build with the same key,
   trug repeats those calls against the file system and environment without
-  running wasm; when every answer matches, the stored files are used. On the
+  running wasm; when every answer matches, the stored files and includes are
+  used. On the
   first mismatch the module runs again and the entry is replaced.
 - **Watching:** a module's `read` grants are what `trug serve` watches for
   it, so there is nothing else to declare. It watches the literal leading path

@@ -1,6 +1,7 @@
 //! What build steps produce, as data, and [`stage`], which writes it into staging and holds
 //! every check of one step's files against another's.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -75,6 +76,8 @@ pub(crate) struct Outputs {
     pub files: Vec<File>,
     /// The replacement tag of each directive, by its index in the document.
     pub links: Vec<(usize, String)>,
+    /// What a module included for the app's build, relative to the include dir.
+    pub includes: Vec<(PathBuf, Arc<[u8]>)>,
     pub value: Value,
 }
 
@@ -108,6 +111,12 @@ impl Outputs {
                 Blob::Staged => hasher.update(b"s"),
             }
             hasher.update([0]);
+        }
+        for (path, bytes) in &self.includes {
+            hasher.update(b"i");
+            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            hasher.update(Sha256::digest(bytes));
         }
         for (at, link) in &self.links {
             hasher.update(at.to_le_bytes());
@@ -192,6 +201,63 @@ fn check(steps: &[(StepId, &Outputs)]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The include set of every module's outputs, by path, failing when two of them include the
+/// same path or one a directory above the other's.
+pub(crate) fn include_set<'a>(
+    steps: impl IntoIterator<Item = &'a Outputs>,
+) -> Result<BTreeMap<PathBuf, Arc<[u8]>>, Error> {
+    let mut set = BTreeMap::new();
+    let mut by: Vec<(&Path, &Outputs)> = Vec::new();
+    for outputs in steps {
+        for (path, bytes) in &outputs.includes {
+            let overlap = |other: &Path| path.starts_with(other) || other.starts_with(path);
+            if let Some((_, other)) = by.iter().find(|(other, _)| overlap(other)) {
+                return Err(modules_error(format!(
+                    "{} includes {}, which module {} also includes",
+                    module_name(outputs),
+                    path.display(),
+                    module_name(other)
+                )));
+            }
+            by.push((path, outputs));
+            set.insert(path.clone(), bytes.clone());
+        }
+    }
+    Ok(set)
+}
+
+/// Makes `dir` hold exactly `set`: files whose bytes are unchanged are left alone, so their
+/// modification time stays and a build script's `rerun-if-changed` does not fire, and files
+/// no longer in the set are removed. Returns the set's hash, for the cargo step's key.
+pub(crate) fn stage_includes(
+    set: &BTreeMap<PathBuf, Arc<[u8]>>,
+    dir: &Path,
+) -> Result<[u8; 32], Error> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.to_owned(), e))?;
+    for stale in files_under(dir)? {
+        if !set.contains_key(&stale) {
+            let path = dir.join(&stale);
+            std::fs::remove_file(&path).map_err(|e| Error::Io(path, e))?;
+        }
+    }
+    let mut hasher = Sha256::new();
+    for (path, bytes) in set {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        hasher.update(Sha256::digest(bytes));
+        let to = dir.join(path);
+        if std::fs::read(&to).is_ok_and(|old| *old == **bytes) {
+            continue;
+        }
+        if to.is_dir() {
+            std::fs::remove_dir_all(&to).map_err(|e| Error::Io(to.clone(), e))?;
+        }
+        create_parent(&to)?;
+        std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn module_name(outputs: &Outputs) -> &str {
@@ -455,5 +521,86 @@ mod tests {
             kind: OutputKind::Style,
         }]);
         assert_ne!(a.hash(), c.hash());
+    }
+
+    fn includer(name: &str, includes: &[(&str, &str)]) -> Outputs {
+        Outputs {
+            includes: includes
+                .iter()
+                .map(|(path, data)| (PathBuf::from(path), Arc::from(data.as_bytes())))
+                .collect(),
+            ..module(name, &[])
+        }
+    }
+
+    #[test]
+    fn includes_from_two_modules_must_not_collide() {
+        let a = includer("a", &[("manual.json", "1"), ("x/y", "2")]);
+        let b = includer("b", &[("other.json", "3")]);
+        let set = include_set([&a, &b]).unwrap();
+        assert_eq!(set.len(), 3);
+        for (clash, path) in [
+            ("manual.json", "manual.json"),
+            ("x", "x"),
+            ("x/y/z", "x/y/z"),
+        ] {
+            let c = includer("c", &[(clash, "4")]);
+            assert_eq!(
+                include_set([&a, &c]).unwrap_err().to_string(),
+                format!("[[module]]: c includes {path}, which module a also includes")
+            );
+        }
+        // An include and a dist file are apart, and the include changes the hash.
+        let d = Outputs {
+            files: vec![bytes("manual.json", OutputKind::Module)],
+            ..module("d", &[])
+        };
+        assert_eq!(include_set([&a, &d]).unwrap().len(), 2);
+        assert_ne!(d.hash(), includer("d", &[("manual.json", "1")]).hash());
+        assert_ne!(
+            a.hash(),
+            includer("a", &[("manual.json", "9"), ("x/y", "2")]).hash()
+        );
+    }
+
+    #[test]
+    fn stages_exactly_the_include_set() {
+        let tmp = std::env::temp_dir().join(format!("trug-stage-includes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("include");
+        let a = includer("a", &[("manual.json", "1"), ("x/y", "2")]);
+        let first = stage_includes(&include_set([&a]).unwrap(), &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("x/y")).unwrap(), b"2");
+        let time = std::fs::metadata(dir.join("manual.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            stage_includes(&include_set([&a]).unwrap(), &dir).unwrap(),
+            first
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("manual.json"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            time
+        );
+
+        let b = includer("a", &[("manual.json", "changed"), ("x", "file now")]);
+        let second = stage_includes(&include_set([&b]).unwrap(), &dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            files_under(&dir).unwrap(),
+            [PathBuf::from("manual.json"), "x".into()]
+        );
+        assert_eq!(std::fs::read(dir.join("manual.json")).unwrap(), b"changed");
+
+        let empty = stage_includes(&BTreeMap::new(), &dir).unwrap();
+        assert_ne!(empty, second);
+        assert!(files_under(&dir).unwrap().is_empty());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

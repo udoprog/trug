@@ -45,6 +45,8 @@ pub struct ModuleRun {
     pub cached: bool,
     /// Written files relative to dist, with their sizes.
     pub files: Vec<(PathBuf, u64)>,
+    /// Included files relative to the include dir, with their sizes.
+    pub includes: Vec<(PathBuf, u64)>,
     /// What the context denied, in call order.
     pub denied: Vec<String>,
     /// Paths to watch: what the module observed and its grants' prefixes.
@@ -54,10 +56,12 @@ pub struct ModuleRun {
     pub inputs: Inputs,
 }
 
-/// One `[[module]]` entry's run and the files it wrote, relative to dist.
+/// One `[[module]]` entry's run, the files it wrote, relative to dist, and the files it
+/// included, relative to the include dir.
 pub struct ModuleOutput {
     pub run: ModuleRun,
     pub files: Vec<(PathBuf, Vec<u8>)>,
+    pub includes: Vec<(PathBuf, Vec<u8>)>,
 }
 
 /// Runs every module of `modules`; `staging` stays unreadable to them.
@@ -176,6 +180,11 @@ pub fn run(
             .into_iter()
             .map(|(rel, bytes)| (dir.join(rel), bytes))
             .collect();
+        let includes: Vec<_> = outcome
+            .includes
+            .into_iter()
+            .map(|(rel, bytes)| (PathBuf::from(rel), bytes))
+            .collect();
         runs.push(ModuleOutput {
             run: ModuleRun {
                 name: package.name.clone(),
@@ -185,11 +194,16 @@ pub fn run(
                     .iter()
                     .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
                     .collect(),
+                includes: includes
+                    .iter()
+                    .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
+                    .collect(),
                 denied: outcome.denied,
                 watch,
                 inputs,
             },
             files,
+            includes,
         });
     }
     Ok(runs)
@@ -357,6 +371,9 @@ struct Entry {
     denied: Vec<String>,
     /// Output paths, in order; the bytes of the n-th are in `files/<n>`.
     files: Vec<String>,
+    /// Include paths, in order; the bytes of the n-th are in `includes/<n>`.
+    #[serde(default)]
+    includes: Vec<String>,
 }
 
 const ENTRY: &str = "entry.json";
@@ -379,13 +396,17 @@ impl Cache {
         if !sandbox.replay(&entry.trace) {
             return None;
         }
-        let mut files = BTreeMap::new();
-        for (n, path) in entry.files.into_iter().enumerate() {
-            let bytes = std::fs::read(dir.join("files").join(n.to_string())).ok()?;
-            files.insert(path, bytes);
-        }
+        let stored = |sub: &str, paths: Vec<String>| {
+            let mut out = BTreeMap::new();
+            for (n, path) in paths.into_iter().enumerate() {
+                let bytes = std::fs::read(dir.join(sub).join(n.to_string())).ok()?;
+                out.insert(path, bytes);
+            }
+            Some(out)
+        };
         Some(Outcome {
-            files,
+            files: stored("files", entry.files)?,
+            includes: stored("includes", entry.includes)?,
             trace: entry.trace,
             logs: entry.logs,
             denied: entry.denied,
@@ -403,11 +424,14 @@ impl Cache {
             logs: outcome.logs.clone(),
             denied: outcome.denied.clone(),
             files: outcome.files.keys().cloned().collect(),
+            includes: outcome.includes.keys().cloned().collect(),
         };
         let written = (|| {
-            std::fs::create_dir_all(tmp.join("files"))?;
-            for (n, bytes) in outcome.files.values().enumerate() {
-                std::fs::write(tmp.join("files").join(n.to_string()), bytes)?;
+            for (sub, set) in [("files", &outcome.files), ("includes", &outcome.includes)] {
+                std::fs::create_dir_all(tmp.join(sub))?;
+                for (n, bytes) in set.values().enumerate() {
+                    std::fs::write(tmp.join(sub).join(n.to_string()), bytes)?;
+                }
             }
             std::fs::write(tmp.join(ENTRY), serde_json::to_vec(&entry)?)?;
             let _ = std::fs::remove_dir_all(&dir);

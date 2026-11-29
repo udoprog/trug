@@ -2648,6 +2648,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "trug-include"
+version = "0.1.0"
+
+[[package]]
 name = "trug-manual"
 version = "0.1.1"
 dependencies = [

@@ -6,8 +6,9 @@
 //!
 //! A module is a `cdylib` built for `wasm32-unknown-unknown` that trug runs in
 //! a sandbox during a build. It sees the project only through a [`Context`],
-//! which checks every call against the grants in `Trug.toml`, and adds files
-//! to `dist` with [`Context::write`].
+//! which checks every call against the grants in `Trug.toml`, adds files to
+//! `dist` with [`Context::write`], and hands files to the app's own build with
+//! [`Context::include`].
 //!
 //! ```no_run
 //! use trug_module::musli::Decode;
@@ -39,7 +40,7 @@
 //!
 //! ```toml
 //! [package.metadata.trug.module]
-//! abi = "1.0"
+//! abi = "1.1"
 //! ```
 //!
 //! The `abi` is the module ABI version, `major.minor`, and must equal what the
@@ -48,6 +49,11 @@
 //! trug speaks may declare that one instead, with `export!(run, abi = (1, 0))`,
 //! so that trug loads it too. A trug speaking `H.h` loads a module built for
 //! `M.m` when `M == H` and `m <= h`.
+//!
+//! | ABI | adds |
+//! |---|---|
+//! | `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
+//! | `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
 
 use std::fmt;
 
@@ -59,7 +65,7 @@ use musli::{Decode, DecodeOwned};
 pub use musli;
 
 /// The newest module ABI version this crate implements.
-pub const ABI: Abi = Abi::new(1, 0);
+pub const ABI: Abi = Abi::new(1, 1);
 
 /// A module ABI version, `major.minor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -240,6 +246,24 @@ impl Context {
         }
     }
 
+    /// Adds a file to the include set: files the app's own build compiles in,
+    /// rather than files in `dist`. trug writes the set to the directory it
+    /// passes to cargo as `TRUG_INCLUDE_DIR`, and the app's `build.rs` copies a
+    /// file from there (see the `trug-include` crate). The path is relative to
+    /// that directory; the module's `dir` does not apply. Includes count
+    /// against the same quotas as [`Context::write`].
+    ///
+    /// Added in ABI 1.1: a module that calls it must declare `abi = "1.1"` or
+    /// newer, and needs a trug that speaks 1.1.
+    pub fn include(&mut self, path: &str, data: impl AsRef<[u8]>) -> Result<(), Error> {
+        let data = data.as_ref();
+        let code = unsafe { sys::include(path.as_ptr(), path.len(), data.as_ptr(), data.len()) };
+        match code {
+            0 => Ok(()),
+            code => Err(error(i64::from(code))),
+        }
+    }
+
     pub fn info(&mut self, message: &str) {
         unsafe { sys::log(0, message.as_ptr(), message.len()) }
     }
@@ -360,6 +384,7 @@ mod sys {
         pub fn stat(ptr: *const u8, len: usize) -> i64;
         pub fn env(ptr: *const u8, len: usize) -> i64;
         pub fn write(ptr: *const u8, len: usize, data: *const u8, data_len: usize) -> i32;
+        pub fn include(ptr: *const u8, len: usize, data: *const u8, data_len: usize) -> i32;
         pub fn log(level: i32, ptr: *const u8, len: usize);
         pub fn fail(ptr: *const u8, len: usize);
         pub fn last_error() -> i64;
@@ -383,6 +408,9 @@ mod sys {
         super::DENIED
     }
     pub unsafe fn write(_: *const u8, _: usize, _: *const u8, _: usize) -> i32 {
+        -1
+    }
+    pub unsafe fn include(_: *const u8, _: usize, _: *const u8, _: usize) -> i32 {
         -1
     }
     pub unsafe fn log(_: i32, _: *const u8, _: usize) {}
