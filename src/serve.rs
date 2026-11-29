@@ -45,9 +45,14 @@ const RELOAD_SCRIPT: &str = concat!(
     ") no-repeat 2em 2em/24px;color:#fdd;font:13px/1.5 monospace;",
     "white-space:pre-wrap;cursor:pointer\";",
     "o.title=\"Click to dismiss\";o.onclick=()=>o.remove();document.documentElement.append(o)}",
-    "o.textContent=\"trug: build failed; serving the last good build\\n\\n\"+e.data})})()",
+    "o.textContent=\"trug: build failed; \"+(document.documentElement.hasAttribute(\"data-trug-no-build\")",
+    "?\"nothing built yet\":\"serving the last good build\")+\"\\n\\n\"+e.data})})()",
     "</script>"
 );
+
+/// Served for pages while there is no build to serve because the first one failed; the reload
+/// script shows the error over it.
+const NO_BUILD_PAGE: &str = "<!doctype html><html data-trug-no-build><meta charset=\"utf-8\"><title>trug: build failed</title><body></body></html>";
 
 /// What the reload stream sends.
 #[derive(Clone, Debug)]
@@ -388,6 +393,20 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
         found = read_file(&index).await.map(|data| (index, data));
     }
     let Some((path, data)) = found else {
+        let failed = site.inner.error.read().unwrap().is_some();
+        if site.inner.reload.is_some() && failed && rel.extension().is_none() {
+            // The first build failed: a page that shows its error and reloads once one works.
+            let mut response = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &site,
+                Body::from(inject_script(NO_BUILD_PAGE.as_bytes().to_vec())),
+            );
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            return response;
+        }
         return response(StatusCode::NOT_FOUND, &site, Body::from("not found"));
     };
     let data = if site.inner.reload.is_some() && content_type(&path).starts_with("text/html") {

@@ -163,8 +163,11 @@ module runs nothing outside it.
   trug repeats those calls against the file system and environment without
   running wasm; when every answer matches, the stored files are used. On the
   first mismatch the module runs again and the entry is replaced.
-- **Watching:** `trug serve` watches the files each module observed and the
-  literal leading directory of each `read` glob (`docs` for `docs/**/*.md`),
-  so a new matching file also rebuilds.
+- **Watching:** a module's `read` grants are what `trug serve` watches for
+  it, so there is nothing else to declare. It watches the literal leading path
+  of each `read` glob (`docs` for `docs/**/*.md`) from the start, under the
+  module's `root`, so a new matching file also rebuilds. It also watches the
+  files each run observed, failed runs included. A module that fails on the
+  first build rebuilds once its input is fixed.
 
 The cache directory is described in [Build tools and the cache](tools.md).

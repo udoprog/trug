@@ -196,11 +196,15 @@ struct Watched {
     dirs: Vec<PathBuf>,
     /// Files watched through their directory, which is watched non-recursively.
     files: Vec<PathBuf>,
+    /// Paths that do not exist yet, with the nearest existing ancestor they are watched
+    /// through, non-recursively; added properly once they appear.
+    missing: Vec<(PathBuf, PathBuf)>,
 }
 
 impl WatchHandle {
-    /// Watches each existing path not already covered; a file is watched through its directory
-    /// so editors that replace it are seen. Returns the paths that were added.
+    /// Watches each path not already covered; a file is watched through its directory so
+    /// editors that replace it are seen, and a missing path through its nearest existing
+    /// ancestor so its creation is seen. Returns the paths that were added.
     pub fn add(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(mut watched) = self.0.lock() else {
             return Vec::new();
@@ -209,9 +213,34 @@ impl WatchHandle {
         for path in paths {
             let covered = watched.dirs.iter().any(|d| path.starts_with(d))
                 || watched.files.iter().any(|f| f == path);
-            if covered || !path.exists() {
+            if covered {
                 continue;
             }
+            if !path.exists() {
+                let Some(ancestor) = path.ancestors().skip(1).find(|a| a.is_dir()) else {
+                    continue;
+                };
+                let known = watched.missing.iter().position(|(m, _)| m == path);
+                if known.is_some_and(|i| watched.missing[i].1 == ancestor) {
+                    continue;
+                }
+                let ok = match &mut watched.watcher {
+                    Some(watcher) => watcher.watch(ancestor, RecursiveMode::NonRecursive).is_ok(),
+                    None => true,
+                };
+                if !ok {
+                    continue;
+                }
+                match known {
+                    Some(i) => watched.missing[i].1 = ancestor.to_owned(),
+                    None => {
+                        watched.missing.push((path.clone(), ancestor.to_owned()));
+                        added.push(path.clone());
+                    }
+                }
+                continue;
+            }
+            watched.missing.retain(|(m, _)| m != path);
             let (target, mode) = if path.is_dir() {
                 (path.as_path(), RecursiveMode::Recursive)
             } else {
@@ -470,6 +499,51 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         assert_eq!(*counter.lock().unwrap(), 3);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_path_is_seen_when_it_appears() {
+        let dir = std::env::temp_dir().join(format!("trug-watch-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let file = dir.join("sub/name.txt");
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: Vec::new(),
+                ignore: Ignore::new(&dir, &[], vec![], None).unwrap(),
+                debounce: Duration::from_millis(50),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            {
+                let handle = handle.clone();
+                let file = file.clone();
+                move || {
+                    // As `trug serve` does: the granted paths again on each rebuild.
+                    handle.add(std::slice::from_ref(&file));
+                    Ok::<_, String>(())
+                }
+            },
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            handle.add(std::slice::from_ref(&file)),
+            std::slice::from_ref(&file)
+        );
+        assert!(handle.add(std::slice::from_ref(&file)).is_empty());
+
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        std::fs::write(&file, "x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }

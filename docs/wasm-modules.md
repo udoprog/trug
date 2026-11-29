@@ -393,10 +393,15 @@ without breaking anything.
 
   Denied calls are recorded too. Their answer only changes if the grants
   change, and the grants are part of the key.
-- **Watch:** after each run, the paths the module observed are added to the
-  watcher, and so is the fixed prefix of each `read` grant glob (for example
-  `docs/` for `docs/**/*.md`). That way a new file matching a grant also
-  triggers a rebuild. When a watched change touches only paths a module
+- **Watch:** the grants are the declaration of a module's inputs. At
+  startup, before anything runs, `trug serve` watches the fixed prefix of
+  each `read` grant glob (for example `docs/` for `docs/**/*.md`) under the
+  module's `root`, so a new file matching a grant triggers a rebuild. After
+  each run, failed ones included, the paths the module observed are added
+  too; a failed run returns its trace with the error. A prefix that does not
+  exist yet is watched through its nearest existing directory. A failed first
+  build does not stop `trug serve`: it shows the error and rebuilds when an
+  input changes. When a watched change touches only paths a module
   observed, the rebuild re-checks that module's trace. Any other change that
   rebuilds hits the module cache. A path module's source is watched when it
   is under a watched path, as for any crate today. A registry module only

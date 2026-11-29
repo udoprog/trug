@@ -488,3 +488,38 @@ fn build_errors_reach_connected_and_new_pages_until_a_reload() {
     read(&mut fresh);
     assert!(!fresh.contains("build-error"), "{fresh}");
 }
+
+#[test]
+fn a_failed_first_build_serves_pages_that_show_the_error() {
+    let dir = std::env::temp_dir().join(format!("trug-serve-nobuild-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    let site = Site::new(dir.clone(), &BTreeMap::new())
+        .unwrap()
+        .with_reload();
+    let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    let serving = site.clone();
+    rt.spawn(async move { serving.serve(listeners).await });
+
+    // No dist and no error: nothing to serve.
+    assert!(request(addr, "GET", "/").starts_with("HTTP/1.1 404"));
+
+    site.notify_error("module hello failed: name.txt: not found");
+    for path in ["/", "/docs/intro"] {
+        let page = request(addr, "GET", path);
+        assert!(page.starts_with("HTTP/1.1 503"), "{page}");
+        assert!(page.contains("data-trug-no-build"), "{page}");
+        assert!(page.contains("/_trug/reload"), "{page}");
+    }
+    assert!(request(addr, "GET", "/app.js").starts_with("HTTP/1.1 404"));
+
+    // The first good build is served as usual.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<p>index</p>").unwrap();
+    site.notify_reload();
+    let page = request(addr, "GET", "/");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("<p>index</p>"), "{page}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

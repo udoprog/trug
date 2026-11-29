@@ -53,6 +53,15 @@ impl fmt::Display for Error {
 }
 
 impl Error {
+    /// What `trug serve` should watch for this failure to be fixed: what the modules had
+    /// observed and may read when one of them failed; empty for other failures.
+    pub fn watch(&self) -> &[PathBuf] {
+        match self {
+            Error::Modules(crate::modules::Error::Failed { watch, .. }) => watch,
+            _ => &[],
+        }
+    }
+
     /// The error with what the terminal already showed of cargo, without ANSI codes: for a page.
     pub fn detail(&self) -> String {
         match self {
@@ -207,13 +216,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
         std::fs::read_to_string(&paths.target).map_err(|e| Error::Io(paths.target.clone(), e))?;
     let directives = html::directives(&html);
     let base = html::public_url_base(&html);
-    let public_url = normalize_url(
-        request
-            .public_url
-            .as_deref()
-            .or_else(|| base.as_ref().and_then(|b| b.attr("href")))
-            .unwrap_or("/"),
-    );
+    let public_url = public_url_of(request, base.as_ref());
     timer.report.public_url = public_url.clone();
     let plan = Plan::new(&directives, &paths)?;
     timer.report.watch.extend(plan.copied_files());
@@ -396,6 +399,24 @@ fn check_module_outputs(files: &[Output], modules: usize) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The public URL a build of `request` would use, without building: `--public-url`, else the
+/// target HTML's `<base data-trug-public-url>` (when it can be read), else `/`.
+pub fn public_url(request: &BuildRequest) -> String {
+    let target = request.config.paths(&request.root).target;
+    let html = std::fs::read_to_string(target).unwrap_or_default();
+    public_url_of(request, html::public_url_base(&html).as_ref())
+}
+
+fn public_url_of(request: &BuildRequest, base: Option<&html::Directive>) -> String {
+    normalize_url(
+        request
+            .public_url
+            .as_deref()
+            .or_else(|| base.and_then(|b| b.attr("href")))
+            .unwrap_or("/"),
+    )
 }
 
 pub fn normalize_url(url: &str) -> String {

@@ -46,6 +46,12 @@ pub enum Error {
     Command(String),
     /// A module that could not be loaded or whose run failed.
     Run(crate::module::Error),
+    /// A module run that failed, with what the step had to watch by then: the earlier
+    /// modules' paths and what the failed run observed and may read.
+    Failed {
+        error: crate::module::Error,
+        watch: Vec<PathBuf>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -59,7 +65,7 @@ impl fmt::Display for Error {
                 "{package}: [package.metadata.{METADATA_KEY}.{MODULE_KEY}]: {message}"
             ),
             Error::Command(message) => f.write_str(message),
-            Error::Run(error) => error.fmt(f),
+            Error::Run(error) | Error::Failed { error, .. } => error.fmt(f),
         }
     }
 }

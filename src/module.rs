@@ -695,6 +695,18 @@ impl Runtime {
         sandbox: &Arc<Sandbox>,
         input: &[u8],
     ) -> Result<Outcome, Error> {
+        self.run_traced(loaded, sandbox, input)
+            .map_err(|(error, _)| error)
+    }
+
+    /// As [`Runtime::run`], but a failed run also returns what it observed before it failed,
+    /// for `trug serve` to watch.
+    pub fn run_traced(
+        &self,
+        loaded: &Loaded,
+        sandbox: &Arc<Sandbox>,
+        input: &[u8],
+    ) -> Result<Outcome, (Error, Vec<Observation>)> {
         let limits = sandbox.limits;
         let state = State {
             sandbox: sandbox.clone(),
@@ -711,18 +723,43 @@ impl Runtime {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
+        let result = self.call(loaded, &mut store, limits.fuel, input);
+        let state = store.into_data();
+        match result {
+            Ok(0) => Ok(state.outcome),
+            Ok(code) => Err((
+                Error::Failed {
+                    module: loaded.name.clone(),
+                    message: state
+                        .failure
+                        .unwrap_or_else(|| format!("returned {code} without a message")),
+                },
+                state.outcome.trace,
+            )),
+            Err(error) => Err((error, state.outcome.trace)),
+        }
+    }
+
+    /// Instantiates the module in `store` and calls `trug_run`, returning its code.
+    fn call(
+        &self,
+        loaded: &Loaded,
+        store: &mut Store<State>,
+        fuel: u64,
+        input: &[u8],
+    ) -> Result<i32, Error> {
         let trap = |e: wasmtime::Error| Error::Trap {
             module: loaded.name.clone(),
             message: trap_message(&e),
         };
-        store.set_fuel(limits.fuel).map_err(trap)?;
+        store.set_fuel(fuel).map_err(trap)?;
         let instance = self
             .linker
-            .instantiate(&mut store, &loaded.module)
+            .instantiate(&mut *store, &loaded.module)
             .map_err(trap)?;
         let abi = instance
-            .get_typed_func::<(), i32>(&mut store, "trug_abi")
-            .and_then(|f| f.call(&mut store, ()))
+            .get_typed_func::<(), i32>(&mut *store, "trug_abi")
+            .and_then(|f| f.call(&mut *store, ()))
             .map_err(trap)?;
         let abi = Abi::decode(abi);
         let mismatch = |message: String| Error::Load {
@@ -742,30 +779,20 @@ impl Runtime {
             message: "input too large".into(),
         })?;
         let ptr = instance
-            .get_typed_func::<i32, i32>(&mut store, "trug_alloc")
-            .and_then(|f| f.call(&mut store, len))
+            .get_typed_func::<i32, i32>(&mut *store, "trug_alloc")
+            .and_then(|f| f.call(&mut *store, len))
             .map_err(trap)?;
         let memory = instance
-            .get_memory(&mut store, "memory")
+            .get_memory(&mut *store, "memory")
             .ok_or_else(|| wasmtime::Error::msg("no memory export"))
             .map_err(trap)?;
         memory
-            .write(&mut store, ptr as u32 as usize, input)
+            .write(&mut *store, ptr as u32 as usize, input)
             .map_err(|e| trap(e.into()))?;
-        let code = instance
-            .get_typed_func::<(i32, i32), i32>(&mut store, "trug_run")
-            .and_then(|f| f.call(&mut store, (ptr, len)))
-            .map_err(trap)?;
-        let state = store.into_data();
-        if code != 0 {
-            return Err(Error::Failed {
-                module: loaded.name.clone(),
-                message: state
-                    .failure
-                    .unwrap_or_else(|| format!("returned {code} without a message")),
-            });
-        }
-        Ok(state.outcome)
+        instance
+            .get_typed_func::<(i32, i32), i32>(&mut *store, "trug_run")
+            .and_then(|f| f.call(&mut *store, (ptr, len)))
+            .map_err(trap)
     }
 }
 

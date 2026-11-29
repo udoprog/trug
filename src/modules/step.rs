@@ -71,7 +71,7 @@ pub fn run(
         .as_ref()
         .map(|dir| Cache::new(dir.join("out")));
     let mut written: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut runs = Vec::new();
+    let mut runs: Vec<ModuleRun> = Vec::new();
     for (module, module_root) in modules.iter().zip(&roots) {
         let key = normalize(&module.package);
         let Some(package) = resolved.iter().find(|r| normalize(&r.name) == key) else {
@@ -114,7 +114,17 @@ pub fn run(
                     .load(&package.name, &wasm)
                     .map_err(Error::Run)?
                     .declared(package.metadata.abi);
-                let outcome = runtime.run(&loaded, &sandbox, &input).map_err(Error::Run)?;
+                let outcome =
+                    runtime
+                        .run_traced(&loaded, &sandbox, &input)
+                        .map_err(|(error, trace)| {
+                            let mut watch: Vec<PathBuf> =
+                                runs.iter().flat_map(|r| r.watch.iter().cloned()).collect();
+                            watch.extend(watch_paths(&trace, &sandbox));
+                            watch.sort();
+                            watch.dedup();
+                            Error::Failed { error, watch }
+                        })?;
                 if let Some(cache) = &cache {
                     cache.store(&key, &outcome);
                 }
@@ -166,7 +176,7 @@ pub fn run(
             cached,
             files,
             denied: outcome.denied.clone(),
-            watch: watch_paths(&outcome.trace, &grants, sandbox.root()),
+            watch: watch_paths(&outcome.trace, &sandbox),
         });
     }
     Ok(runs)
@@ -248,8 +258,32 @@ fn output_dir(module: &Module) -> Result<PathBuf, Error> {
         .collect())
 }
 
-/// What a run observed and where its grants could match a new file, absolute.
-fn watch_paths(trace: &[Observation], grants: &Grants, root: &Path) -> Vec<PathBuf> {
+/// Where each module's `read` grants could match a file, absolute: what `trug serve` watches
+/// before any module has run, so a module whose first run fails still rebuilds once its
+/// input is fixed. A module whose `root` or grants are invalid is left out; the build
+/// reports those.
+pub fn grant_paths(modules: &[Module], project: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = modules
+        .iter()
+        .filter_map(|module| {
+            let root = module_root(module, project).ok()?;
+            let grants = Grants {
+                read: module.read.clone(),
+                env: Vec::new(),
+            };
+            let sandbox = Sandbox::new(&root, &grants).ok()?;
+            Some(watch_paths(&[], &sandbox))
+        })
+        .flatten()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What a run observed and where `sandbox`'s grants could match a new file, absolute.
+fn watch_paths(trace: &[Observation], sandbox: &Sandbox) -> Vec<PathBuf> {
+    let root = sandbox.root();
     let mut out: Vec<PathBuf> = trace
         .iter()
         .filter_map(|o| match o {
@@ -259,13 +293,7 @@ fn watch_paths(trace: &[Observation], grants: &Grants, root: &Path) -> Vec<PathB
             Observation::Env { .. } => None,
         })
         .collect();
-    for pattern in &grants.read {
-        let literal: Vec<&str> = pattern
-            .split('/')
-            .take_while(|p| !p.contains(['*', '?', '[', '{', '\\']))
-            .collect();
-        out.push(root.join(literal.join("/")));
-    }
+    out.extend(sandbox.grant_prefixes().map(|prefix| root.join(prefix)));
     out.sort();
     out.dedup();
     out

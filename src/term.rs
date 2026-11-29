@@ -86,6 +86,8 @@ struct State {
     drawn: bool,
     /// When a proxy warning last printed, and how many were held back since.
     proxy: Option<(Instant, u32)>,
+    /// `trug serve`'s first build failed and none has succeeded since: nothing is served.
+    unbuilt: bool,
 }
 
 pub struct Term {
@@ -103,6 +105,7 @@ impl Term {
                 generation: 0,
                 drawn: false,
                 proxy: None,
+                unbuilt: false,
             }),
         })
     }
@@ -311,6 +314,7 @@ impl Term {
 
     /// The `Finished` line, after a table of what the build wrote when `files`.
     pub fn finished(&self, report: &Report, release: bool, took: Duration, files: bool) {
+        self.set_unbuilt(false);
         if self.options.quiet {
             return;
         }
@@ -442,12 +446,28 @@ impl Term {
         self.status("Reloaded", &format!("{pages} page{plural}"));
     }
 
+    /// After `trug serve`'s first build failed: there is nothing to serve until a change
+    /// rebuilds it.
+    pub fn first_build_failed(&self, error: &str) {
+        self.set_unbuilt(true);
+        self.build_failed(error);
+    }
+
     fn build_failed(&self, error: &str) {
         self.error(error);
         if !self.options.quiet {
-            let line = self.status_line("Serving", Style::Yellow, "the last good build");
+            let unbuilt = self.state.lock().unwrap_or_else(|e| e.into_inner()).unbuilt;
+            let line = if unbuilt {
+                self.status_line("Waiting", Style::Yellow, "for a change to rebuild")
+            } else {
+                self.status_line("Serving", Style::Yellow, "the last good build")
+            };
             self.write(&line);
         }
+    }
+
+    fn set_unbuilt(&self, unbuilt: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).unbuilt = unbuilt;
     }
 }
 
@@ -749,6 +769,21 @@ mod tests {
         term.reporter().emit(&Event::BuildFailed("boom"));
         term.reloaded(1);
         assert_eq!(buffer.text(), "error: boom\n");
+    }
+
+    #[test]
+    fn failures_before_any_good_build_wait_for_a_change() {
+        let (term, buffer) = capture(Options::default());
+        term.first_build_failed("module m failed: boom");
+        term.reporter()
+            .emit(&Event::BuildFailed("module m failed: again"));
+        assert_eq!(
+            buffer.text(),
+            "error: module m failed: boom\n\
+             \x20    Waiting for a change to rebuild\n\
+             error: module m failed: again\n\
+             \x20    Waiting for a change to rebuild\n"
+        );
     }
 
     #[test]

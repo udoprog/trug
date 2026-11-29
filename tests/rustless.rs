@@ -198,3 +198,133 @@ fn a_module_reads_above_trug_toml_through_root() {
         "{stderr}"
     );
 }
+
+/// `trug serve` on `site`, its stderr read line by line on a thread; killed on drop.
+struct Serve {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    seen: String,
+}
+
+impl Serve {
+    fn start(site: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trug"))
+            .current_dir(site)
+            .env("TRUG_CACHE_DIR", site.join("cache"))
+            .env_remove("HELLO_USER")
+            .args(["serve", "--offline", "--port", "0"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: String::new(),
+        }
+    }
+
+    /// Waits for a stderr line containing `text` and returns it.
+    fn wait_for(&mut self, text: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push_str(&line);
+                    self.seen.push('\n');
+                    if line.contains(text) {
+                        return line;
+                    }
+                }
+                Err(_) => panic!("no {text:?} in:\n{}", self.seen),
+            }
+        }
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn get(addr: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
+    // Outside this repo: serve ignores the cargo target dir that `work_dir` is in.
+    let repo = std::env::temp_dir().join(format!("trug-serve-first-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    let site = repo.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/hello");
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head></head><body>hi</body></html>",
+    )
+    .unwrap();
+    // `name.txt` is granted above `Trug.toml`'s directory, outside what `[watch]` covers, and
+    // missing, so the first build fails inside the module.
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!(
+            "[[module]]\npackage = \"hello-module\"\npath = {hello:?}\nroot = \"..\"\n\
+             read = [\"name.txt\"]\nenv = [\"HELLO_USER\"]\nconfig = {{ greeting = \"Hi\" }}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut serve = Serve::start(&site);
+    serve.wait_for("hello-module");
+    serve.wait_for("for a change to rebuild");
+    let line = serve.wait_for("Serving");
+    let url = line.split_whitespace().last().unwrap().to_owned();
+    let addr = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let page = get(&addr, "/");
+    assert!(page.starts_with("HTTP/1.1 503"), "{page}");
+    assert!(page.contains("data-trug-no-build"), "{page}");
+    assert!(page.contains("build-error"), "{page}");
+    assert!(
+        serve.seen.contains("name.txt"),
+        "the missing grant is watched:\n{}",
+        serve.seen
+    );
+
+    std::fs::write(repo.join("name.txt"), "world\n").unwrap();
+    serve.wait_for("Reloaded");
+    assert_eq!(
+        std::fs::read_to_string(site.join("dist/hello.txt")).unwrap(),
+        "Hi, world!  name.txt"
+    );
+    let page = get(&addr, "/");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("hi"), "{page}");
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&repo);
+}

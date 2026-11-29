@@ -277,8 +277,20 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             };
             let start = Instant::now();
-            let report = trug::build::build(&request)?;
-            term.finished(&report, release, start.elapsed(), true);
+            // With watching, a failed first build is shown like any failed rebuild, and the
+            // server waits for a fix; without it, nothing could ever fix it.
+            let (public_url, observed, failed) = match trug::build::build(&request) {
+                Ok(report) => {
+                    term.finished(&report, release, start.elapsed(), true);
+                    (report.public_url, report.watch, None)
+                }
+                Err(error) if !no_watch => {
+                    term.first_build_failed(&error.to_string());
+                    let public_url = trug::build::public_url(&request);
+                    (public_url, error.watch().to_vec(), Some(error.detail()))
+                }
+                Err(error) => return Err(error.into()),
+            };
             let addresses = if addresses.is_empty() {
                 serve.addresses.unwrap_or_else(|| vec!["127.0.0.1".into()])
             } else {
@@ -287,10 +299,13 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             let port = port.or(serve.port).unwrap_or(8080);
             let mut site = trug::serve::Site::new(dist, &serve.headers)?
                 .with_proxies(&proxies)?
-                .with_public_url(&report.public_url)
+                .with_public_url(&public_url)
                 .with_reporter(term.reporter());
             if !no_watch {
                 site = site.with_reload();
+            }
+            if let Some(detail) = &failed {
+                site.notify_error(detail);
             }
             let proxied = proxies
                 .iter()
@@ -306,7 +321,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 Some(start_watch(
                     request,
                     ignore,
-                    &report.watch,
+                    &observed,
                     site.clone(),
                     term.clone(),
                 )?)
@@ -323,7 +338,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 let listeners = trug::serve::bind(&addresses, port).await?;
                 let urls = listeners
                     .iter()
-                    .map(|l| Ok(format!("http://{}{}", l.local_addr()?, report.public_url)))
+                    .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
                     .collect::<std::io::Result<Vec<_>>>()?;
                 term.banner(&urls, &proxied, &watching);
                 tokio::select! {
@@ -464,6 +479,8 @@ fn start_watch(
     term: Arc<Term>,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
     let root = request.root.clone();
+    // Each module's grants say where its inputs are, whether or not it has run yet.
+    let granted = trug::modules::step::grant_paths(&request.config.modules, &root);
     let mut settings = request.config.watch.clone();
     settings.ignore.extend(ignore);
     let paths = request.config.paths(&root);
@@ -503,8 +520,12 @@ fn start_watch(
             let term = term.clone();
             let site = site.clone();
             let handle = handle.clone();
+            let granted = granted.clone();
             move || {
                 let start = Instant::now();
+                // Anything granted that has appeared, such as a new directory on the way to a
+                // granted file.
+                handle.add(&granted);
                 match trug::build::build(&request) {
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
@@ -512,6 +533,7 @@ fn start_watch(
                         Ok(())
                     }
                     Err(error) => {
+                        handle.add(error.watch());
                         site.notify_error(&error.detail());
                         Err(error)
                     }
@@ -520,8 +542,9 @@ fn start_watch(
         },
         move || term.reloaded(site.notify_reload()),
     )?;
-    // Trug.lock pins the modules; the rest is what they observed or may read.
+    // Trug.lock pins the modules; the rest is what they may read or observed.
     let mut extra = vec![root.join(trug::modules::LOCK_FILE)];
+    extra.extend(granted);
     extra.extend(observed.iter().cloned());
     watch.extend(handle.add(&extra));
     Ok((watcher, watch))

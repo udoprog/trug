@@ -1,7 +1,10 @@
 # The dev server
 
 `trug serve` builds once, then serves `dist` over HTTP/1 and, unless
-`--no-watch`, rebuilds on changes and reloads open pages. It listens on every
+`--no-watch`, rebuilds on changes and reloads open pages. If that first build
+fails, `trug serve` still starts (unless `--no-watch`, where it exits with the
+error). It prints the error and waits for a change to rebuild; pages get the
+error overlay, over the previous `dist` if there is one. It listens on every
 address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 `--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
 
@@ -24,7 +27,10 @@ Each request is answered by the first of these that applies:
    usual. A directory serves its `index.html`.
 4. **The SPA fallback**: a path with no file and no extension gets
    `dist/index.html`.
-5. Otherwise 404.
+5. **No build yet**: while the first build has failed and there is no file to
+   serve, a path with no extension gets a 503 page that shows the error
+   overlay and reloads once a build succeeds.
+6. Otherwise 404.
 
 `dist` is looked up on every request, so each swapped-in build is served from
 the next request on. `[serve] headers` are added to every response trug
@@ -38,8 +44,14 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 - **What is watched:** each `[watch] watch` path (the project root by
   default), the style directories of crates that ship Sass, `Trug.lock`, the
   sources of `copy-file` directives, and for each module the files it read and
-  the directories its `read` grants name. Files are watched through their
-  directory, so editors that replace a file are seen.
+  the leading literal path of each `read` grant (`docs` for `docs/**/*.md`),
+  under its `root`. Grants are watched from the start, even outside the
+  `[watch]` paths and before the module has run, and what a module read is
+  watched after a failed run too. A module that fails on the first build
+  therefore rebuilds once you fix its input. Files are watched through their
+  directory, so editors that replace a file are seen. A path that does not
+  exist yet is watched through its nearest existing directory, so creating it
+  rebuilds.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
   in the project root, the app's cargo target directory, and paths matching
   `[watch] ignore` or `--ignore`.

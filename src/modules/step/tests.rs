@@ -165,7 +165,7 @@ fn keys_cover_the_input_grants_and_limits() {
 
 #[test]
 fn watch_paths_are_observations_and_grant_prefixes() {
-    let root = Path::new("/p");
+    let root = temp("watch-paths").canonicalize().unwrap();
     let trace = vec![
         Observation::Read {
             path: "a.txt".into(),
@@ -176,14 +176,75 @@ fn watch_paths_are_observations_and_grant_prefixes() {
             answer: module::Answer::Error(-1),
         },
     ];
-    let watch = watch_paths(&trace, &grants(&["docs/**/*.md", "a.txt", "*.toml"]), root);
+    let sandbox = Sandbox::new(&root, &grants(&["docs/**/*.md", "a.txt", "*.toml"])).unwrap();
+    let watch = watch_paths(&trace, &sandbox);
+    assert_eq!(watch, [root.clone(), root.join("a.txt"), root.join("docs")]);
+}
+
+#[test]
+fn grant_paths_are_under_each_modules_root_before_any_run() {
+    let base = temp("grant-paths");
+    let project = base.join("site");
+    std::fs::create_dir_all(project.join("content")).unwrap();
+    std::fs::create_dir_all(base.join("manual")).unwrap();
+    let modules: Vec<Module> = [
+        "package = \"a\"\npath = \"a\"\nread = [\"content/**/*.md\"]",
+        "package = \"b\"\npath = \"b\"\nroot = \"..\"\nread = [\"manual/*.md\", \"name.txt\"]",
+        "package = \"c\"\npath = \"c\"\nroot = \"gone\"\nread = [\"x/*\"]",
+    ]
+    .iter()
+    .map(|entry| toml::from_str(entry).unwrap())
+    .collect();
+    let base = base.canonicalize().unwrap();
     assert_eq!(
-        watch,
+        grant_paths(&modules, &project),
         [
-            PathBuf::from("/p"),
-            PathBuf::from("/p/a.txt"),
-            PathBuf::from("/p/docs")
+            base.join("manual"),
+            base.join("name.txt"),
+            base.join("site/content"),
         ]
+    );
+}
+
+/// Reads `a.txt`, then fails.
+fn failing() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "trug" "read" (func $read (param i32 i32) (result i64)))
+  (memory (export "memory") 2)
+  (global $heap (mut i32) (i32.const 65536))
+  (func (export "trug_abi") (result i32) (i32.const 0x10000))
+  (func (export "trug_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $p))
+  (func (export "trug_run") (param i32 i32) (result i32)
+    (drop (call $read (i32.const 0) (i32.const 5)))
+    (i32.const 1))
+  (data (i32.const 0) "a.txt"))"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_failed_run_returns_what_it_observed() {
+    let root = temp("failed-trace");
+    let granted = grants(&["a.txt"]);
+    let sandbox = Arc::new(Sandbox::new(&root, &granted).unwrap());
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = runtime.load("failing", &failing()).unwrap();
+    let Err((error, trace)) = runtime.run_traced(&loaded, &sandbox, b"{}") else {
+        panic!("the run should fail");
+    };
+    assert!(error.to_string().contains("failed"), "{error}");
+    assert!(
+        matches!(&trace[..], [Observation::Read { path, .. }] if path == "a.txt"),
+        "{trace:?}"
+    );
+    assert_eq!(
+        watch_paths(&trace, &sandbox),
+        [sandbox.root().join("a.txt")]
     );
 }
 
@@ -235,7 +296,7 @@ fn a_wider_root_reads_and_invalidates_outside_trug_toml() {
         run_in(&cache, open(), &wasm, &granted),
         (b"edited".to_vec(), false)
     );
-    let watch = watch_paths(&[], &granted, open().root());
+    let watch = watch_paths(&[], &open());
     assert_eq!(watch, [repo.canonicalize().unwrap().join("a.txt")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
