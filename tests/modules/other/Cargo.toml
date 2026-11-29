@@ -1,0 +1,8 @@
+[package]
+name = "other_module"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[package.metadata.trug.module]
+abi = 1

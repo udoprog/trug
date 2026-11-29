@@ -97,7 +97,8 @@ enum Command {
         #[command(flatten)]
         cargo: CargoArgs,
     },
-    /// Remove dist and trug's leftover staging directories; optionally also cargo's target and trug's tool cache.
+    /// Remove dist, trug's leftover staging directories and the modules' hidden workspace; optionally
+    /// also cargo's target and trug's tool cache.
     Clean {
         /// The Trug.toml to find dist with, as for `build`.
         #[arg(short, long)]
@@ -117,10 +118,31 @@ enum Command {
     },
     /// Update trug to the latest GitHub release.
     Update,
+    /// Manage the `[[module]]` crates in Trug.toml.
+    Modules {
+        #[command(subcommand)]
+        command: ModulesCommand,
+    },
     /// List the crates that ship styles, with their enabled features.
     Packages {
         #[command(flatten)]
         cargo: CargoArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModulesCommand {
+    /// Update the modules (or one) to the newest versions Trug.toml allows and write Trug.lock.
+    Update {
+        /// Only this module package.
+        package: Option<String>,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// The app's Cargo.toml, whose target dir holds the hidden workspace.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -327,6 +349,15 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             for path in trug::dist::clean(&dist)? {
                 term.status("Removed", &shown_path(&root, &path));
             }
+            let query = Query {
+                manifest_path: manifest_path.clone(),
+                ..Query::default()
+            };
+            let modules =
+                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
+            if trug::dist::remove(&modules.dir)? {
+                term.status("Removed", &shown_path(&root, &modules.dir));
+            }
             if cargo {
                 let mut command = std::process::Command::new("cargo");
                 command.arg("clean");
@@ -349,6 +380,26 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             }
         }
         Command::Update => trug::update::update(&term.reporter())?,
+        Command::Modules {
+            command:
+                ModulesCommand::Update {
+                    package,
+                    config,
+                    manifest_path,
+                    offline,
+                },
+        } => {
+            let (config, root) = load_config(config, None)?;
+            let query = Query {
+                manifest_path,
+                offline,
+                ..Query::default()
+            };
+            let workspace =
+                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
+            workspace.update(&config.modules, package.as_deref(), &query)?;
+            term.status("Updated", &shown_path(&root, &workspace.lock_path()));
+        }
         Command::Packages { cargo } => {
             for package in Query::from(cargo).packages()? {
                 let features = package.features.into_iter().collect::<Vec<_>>();
@@ -475,6 +526,23 @@ mod tests {
     fn clean_manifest_path_needs_cargo() {
         assert!(Cli::try_parse_from(["trug", "clean", "--manifest-path", "a"]).is_err());
         assert!(Cli::try_parse_from(["trug", "clean", "--cargo", "--tools", "-d", "out"]).is_ok());
+    }
+
+    #[test]
+    fn modules_update_takes_a_package() {
+        let cli = Cli::try_parse_from(["trug", "modules", "update", "a-mod", "--offline"]).unwrap();
+        let Command::Modules {
+            command: ModulesCommand::Update {
+                package, offline, ..
+            },
+        } = cli.command
+        else {
+            panic!("expected modules update");
+        };
+        assert_eq!(package.as_deref(), Some("a-mod"));
+        assert!(offline);
+        assert!(Cli::try_parse_from(["trug", "modules", "update"]).is_ok());
+        assert!(Cli::try_parse_from(["trug", "build", "--locked"]).is_ok());
     }
 
     #[test]

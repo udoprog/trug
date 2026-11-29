@@ -184,6 +184,9 @@ fn style_package<F: AsRef<str>>(
             message: "must be a table".to_owned(),
         });
     }
+    if !crate::modules::ships_styles(table) {
+        return Ok(None);
+    }
     let root = package
         .manifest_path
         .parent()

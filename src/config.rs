@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 pub const FILE_NAME: &str = "Trug.toml";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -20,6 +20,9 @@ pub struct Config {
     pub hooks: Vec<Hook>,
     #[serde(default)]
     pub proxy: Vec<Proxy>,
+    /// `[[module]]`: wasm modules whose output goes into dist.
+    #[serde(default, rename = "module")]
+    pub modules: Vec<Module>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -72,6 +75,55 @@ pub struct Proxy {
     /// Rewrite a request's `Origin` header to the backend's origin.
     #[serde(default)]
     pub change_origin: bool,
+}
+
+/// A `[[module]]` entry; see `docs/wasm-modules.md` §4.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    /// The module crate's package name.
+    pub package: String,
+    /// A cargo version requirement, resolved against crates.io.
+    pub version: Option<String>,
+    /// The module crate's directory, relative to `Trug.toml`.
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub build: ModuleBuild,
+    /// The output directory inside dist; `.` by default.
+    pub dir: Option<PathBuf>,
+    /// Read grants: globs relative to `Trug.toml`.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Environment variables the module may read.
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub limits: ModuleLimits,
+    /// Passed to the module as JSON, unread by trug.
+    #[serde(default)]
+    pub config: toml::Table,
+}
+
+/// Where a module's wasm comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleBuild {
+    /// The package's prebuilt wasm when it is from a registry or git, else built from source.
+    #[default]
+    Auto,
+    Source,
+    Prebuilt,
+}
+
+/// Overrides of a module's default run limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleLimits {
+    pub fuel: Option<u64>,
+    pub memory: Option<usize>,
+    pub read_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
+    pub write_files: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -199,6 +251,45 @@ command = "true"
         let config = Config::parse("[build]\nwasm_opt = false").unwrap();
         assert_eq!(config.build.wasm_opt, Some(false));
         assert!(Config::parse("[build]\nwasm_opt = \"no\"").is_err());
+    }
+
+    #[test]
+    fn parses_modules() {
+        let config = Config::parse(
+            r#"
+[[module]]
+package = "reinstallme-trug"
+version = "0.1"
+read = ["Cargo.toml", "docs/**/*.md"]
+env = ["HOME"]
+limits = { fuel = 10, write_files = 2 }
+config = { platforms = ["x86_64-linux"], windows = "zip" }
+
+[[module]]
+package = "local"
+path = "../local"
+build = "source"
+dir = "gen"
+"#,
+        )
+        .unwrap();
+        let [first, second] = config.modules.as_slice() else {
+            panic!("two modules");
+        };
+        assert_eq!(first.package, "reinstallme-trug");
+        assert_eq!(first.version.as_deref(), Some("0.1"));
+        assert_eq!(first.build, ModuleBuild::Auto);
+        assert_eq!(first.read, ["Cargo.toml", "docs/**/*.md"]);
+        assert_eq!(first.limits.fuel, Some(10));
+        assert_eq!(first.limits.memory, None);
+        assert_eq!(first.config["windows"].as_str(), Some("zip"));
+        assert_eq!(second.path.as_deref(), Some(Path::new("../local")));
+        assert_eq!(second.build, ModuleBuild::Source);
+        assert_eq!(second.dir.as_deref(), Some(Path::new("gen")));
+        assert!(second.config.is_empty());
+        assert!(Config::parse("[[module]]\npackage = \"a\"\nbuild = \"never\"").is_err());
+        assert!(Config::parse("[[module]]\npackage = \"a\"\ninputs = []").is_err());
+        assert!(Config::parse("[[module]]\npackage = \"a\"\nlimits = { time = 1 }").is_err());
     }
 
     #[test]

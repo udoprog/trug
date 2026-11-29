@@ -1,0 +1,13 @@
+[package]
+name = "tiny-module"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.trug.module]
+abi = 1
+wasm = "prebuilt.wasm"
+capabilities = ["read"]
