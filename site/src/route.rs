@@ -45,14 +45,13 @@ impl Route {
         }
     }
 
-    /// The window's title, once `manual` has loaded.
-    pub fn title(&self, manual: Option<&Manual>) -> String {
+    /// The window's title.
+    pub fn title(&self, manual: &Manual) -> String {
         match self {
             Route::Home { .. } => String::from("trug: build Rust apps for the browser"),
-            Route::Manual { page, .. } => match manual.map(|m| m.page(page)) {
-                Some(Some(page)) => format!("{} · trug manual", page.title),
-                Some(None) => String::from("Not found · trug manual"),
-                None => String::from("trug manual"),
+            Route::Manual { page, .. } => match manual.page(page) {
+                Some(page) => format!("{} · trug manual", page.title),
+                None => String::from("Not found · trug manual"),
             },
         }
     }

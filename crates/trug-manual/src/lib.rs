@@ -7,8 +7,8 @@
 //! `trug-manual` is a [trug](https://crates.io/crates/trug) build module. It
 //! reads a manual written for GitHub, a `README.md` contents page and the
 //! chapters it links to, and writes one JSON file with every page rendered to
-//! HTML and the navigation built from the contents. A Yew app fetches that
-//! file at startup with the `client` feature and renders it however it likes.
+//! HTML and the navigation built from the contents. The app compiles that file
+//! in, or fetches it at startup, and renders it however it likes.
 //!
 //! - **Reads as it does on GitHub.** Links between pages become site routes,
 //!   headings get GitHub's anchors, and links to the rest of the repository go
@@ -40,7 +40,8 @@
 //! | `source` | `"manual"` | the manual's directory, relative to the module's root |
 //! | `route` | `"#/manual/"` | the prefix of every page's route |
 //! | `blob` | none | the URL of the module's root; links leaving the manual are made relative to it, and fail the build without it |
-//! | `out` | `"manual.json"` | the file written to `dist` |
+//! | `deliver` | `"include"` | `"include"` hands the JSON to the app's build to compile in; `"dist"` writes it to `dist` to fetch |
+//! | `out` | `"manual.json"` | the JSON's path in the include set or in `dist` |
 //! | `more` | `"More pages"` | the title of the navigation group holding pages the contents don't reach |
 //!
 //! `source/README.md` is the contents page. Each of its second-level headings
@@ -62,13 +63,46 @@
 //!
 //! <br>
 //!
-//! ## The client
+//! ## The app
+//!
+//! By default the module includes the JSON in the app's build (module ABI
+//! 1.1), so the manual is there on the first render with no request. The
+//! app's `build.rs` picks it up with
+//! [trug-include](https://docs.rs/trug-include):
+//!
+//! ```toml
+//! [dependencies]
+//! trug-manual = { version = "0.1", default-features = false }
+//!
+//! [build-dependencies]
+//! trug-include = "0.1"
+//! ```
+//!
+//! ```rust,no_run
+//! // build.rs
+//! fn main() -> Result<(), trug_include::Error> {
+//!     trug_include::include("manual.json", b"")?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`include!`] then gives the manual as a `&'static Manual`, decoded on first
+//! use:
+//!
+//! ```rust,ignore
+//! let manual: &'static trug_manual::Manual = trug_manual::include!();
+//! ```
+//!
+//! An empty file, as the fallback above writes under plain `cargo test` or
+//! clippy, is an empty manual.
+//!
+//! With `deliver = "dist"`, the `client` feature's `trug_manual::fetch(url)`
+//! requests and decodes the file in the browser instead:
 //!
 //! ```toml
 //! trug-manual = { version = "0.1", default-features = false, features = ["client"] }
 //! ```
 //!
-//! `trug_manual::fetch(url)` requests and decodes the file in the browser.
 //! Elsewhere, [`Manual::from_json`] decodes it:
 //!
 //! ```
@@ -82,8 +116,8 @@
 //! # Ok(()) }
 //! ```
 //!
-//! The default `module` feature exports the module's wasm entry points, so a
-//! crate using the client turns default features off.
+//! The default `module` feature exports the module's wasm entry points, so an
+//! app turns default features off.
 
 use std::fmt;
 
@@ -99,6 +133,48 @@ mod client;
 #[cfg(feature = "client")]
 pub use self::client::fetch;
 
+/// The manual the module included in the app's build, as a `&'static`
+/// [`Manual`] decoded on first use. `include!()` reads `manual.json`, and
+/// `include!("path")` another `out`; the app's `build.rs` must copy the file
+/// into `OUT_DIR` with `trug_include::include` (see the [crate docs](crate)).
+///
+/// An empty file is an empty manual. A file that doesn't decode, from a module
+/// newer than this crate, is one too, and with the `client` feature the error
+/// goes to the browser's console.
+#[macro_export]
+macro_rules! include {
+    () => {
+        $crate::include!("manual.json")
+    };
+    ($path:literal) => {{
+        static MANUAL: ::std::sync::OnceLock<$crate::Manual> = ::std::sync::OnceLock::new();
+        MANUAL.get_or_init(|| {
+            $crate::__included(::core::include_str!(::core::concat!(
+                ::core::env!("OUT_DIR"),
+                "/",
+                $path
+            )))
+        })
+    }};
+}
+
+#[doc(hidden)]
+pub fn __included(json: &str) -> Manual {
+    if json.trim().is_empty() {
+        return Manual::empty();
+    }
+
+    match Manual::from_json(json) {
+        Ok(manual) => manual,
+        Err(error) => {
+            #[cfg(feature = "client")]
+            client::report(&error);
+            let _ = error;
+            Manual::empty()
+        }
+    }
+}
+
 /// The rendered manual, as the module writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct Manual {
@@ -110,6 +186,15 @@ pub struct Manual {
 }
 
 impl Manual {
+    /// A manual with no pages, under the default prefix.
+    pub fn empty() -> Self {
+        Self {
+            prefix: String::from("#/manual/"),
+            pages: Vec::new(),
+            navigation: Vec::new(),
+        }
+    }
+
     /// The page with `route`, which has no prefix.
     pub fn page(&self, route: &str) -> Option<&Page> {
         self.pages.iter().find(|page| page.route == route)
@@ -171,3 +256,16 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::{__included, Manual};
+
+    #[test]
+    fn included() {
+        assert_eq!(__included(""), Manual::empty());
+        assert_eq!(__included("not json"), Manual::empty());
+        let json = r##"{"prefix":"#/docs/","pages":[],"navigation":[]}"##;
+        assert_eq!(__included(json).prefix, "#/docs/");
+    }
+}

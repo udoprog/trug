@@ -194,6 +194,12 @@ that prints its own `rerun-if-changed` lines.
 | set, file missing | fails: no module included it |
 | unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` and prints a `cargo::warning` |
 
+[trug-manual](https://docs.rs/trug-manual) delivers its `manual.json` this
+way by default (`deliver = "include"`): the app's `build.rs` calls
+`trug_include::include("manual.json", b"")` and the app reads the manual with
+`trug_manual::include!()`. With `deliver = "dist"` it writes the file to
+`dist` for the app to fetch instead.
+
 ## Caching
 
 - **Compiled code** is cached under `$TRUG_CACHE_DIR/modules/compiled/`,

@@ -1,5 +1,5 @@
 //! trug's site: what trug is for, and its manual rendered from `manual/` by
-//! the trug-manual module into `manual.json`.
+//! the trug-manual module and compiled in.
 
 mod home;
 mod manual;
@@ -15,19 +15,13 @@ const STYLESHEET: &str = include_str!(concat!(env!("OUT_DIR"), "/style.css"));
 
 pub const GITHUB: &str = "https://github.com/udoprog/trug";
 
-/// Where the trug-manual module writes the manual, relative to the page.
-const MANUAL: &str = "manual.json";
-
-use std::rc::Rc;
-
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
 use sockel::{Cluster, Gap, Justify};
 
-use manual::{Loaded, ManualPage};
+use manual::ManualPage;
 use route::Route;
 
 fn current_route() -> Route {
@@ -38,7 +32,7 @@ fn current_route() -> Route {
 }
 
 /// Names the page in the window's title and shows its anchor, else its top.
-fn show(route: &Route, loaded: &Loaded) {
+fn show(route: &Route) {
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -46,7 +40,7 @@ fn show(route: &Route, loaded: &Loaded) {
     let document = window.document();
 
     if let Some(document) = &document {
-        document.set_title(&route.title(loaded.manual()));
+        document.set_title(&route.title(trug_manual::include!()));
     }
 
     let target = route
@@ -62,21 +56,6 @@ fn show(route: &Route, loaded: &Loaded) {
 #[function_component]
 fn App() -> Html {
     let route = use_state(current_route);
-    let loaded = use_state(|| Loaded::Loading);
-
-    {
-        let loaded = loaded.clone();
-
-        use_effect_with((), move |()| {
-            spawn_local(async move {
-                loaded.set(match trug_manual::fetch(MANUAL).await {
-                    Ok(manual) => Loaded::Ready(Rc::new(manual)),
-                    Err(error) => Loaded::Failed(error.to_string().into()),
-                });
-            });
-        });
-    }
-
     {
         let route = route.clone();
 
@@ -102,14 +81,12 @@ fn App() -> Html {
         });
     }
 
-    use_effect_with(((*route).clone(), (*loaded).clone()), |(route, loaded)| {
-        show(route, loaded)
-    });
+    use_effect_with((*route).clone(), show);
 
     let page = match &*route {
         Route::Home { .. } => html! { <home::Home /> },
         Route::Manual { page, .. } => html! {
-            <ManualPage loaded={(*loaded).clone()} route={AttrValue::from(page.clone())} />
+            <ManualPage manual={trug_manual::include!()} route={AttrValue::from(page.clone())} />
         },
     };
 
@@ -149,5 +126,9 @@ fn App() -> Html {
 }
 
 fn main() {
+    // Decoded before the first render, which then fits in one of yew's frames: past its 16 ms
+    // deadline yew paints before running effects, and a deep link would show the page's top
+    // before scrolling to its heading.
+    let _ = trug_manual::include!();
     yew::Renderer::<App>::new().render();
 }

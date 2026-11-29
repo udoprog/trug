@@ -214,3 +214,87 @@ fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The bytes of the wasm in `dist`.
+fn dist_wasm(dist: &Path) -> Vec<u8> {
+    let name = listing(dist)
+        .into_iter()
+        .find(|n| n.ends_with(".wasm"))
+        .unwrap();
+    std::fs::read(dist.join(name)).unwrap()
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+// trug-manual includes the manual in the app's build: `trug serve` rebuilds the app when a page
+// changes, with no `[watch]` entry for the manual.
+#[test]
+#[ignore]
+fn serve_rebuilds_the_app_when_an_included_manual_changes() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = work_dir().join("serve-manual");
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(&fixture("dep-a"), &root.join("dep-a"));
+    let app = root.join("app");
+    copy_dir(&fixture("full-app"), &app);
+    std::fs::create_dir_all(root.join("manual")).unwrap();
+    let readme = root.join("manual/README.md");
+    std::fs::write(&readme, "# Manual\n\nmarker-one\n").unwrap();
+
+    let module = manifest.join("crates/trug-manual");
+    let toml = std::fs::read_to_string(app.join("Trug.toml")).unwrap();
+    std::fs::write(
+        app.join("Trug.toml"),
+        format!(
+            "{toml}\n[[module]]\npackage = \"trug-manual\"\npath = {module:?}\nroot = \"..\"\n\
+             read = [\"manual/**/*.md\"]\n"
+        ),
+    )
+    .unwrap();
+    let helper = manifest.join("crates/trug-include");
+    let cargo = std::fs::read_to_string(app.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        format!("{cargo}\n[build-dependencies]\ntrug-include = {{ path = {helper:?} }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("build.rs"),
+        "fn main() -> Result<(), trug_include::Error> {\n    \
+         trug_include::include(\"manual.json\", b\"\")?;\n    Ok(())\n}\n",
+    )
+    .unwrap();
+    let lib = std::fs::read_to_string(app.join("src/lib.rs")).unwrap();
+    let lib = lib.replace(
+        "show(\"wasm ran 42\");",
+        "show(include_str!(concat!(env!(\"OUT_DIR\"), \"/manual.json\")));",
+    );
+    std::fs::write(app.join("src/lib.rs"), lib).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", work_dir().join("target"))
+        .env("TRUG_CACHE_DIR", work_dir().join("cache"))
+        .args(["serve", "--port", "0"]);
+    let mut serve = common::Serve::spawn(command);
+    serve.wait_for("Serving");
+    serve.wait_for("Watching");
+    let dist = app.join("dist");
+    assert!(contains(&dist_wasm(&dist), "marker-one"));
+    assert!(!dist.join("manual.json").exists());
+
+    std::fs::write(&readme, "# Manual\n\nmarker-two\n").unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("README.md"), "{line}");
+    serve.wait_for("Reloaded");
+    let wasm = dist_wasm(&dist);
+    assert!(contains(&wasm, "marker-two"));
+    assert!(!contains(&wasm, "marker-one"));
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&root);
+}

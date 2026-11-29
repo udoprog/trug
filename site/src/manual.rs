@@ -1,59 +1,23 @@
-use std::rc::Rc;
-
 use yew::prelude::*;
 
-use sockel::{Gap, LoadState, Loadable, NavItem, NavList, PageHead, SectionHead, Stack};
+use sockel::{Gap, NavItem, NavList, PageHead, SectionHead, Stack};
 use trug_manual::{Item, Manual};
 
 use crate::class;
 
-/// The manual as the app has it: fetched once, at startup.
-#[derive(Clone, PartialEq)]
-pub enum Loaded {
-    Loading,
-    Ready(Rc<Manual>),
-    Failed(AttrValue),
-}
-
-impl Loaded {
-    pub fn manual(&self) -> Option<&Manual> {
-        match self {
-            Loaded::Ready(manual) => Some(manual),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Properties, PartialEq)]
 pub struct ManualProps {
-    pub loaded: Loaded,
+    pub manual: &'static Manual,
     pub route: AttrValue,
 }
 
 #[function_component]
 pub fn ManualPage(props: &ManualProps) -> Html {
-    let (state, nav, article) = match &props.loaded {
-        Loaded::Loading => (LoadState::Loading, Html::default(), Html::default()),
-        Loaded::Failed(..) => (LoadState::Error, Html::default(), Html::default()),
-        Loaded::Ready(manual) => (
-            LoadState::Ready,
-            navigation(manual, &props.route),
-            article(manual, &props.route),
-        ),
-    };
-
-    let error = match &props.loaded {
-        Loaded::Failed(error) => Some(error.clone()),
-        _ => None,
-    };
-
     html! {
         <div class={class::MANUAL}>
-            <aside class={class::MANUAL_NAV}>{ nav }</aside>
+            <aside class={class::MANUAL_NAV}>{ navigation(props.manual, &props.route) }</aside>
             <main class={class::MANUAL_PAGE}>
-                <Loadable {state} rows={12} error="The manual could not be loaded." error_cause={error}>
-                    <Stack gap={Gap::Loose}>{ article }</Stack>
-                </Loadable>
+                <Stack gap={Gap::Loose}>{ article(props.manual, &props.route) }</Stack>
             </main>
         </div>
     }

@@ -1204,13 +1204,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "trug-manual"
+name = "trug-include"
 version = "0.1.0"
+
+[[package]]
+name = "trug-manual"
+version = "0.1.1"
 dependencies = [
  "musli",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
@@ -1219,6 +1220,7 @@ version = "0.0.0"
 dependencies = [
  "sockel",
  "sockel-build",
+ "trug-include",
  "trug-manual",
  "wasm-bindgen",
  "wasm-bindgen-futures",

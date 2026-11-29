@@ -15,6 +15,16 @@ struct Config {
     out: Option<String>,
     #[musli(default)]
     more: Option<String>,
+    #[musli(default)]
+    deliver: Option<String>,
+}
+
+/// Where the manual's JSON goes.
+enum Deliver {
+    /// The include set, for the app to compile in.
+    Include,
+    /// `dist`, for the app to fetch.
+    Dist,
 }
 
 /// Directories nested deeper than this are taken for a symlink loop.
@@ -22,6 +32,15 @@ const DEPTH: usize = 32;
 
 fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
     let config: Config = input.config()?;
+    let deliver = match config.deliver.as_deref() {
+        None | Some("include") => Deliver::Include,
+        Some("dist") => Deliver::Dist,
+        Some(other) => {
+            return Err(format!(
+                "deliver = {other:?}: expected \"include\" or \"dist\""
+            ));
+        }
+    };
     let source = match config
         .source
         .as_deref()
@@ -52,9 +71,18 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
 
     let json = manual.to_json().map_err(|e| e.to_string())?;
     let out = config.out.as_deref().unwrap_or("manual.json");
-    ctx.write(out, json)?;
+    let to = match deliver {
+        Deliver::Include => {
+            ctx.include(out, json)?;
+            "the include set"
+        }
+        Deliver::Dist => {
+            ctx.write(out, json)?;
+            "dist"
+        }
+    };
     ctx.info(&format!(
-        "rendered {} pages into {out} with {} images",
+        "rendered {} pages into {out} in {to} with {} images",
         manual.pages.len(),
         files.len()
     ));
@@ -93,4 +121,4 @@ fn collect(
     Ok(())
 }
 
-trug_module::export!(run, abi = (1, 0));
+trug_module::export!(run, abi = (1, 1));

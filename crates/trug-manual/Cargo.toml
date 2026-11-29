@@ -16,7 +16,7 @@ categories = ["development-tools", "wasm"]
 crate-type = ["cdylib", "rlib"]
 
 [package.metadata.trug.module]
-abi = "1.0"
+abi = "1.1"
 capabilities = ["read"]
 
 [features]
@@ -30,7 +30,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 trug-module = { version = "0.1.2", path = "../trug-module", optional = true }
 wasm-bindgen = { version = "0.2.130", optional = true }
 wasm-bindgen-futures = { version = "0.4.80", optional = true }
-web-sys = { version = "0.3.107", features = ["Response", "Window"], optional = true }
+web-sys = { version = "0.3.107", features = ["Response", "Window", "console"], optional = true }
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -39,3 +39,6 @@ panic = "deny"
 indexing_slicing = "deny"
 string_slice = "deny"
 arithmetic_side_effects = "deny"
+
+[dev-dependencies]
+trug-include = { path = "../trug-include" }

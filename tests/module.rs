@@ -142,6 +142,9 @@ fn manual_sandbox(root: &std::path::Path) -> Sandbox {
 const MANUAL_INPUT: &[u8] =
     br#"{"config":{"source":"manual","blob":"https://example.com/blob/main/"},"package":null,"release":true}"#;
 
+const MANUAL_DIST_INPUT: &[u8] =
+    br#"{"config":{"source":"manual","blob":"https://example.com/blob/main/","deliver":"dist"},"package":null,"release":true}"#;
+
 #[test]
 fn runs_trug_manual() {
     let runtime = Runtime::new(None).unwrap();
@@ -152,7 +155,10 @@ fn runs_trug_manual() {
     let sandbox = Arc::new(manual_sandbox(&root));
     let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
     assert!(outcome.denied.is_empty(), "{:?}", outcome.denied);
-    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
+    // Delivered through the include set by default, not dist.
+    assert!(!outcome.files.contains_key("manual.json"));
+    let manual: serde_json::Value =
+        serde_json::from_slice(&outcome.includes["manual.json"]).unwrap();
     assert_eq!(manual["prefix"], "#/manual/");
     let pages = manual["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 21);
@@ -184,6 +190,19 @@ fn runs_trug_manual() {
         ),
         "{error}"
     );
+
+    let error = runtime
+        .run(
+            &loaded,
+            &Arc::new(manual_sandbox(&root)),
+            br#"{"config":{"deliver":"inline"},"package":null,"release":true}"#,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(r#"deliver = "inline": expected "include" or "dist""#),
+        "{error}"
+    );
 }
 
 #[test]
@@ -212,7 +231,14 @@ fn trug_manual_ships_images() {
         Arc::new(Sandbox::new(root, &grants).unwrap())
     };
 
+    // Images go to dist whichever way the JSON is delivered.
     let outcome = runtime.run(&loaded, &sandbox(&root), MANUAL_INPUT).unwrap();
+    assert_eq!(outcome.files["images/demo.gif"], gif);
+    assert_eq!(outcome.includes.keys().collect::<Vec<_>>(), ["manual.json"]);
+    let outcome = runtime
+        .run(&loaded, &sandbox(&root), MANUAL_DIST_INPUT)
+        .unwrap();
+    assert!(outcome.includes.is_empty());
     assert_eq!(outcome.files["images/demo.gif"], gif);
     let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
     let html = manual["pages"][0]["html"].as_str().unwrap();
@@ -271,7 +297,7 @@ fn measure_trug_manual() {
     let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
     println!(
         "21 pages: {read} bytes read, {} bytes written, fuel {high} of {}",
-        outcome.files["manual.json"].len(),
+        outcome.includes["manual.json"].len(),
         Limits::default().fuel
     );
 }
