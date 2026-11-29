@@ -14,7 +14,7 @@ categories = ["development-tools", "wasm"]
 
 [workspace]
 members = ["crates/trug-include", "crates/trug-manual", "crates/trug-module"]
-exclude = [".claude", "target", "tests/fixtures", "tests/modules"]
+exclude = [".claude", ".kanban", "target", "tests/fixtures", "tests/modules"]
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
