@@ -1,5 +1,21 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[watch]
+watch = [".", "../manual"]
+ignore = ["target", "dist"]
+
 # install.sh is rendered by the reinstallme-trug module.
 [[module]]
 package = "reinstallme-trug"
 version = "0.1"
 config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "aarch64-macos"], version = "semver", windows = "zip" }
+
+# manual.json is rendered from ../manual by the trug-manual module.
+[[module]]
+package = "trug-manual"
+path = "../crates/trug-manual"
+root = ".."
+read = ["manual/**/*.md"]
+config = { source = "manual", blob = "https://github.com/udoprog/trug/blob/main/" }

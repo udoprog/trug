@@ -1,48 +1,13 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>trug</title>
-<meta name="description" content="Builds an app's CSS from its own Sass plus the Sass its crates ship.">
-<link rel="icon" type="image/svg+xml" href="icon.svg">
-<link rel="stylesheet" href="style.css">
-<link data-trug rel="copy-file" href="style.css">
-<link data-trug rel="copy-file" href="icon.svg">
-<link data-trug rel="copy-file" href="manual.html">
-</head>
-<body class="page">
-<main class="main">
-  <h1 class="title"><img class="logo" src="icon.svg" alt="" width="48" height="48">trug</h1>
-  <p class="lead">Builds Rust frontend apps for the browser: your crate compiled to WebAssembly, its Sass and the Sass its dependencies ship, written to a content-hashed <code>dist</code>. A failed build never replaces the last good one, and <code>trug serve</code> rebuilds and reloads as you edit. One binary, no Node, and moving from trunk is three renames.</p>
-
-  <h2 class="heading">Install</h2>
-  <div class="install">
-    <pre class="cmd" id="cmd">curl -fsSL https://udoprog.github.io/trug/install.sh | sh</pre>
-    <button class="copy" id="copy" type="button">Copy</button>
-  </div>
-  <p class="note">Installs into <code>~/.local/bin</code> (set <code>TRUG_INSTALL_DIR</code> to change it) on Linux and macOS. On Windows, download the zip from the releases.</p>
-
-  <h2 class="heading">Links</h2>
-  <ul class="links">
-    <li><a class="link" href="manual.html">Manual</a></li>
-    <li><a class="link" href="https://github.com/udoprog/trug">Repository</a></li>
-    <li><a class="link" href="https://github.com/udoprog/trug#readme">README</a></li>
-    <li><a class="link" href="https://docs.rs/trug">Documentation</a></li>
-    <li><a class="link" href="https://github.com/udoprog/trug/releases">Releases</a></li>
-  </ul>
-</main>
-<script>
-document.getElementById("copy").addEventListener("click", function (e) {
-  var button = e.currentTarget;
-  var text = document.getElementById("cmd").textContent;
-  navigator.clipboard.writeText(text).then(function () {
-    button.textContent = "Copied";
-    setTimeout(function () { button.textContent = "Copy"; }, 1500);
-  }, function () {
-    button.textContent = "Press Ctrl+C";
-  });
-});
-</script>
-</body>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="description" content="trug builds Rust frontend apps for the browser: your crate compiled to WebAssembly, its Sass and the Sass its crates ship, written to a content-hashed dist." />
+        <link data-trug rel="rust" href="Cargo.toml" />
+        <link data-trug rel="icon" type="image/svg+xml" href="icon.svg" />
+        <link data-trug rel="copy-file" href="icon.svg" />
+        <title>trug</title>
+    </head>
+    <body></body>
 </html>

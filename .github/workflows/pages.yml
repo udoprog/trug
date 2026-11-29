@@ -3,7 +3,7 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ["site/**"]
+    paths: ["site/**", "manual/**", "crates/trug-manual/**"]
   workflow_dispatch:
 
 permissions:
@@ -24,8 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - run: cargo build --release
-      - run: ../target/release/trug build --release --locked
+      - run: ../target/release/trug build --release --locked --public-url /trug/
         working-directory: site
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
