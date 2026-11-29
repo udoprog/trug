@@ -68,3 +68,31 @@ fn packages_lists_features() {
     assert!(text.contains("[base]"), "{text}");
     assert!(text.contains("custom-b 0.3.0"), "{text}");
 }
+
+#[test]
+fn missing_explicit_config_fails_build() {
+    let dir = std::env::temp_dir().join(format!("trug-cli-cfg-build-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = trug()
+        .current_dir(&dir)
+        .args(["build", "-c", "missing.toml"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing.toml"));
+    assert!(!dir.join("index.html").exists());
+}
+
+#[test]
+fn missing_explicit_config_keeps_dist_on_clean() {
+    let dir = std::env::temp_dir().join(format!("trug-cli-cfg-clean-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join("dist/keep.txt"), "x").unwrap();
+    let output = trug()
+        .current_dir(&dir)
+        .args(["clean", "-c", "missing.toml"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(dir.join("dist/keep.txt").exists());
+}

@@ -426,7 +426,11 @@ fn load_config(
     config: Option<PathBuf>,
     dist: Option<PathBuf>,
 ) -> Result<(trug::config::Config, PathBuf), Box<dyn std::error::Error>> {
+    let explicit = config.is_some();
     let path = config.unwrap_or_else(|| PathBuf::from(trug::config::FILE_NAME));
+    if explicit && !path.exists() {
+        return Err(format!("config file not found: {}", path.display()).into());
+    }
     let (mut config, root) = if path.exists() {
         let root = std::path::absolute(&path)?
             .parent()
