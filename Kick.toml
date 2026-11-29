@@ -1,2 +1,7 @@
+[wordmark]
+alt = "trug"
+src = "https://udoprog.github.io/trug/icon.svg"
+height = "64"
+
 [package]
 binaries = true
