@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>trug</title>
+  <rect width="32" height="32" rx="7" fill="#b7410e"/>
+  <path d="M8.5 15a7.5 7.5 0 0 1 15 0" fill="none" stroke="#fafaf8" stroke-width="2.5"/>
+  <path d="M4 15h24l-1.4 3.5H5.4zM6.2 20.5h19.6L24 25H8z" fill="#fafaf8"/>
+</svg>

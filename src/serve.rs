@@ -24,6 +24,13 @@ use crate::report::Reporter;
 /// Reserved by trug; handled before proxies and files.
 pub const RELOAD_PATH: &str = "/_trug/reload";
 
+/// `site/icon.svg`, base64-encoded for the error overlay; checked by a test.
+macro_rules! icon_base64 {
+    () => {
+        "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+CiAgPHRpdGxlPnRydWc8L3RpdGxlPgogIDxyZWN0IHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgcng9IjciIGZpbGw9IiNiNzQxMGUiLz4KICA8cGF0aCBkPSJNOC41IDE1YTcuNSA3LjUgMCAwIDEgMTUgMCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmFmYWY4IiBzdHJva2Utd2lkdGg9IjIuNSIvPgogIDxwYXRoIGQ9Ik00IDE1aDI0bC0xLjQgMy41SDUuNHpNNi4yIDIwLjVoMTkuNkwyNCAyNUg4eiIgZmlsbD0iI2ZhZmFmOCIvPgo8L3N2Zz4K"
+    };
+}
+
 /// Reloads on `reload`; on `build-error` shows the error over the page until the next reload
 /// or a click.
 const RELOAD_SCRIPT: &str = concat!(
@@ -32,8 +39,10 @@ const RELOAD_SCRIPT: &str = concat!(
     "s.addEventListener(\"build-error\",e=>{",
     "let o=document.getElementById(\"trug-error\");",
     "if(!o){o=document.createElement(\"pre\");o.id=\"trug-error\";",
-    "o.style.cssText=\"position:fixed;inset:0;z-index:2147483647;margin:0;padding:2em;",
-    "overflow:auto;background:rgba(24,0,0,.92);color:#fdd;font:13px/1.5 monospace;",
+    "o.style.cssText=\"position:fixed;inset:0;z-index:2147483647;margin:0;padding:4.5em 2em 2em;",
+    "overflow:auto;background:rgba(24,0,0,.92) url(data:image/svg+xml;base64,",
+    icon_base64!(),
+    ") no-repeat 2em 2em/24px;color:#fdd;font:13px/1.5 monospace;",
     "white-space:pre-wrap;cursor:pointer\";",
     "o.title=\"Click to dismiss\";o.onclick=()=>o.remove();document.documentElement.append(o)}",
     "o.textContent=\"trug: build failed; serving the last good build\\n\\n\"+e.data})})()",
@@ -402,6 +411,14 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_icon_matches_site_icon() {
+        use base64::Engine as _;
+        let icon =
+            base64::engine::general_purpose::STANDARD.encode(include_str!("../site/icon.svg"));
+        assert_eq!(icon_base64!(), icon);
+    }
 
     #[test]
     fn relative_rejects_traversal() {
