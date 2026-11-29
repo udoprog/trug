@@ -8,6 +8,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [package.metadata.trug.module]
-abi = 2
+abi = "1.0"
 wasm = "prebuilt.wasm"
 capabilities = ["read"]

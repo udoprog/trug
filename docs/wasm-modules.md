@@ -63,7 +63,7 @@ cargo build -p <module> --lib --target wasm32-unknown-unknown --release \
 
 ```toml
 [package.metadata.trug.module]
-abi = 2
+abi = "1.0"
 wasm = "trug/module.wasm"   # relative to the crate root; must be in the package `include`
 ```
 
@@ -88,7 +88,7 @@ What trug checks in a prebuilt file:
 - **Shape**, which applies to both kinds before a module is run. It must be
   a core module (a component is rejected). It must export `memory`,
   `trug_abi`, `trug_alloc` and `trug_run`, and `trug_abi()` must equal the
-  `abi` in the metadata. Every import must be in the `trug` namespace and
+  `abi` in the metadata, which this trug must speak (section 2). Every import must be in the `trug` namespace and
   known to the host (section 3). An unknown import fails with the import's
   name and the module's name.
 - **Provenance is not checked.** Nothing proves the binary was built from the
@@ -111,13 +111,28 @@ shows up once the crate is published.
 
 ```toml
 [package.metadata.trug.module]
-abi = 2                     # host ABI version, required
+abi = "1.0"                 # module ABI version, major.minor, required
 wasm = "trug/module.wasm"   # optional prebuilt (section 1)
 capabilities = ["read"]     # optional, advisory (section 3)
 ```
 
-- `abi` is the host ABI version the module is built against. trug refuses a
-  module whose ABI it does not speak, and names both versions.
+- `abi` is the module ABI version the module is built against, a
+  `"major.minor"` string. A trug speaking `H.h` loads a module built for
+  `M.m` when `M == H` and `m <= h`: the same major, and no newer minor.
+  Otherwise it refuses the module, names both versions and says which side is
+  newer: an older module is rebuilt against the current `trug-module`, a newer
+  one needs a newer trug. The module's `trug_abi` export must return the same
+  version; a disagreement is refused too.
+- **What bumps which part.** A *minor* bump is additive: something an
+  existing module neither sees nor misreads, such as a new optional import or
+  a new optional field in the input JSON. A *major* bump is anything an
+  existing module would misread or fail on: a changed import signature or
+  error code, a removed or renamed field, a changed meaning, a new required
+  export. A module declares the oldest minor that has everything it uses, so
+  that older trugs of the same major still load it; one that uses a feature
+  added in `1.1` declares `"1.1"`. `trug-module`'s `export!` exports the
+  newest version the crate speaks, or with `abi = (major, minor)` an older
+  minor of the same major, and must match the metadata either way.
 - `capabilities` lists the context features the module may use (`read`,
   `env`). It grants nothing. It lets trug's error say "module X uses `read`
   but `Trug.toml` grants it nothing" before the first denied call, and lets
@@ -148,7 +163,7 @@ context*. Every call is checked against the grants for that module in
 | export | signature | |
 |---|---|---|
 | `memory` | memory | |
-| `trug_abi` | `() -> i32` | ABI version, `2` |
+| `trug_abi` | `() -> i32` | ABI version as `(major << 16) \| minor`; `0x10000` for `1.0` |
 | `trug_alloc` | `(len: i32) -> i32` | a guest buffer of `len` bytes; the host writes call results into it |
 | `trug_run` | `(ptr: i32, len: i32) -> i32` | runs with the input JSON at `ptr..ptr+len`; `0` is success, anything else is failure (the message comes from `fail`) |
 
@@ -161,10 +176,6 @@ the replies of `list` and `stat`. Both sides encode and decode it with
 wire format, so a prebuilt module and the host need not share a musli
 version, or use musli at all. File contents (`read`, `write`) and messages
 (`log`, `fail`, `last_error`) are raw bytes, not JSON.
-
-ABI 2 is the musli json ABI. ABI 1 carried the same JSON written with
-serde_json and is no longer accepted: a module built against it
-fails with an ABI mismatch, and is rebuilt against the current `trug-module`.
 
 Input JSON, unchanged from the first draft except that `inputs` is gone,
 because files are now read through the context:
@@ -291,12 +302,12 @@ interpreter feature is a fallback if that becomes a problem.
 ### Network (reserved)
 
 The user's sandbox rule allows network access only when it is granted. No
-first module needs it, so ABI 2 has no network import. If it is added later:
+first module needs it, so ABI 1.0 has no network import. If it is added later:
 a `net = ["https://api.github.com/"]` grant (URL prefixes, GET only) and a
 `fetch` import. Any run that used `fetch` is never served from the output
 cache, because a response cannot be re-validated the way a file can. Within
 one `trug serve` session the result is reused until another observation
-changes. This is additive.
+changes. This is additive, a minor bump.
 
 ## 4. How an app asks for a module's output
 

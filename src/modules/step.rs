@@ -109,7 +109,10 @@ pub fn run(
                             .map_err(Error::Run)?,
                     ),
                 };
-                let loaded = runtime.load(&package.name, &wasm).map_err(Error::Run)?;
+                let loaded = runtime
+                    .load(&package.name, &wasm)
+                    .map_err(Error::Run)?
+                    .declared(package.metadata.abi);
                 let outcome = runtime.run(&loaded, &sandbox, &input).map_err(Error::Run)?;
                 if let Some(cache) = &cache {
                     cache.store(&key, &outcome);
@@ -238,7 +241,7 @@ fn watch_paths(trace: &[Observation], grants: &Grants, root: &Path) -> Vec<PathB
 pub fn cache_key(wasm: &[u8], input: &[u8], grants: &Grants, limits: &Limits) -> String {
     let wasm = Sha256::digest(wasm);
     let digest = Sha256::new()
-        .chain_update(module::ABI.to_le_bytes())
+        .chain_update(module::ABI.encode().to_le_bytes())
         .chain_update(wasm)
         .chain_update((input.len() as u64).to_le_bytes())
         .chain_update(input)

@@ -18,7 +18,7 @@ fn copier() -> Vec<u8> {
   (import "trug" "write" (func $write (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 2)
   (global $heap (mut i32) (i32.const 65536))
-  (func (export "trug_abi") (result i32) (i32.const 2))
+  (func (export "trug_abi") (result i32) (i32.const 0x10000))
   (func (export "trug_alloc") (param $len i32) (result i32)
     (local $p i32)
     (local.set $p (global.get $heap))

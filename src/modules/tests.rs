@@ -77,9 +77,9 @@ fn manifest_rejects_conflicting_entries() {
 #[test]
 fn reads_module_metadata() {
     let dir = Path::new("/crate");
-    let metadata = json!({"trug": {"module": {"abi": 2, "wasm": "trug/m.wasm", "capabilities": ["read", "env"]}}});
+    let metadata = json!({"trug": {"module": {"abi": "1.0", "wasm": "trug/m.wasm", "capabilities": ["read", "env"]}}});
     let m = module_metadata("m", dir, &metadata).unwrap();
-    assert_eq!(m.abi, 2);
+    assert_eq!(m.abi, crate::module::Abi::new(1, 0));
     assert_eq!(m.wasm.as_deref(), Some(Path::new("/crate/trug/m.wasm")));
     assert_eq!(m.capabilities, ["read", "env"]);
 
@@ -91,13 +91,26 @@ fn reads_module_metadata() {
     assert!(error(json!({"trug": {"dir": "style"}})).contains("not a trug module"));
     assert!(error(json!({"trug": {"module": {}}})).contains("`abi`"));
     assert_eq!(
-        error(json!({"trug": {"module": {"abi": 3}}})),
-        "m: [package.metadata.trug.module]: built for module ABI 3, but this trug speaks ABI 2"
+        error(json!({"trug": {"module": {"abi": "2.0"}}})),
+        "m: [package.metadata.trug.module]: built for module ABI 2.0, but this trug speaks ABI 1.0; \
+         the module is newer, upgrade trug"
     );
-    assert!(error(json!({"trug": {"module": {"abi": 2, "wasm": "../x.wasm"}}})).contains("inside"));
-    assert!(error(json!({"trug": {"module": {"abi": 2, "wasm": "/x.wasm"}}})).contains("inside"));
+    assert!(error(json!({"trug": {"module": {"abi": "1.1"}}})).contains("newer, upgrade trug"));
+    assert!(error(json!({"trug": {"module": {"abi": "0.4"}}})).contains("older, rebuild it"));
+    for bad in [json!(1), json!(2), json!("1"), json!("v1.0"), json!(1.0)] {
+        assert!(
+            error(json!({"trug": {"module": {"abi": bad}}})).contains("`major.minor` string"),
+            "{bad}"
+        );
+    }
     assert!(
-        error(json!({"trug": {"module": {"abi": 2, "capabilities": ["net"]}}})).contains("net")
+        error(json!({"trug": {"module": {"abi": "1.0", "wasm": "../x.wasm"}}})).contains("inside")
+    );
+    assert!(
+        error(json!({"trug": {"module": {"abi": "1.0", "wasm": "/x.wasm"}}})).contains("inside")
+    );
+    assert!(
+        error(json!({"trug": {"module": {"abi": "1.0", "capabilities": ["net"]}}})).contains("net")
     );
 }
 
@@ -132,9 +145,11 @@ fn prebuilt_or_source_precedence() {
 fn style_opt_in_rule() {
     assert!(ships_styles(&json!({})));
     assert!(ships_styles(&json!({"gate": {}})));
-    assert!(!ships_styles(&json!({"module": {"abi": 2}})));
-    assert!(ships_styles(&json!({"module": {"abi": 2}, "dir": "style"})));
+    assert!(!ships_styles(&json!({"module": {"abi": "1.0"}})));
     assert!(ships_styles(
-        &json!({"module": {"abi": 2}, "entry": "x.scss"})
+        &json!({"module": {"abi": "1.0"}, "dir": "style"})
+    ));
+    assert!(ships_styles(
+        &json!({"module": {"abi": "1.0"}, "entry": "x.scss"})
     ));
 }

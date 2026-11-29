@@ -35,8 +35,15 @@
 //!
 //! ```toml
 //! [package.metadata.trug.module]
-//! abi = 2
+//! abi = "1.0"
 //! ```
+//!
+//! The `abi` is the module ABI version, `major.minor`, and must equal what the
+//! module's `trug_abi` export returns. [`export!`] exports [`ABI`], the newest
+//! version this crate speaks; a module that needs no newer minor than an older
+//! trug speaks may declare that one instead, with `export!(run, abi = (1, 0))`,
+//! so that trug loads it too. A trug speaking `H.h` loads a module built for
+//! `M.m` when `M == H` and `m <= h`.
 
 use std::fmt;
 
@@ -47,8 +54,39 @@ use musli::{Decode, DecodeOwned};
 
 pub use musli;
 
-/// The host ABI version this crate implements.
-pub const ABI: i32 = 2;
+/// The newest module ABI version this crate implements.
+pub const ABI: Abi = Abi::new(1, 0);
+
+/// A module ABI version, `major.minor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Abi {
+    pub major: u16,
+    pub minor: u16,
+}
+
+impl Abi {
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+
+    /// The `trug_abi` export's value: `(major << 16) | minor`.
+    pub const fn encode(self) -> i32 {
+        ((self.major as u32) << 16 | self.minor as u32) as i32
+    }
+
+    /// Whether this crate can build a module for `self`: the same major as
+    /// [`ABI`] and no newer minor.
+    pub const fn is_supported(self) -> bool {
+        // Same major, so comparing the encodings compares the minors.
+        self.major == ABI.major && self.encode() <= ABI.encode()
+    }
+}
+
+impl fmt::Display for Abi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
 
 const DENIED: i64 = -1;
 const NOT_FOUND: i64 = -2;
@@ -277,12 +315,24 @@ pub mod __private {
 
 /// Defines the exports trug calls, running `$run` as
 /// `fn(Input, &mut Context) -> Result<(), E>` where `E: Into<String>`.
+///
+/// `trug_abi` returns [`ABI`], or with `abi = (major, minor)` that version,
+/// which must have [`ABI`]'s major and no newer minor. Either way it must equal
+/// the `abi` in the crate's metadata.
 #[macro_export]
 macro_rules! export {
     ($run:path) => {
+        $crate::export!($run, abi = ($crate::ABI.major, $crate::ABI.minor));
+    };
+    ($run:path, abi = ($major:expr, $minor:expr $(,)?)) => {
+        const _: () = assert!(
+            $crate::Abi::new($major, $minor).is_supported(),
+            "trug_module::export!: the abi must have trug_module::ABI's major and no newer minor"
+        );
+
         #[unsafe(no_mangle)]
         pub extern "C" fn trug_abi() -> i32 {
-            $crate::ABI
+            $crate::Abi::new($major, $minor).encode()
         }
 
         #[unsafe(no_mangle)]

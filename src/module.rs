@@ -28,7 +28,66 @@ use wasmtime::{
 };
 
 /// The host ABI version.
-pub const ABI: i32 = 2;
+pub const ABI: Abi = Abi::new(1, 0);
+
+/// A module ABI version, `major.minor` (`docs/wasm-modules.md` §3).
+///
+/// A minor bump is additive, so a host loads a module built for the same
+/// major and an equal or older minor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Abi {
+    pub major: u16,
+    pub minor: u16,
+}
+
+impl Abi {
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+
+    /// The `trug_abi` export's value: `(major << 16) | minor`.
+    pub const fn encode(self) -> i32 {
+        ((self.major as u32) << 16 | self.minor as u32) as i32
+    }
+
+    pub const fn decode(value: i32) -> Self {
+        let value = value as u32;
+        Self::new((value >> 16) as u16, value as u16)
+    }
+
+    /// Parses `major.minor`, as metadata writes it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (major, minor) = text.split_once('.')?;
+        let number = |part: &str| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        Some(Self::new(number(major)?, number(minor)?))
+    }
+
+    /// Checks that `host` can load a module built for `self`, else says
+    /// why not and which side to update.
+    pub fn check(self, host: Abi) -> Result<(), String> {
+        let built = format!("built for module ABI {self}, but this trug speaks ABI {host}");
+        if self.major < host.major {
+            Err(format!(
+                "{built}; the module is older, rebuild it against the current trug-module"
+            ))
+        } else if self.major > host.major || self.minor > host.minor {
+            Err(format!("{built}; the module is newer, upgrade trug"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl fmt::Display for Abi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
 
 const DENIED: i64 = -1;
 const NOT_FOUND: i64 = -2;
@@ -522,11 +581,19 @@ pub struct Loaded {
     name: String,
     module: Module,
     sha256: String,
+    declared: Option<Abi>,
 }
 
 impl Loaded {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The ABI the module's metadata declares, which its `trug_abi` export
+    /// must then equal.
+    pub fn declared(mut self, abi: Abi) -> Self {
+        self.declared = Some(abi);
+        self
     }
 
     /// The sha256 of the wasm, hex.
@@ -585,6 +652,7 @@ impl Runtime {
             name: name.to_owned(),
             module,
             sha256,
+            declared: None,
         })
     }
 
@@ -655,12 +723,19 @@ impl Runtime {
             .get_typed_func::<(), i32>(&mut store, "trug_abi")
             .and_then(|f| f.call(&mut store, ()))
             .map_err(trap)?;
-        if abi != ABI {
-            return Err(Error::Load {
-                module: loaded.name.clone(),
-                message: format!("speaks module ABI {abi}, but this trug speaks ABI {ABI}"),
-            });
+        let abi = Abi::decode(abi);
+        let mismatch = |message: String| Error::Load {
+            module: loaded.name.clone(),
+            message,
+        };
+        if let Some(declared) = loaded.declared
+            && declared != abi
+        {
+            return Err(mismatch(format!(
+                "exports module ABI {abi} from `trug_abi`, but its metadata declares ABI {declared}"
+            )));
         }
+        abi.check(ABI).map_err(mismatch)?;
         let len = i32::try_from(input.len()).map_err(|_| Error::Trap {
             module: loaded.name.clone(),
             message: "input too large".into(),

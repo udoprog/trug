@@ -72,7 +72,7 @@ impl Wat {
   (import "trug" "last_error" (func $last_error (result i64)))
   (memory (export "memory") 2)
   (global $heap (mut i32) (i32.const 65536))
-  (func (export "trug_abi") (result i32) (i32.const 2))
+  (func (export "trug_abi") (result i32) (i32.const 0x10000))
   (func (export "trug_alloc") (param $len i32) (result i32)
     (local $p i32)
     (local.set $p (global.get $heap))
@@ -380,7 +380,7 @@ fn load(wat: &str) -> Result<Loaded, Error> {
 }
 
 const EXPORTS_OK: &str = r#"(memory (export "memory") 1)
-  (func (export "trug_abi") (result i32) (i32.const 2))
+  (func (export "trug_abi") (result i32) (i32.const 0x10000))
   (func (export "trug_alloc") (param i32) (result i32) (i32.const 0))
   (func (export "trug_run") (param i32 i32) (result i32) (i32.const 0))"#;
 
@@ -432,17 +432,108 @@ fn checks_exports_and_abi() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("not a wasm module"));
+}
 
+/// Runs a module whose `trug_abi` returns `abi`, declared as `declared`.
+fn run_abi(abi: Abi, declared: Option<Abi>) -> Result<Outcome, Error> {
     let runtime = Runtime::new(None).unwrap();
     let wasm = wat::parse_str(format!(
         "(module {})",
-        EXPORTS_OK.replace("(i32.const 2))", "(i32.const 3))")
+        EXPORTS_OK.replace(
+            "(i32.const 0x10000))",
+            &format!("(i32.const {}))", abi.encode())
+        )
     ))
     .unwrap();
-    let loaded = runtime.load("m", &wasm).unwrap();
+    let mut loaded = runtime.load("m", &wasm).unwrap();
+    if let Some(declared) = declared {
+        loaded = loaded.declared(declared);
+    }
     let sandbox = Arc::new(sandbox(&temp("abi"), &[], &[]));
-    let error = runtime.run(&loaded, &sandbox, b"{}").err().unwrap();
-    assert!(error.to_string().contains("ABI 3"), "{error}");
+    runtime.run(&loaded, &sandbox, b"{}")
+}
+
+#[test]
+fn abi_versions() {
+    assert_eq!(Abi::new(2, 1).encode(), 0x20001);
+    assert_eq!(Abi::decode(0x20001), Abi::new(2, 1));
+    assert_eq!(
+        Abi::decode(Abi::new(65535, 65535).encode()),
+        Abi::new(65535, 65535)
+    );
+    assert_eq!(Abi::parse("2.0"), Some(Abi::new(2, 0)));
+    assert_eq!(Abi::parse("10.12"), Some(Abi::new(10, 12)));
+    for bad in [
+        "2", "2.", ".1", "2.0.1", "2.x", "+2.0", "2.-1", "70000.0", "",
+    ] {
+        assert_eq!(Abi::parse(bad), None, "{bad}");
+    }
+    assert_eq!(Abi::new(2, 3).to_string(), "2.3");
+
+    let host = Abi::new(2, 1);
+    assert!(Abi::new(2, 0).check(host).is_ok());
+    assert!(Abi::new(2, 1).check(host).is_ok());
+    assert_eq!(
+        Abi::new(2, 2).check(host).unwrap_err(),
+        "built for module ABI 2.2, but this trug speaks ABI 2.1; the module is newer, upgrade trug"
+    );
+    assert_eq!(
+        Abi::new(3, 0).check(host).unwrap_err(),
+        "built for module ABI 3.0, but this trug speaks ABI 2.1; the module is newer, upgrade trug"
+    );
+    assert_eq!(
+        Abi::new(1, 9).check(host).unwrap_err(),
+        "built for module ABI 1.9, but this trug speaks ABI 2.1; \
+         the module is older, rebuild it against the current trug-module"
+    );
+}
+
+#[test]
+fn checks_the_exported_abi() {
+    run_abi(ABI, None).unwrap();
+    run_abi(ABI, Some(ABI)).unwrap();
+    if let Some(minor) = ABI.minor.checked_sub(1) {
+        let older = Abi::new(ABI.major, minor);
+        run_abi(older, Some(older)).unwrap();
+    }
+
+    let newer = Abi::new(ABI.major, ABI.minor + 1);
+    let error = run_abi(newer, Some(newer)).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&format!("module m: built for module ABI {newer},")),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("the module is newer, upgrade trug"),
+        "{error}"
+    );
+
+    let error = run_abi(Abi::new(ABI.major + 1, 0), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the module is newer, upgrade trug"),
+        "{error}"
+    );
+    let error = run_abi(Abi::new(ABI.major - 1, 0), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the module is older, rebuild it"), "{error}");
+    // An integer `2`, as the pre-`major.minor` ABI exported, reads as 0.2.
+    let error = run_abi(Abi::decode(2), None).unwrap_err().to_string();
+    assert!(error.contains("built for module ABI 0.2"), "{error}");
+
+    let error = run_abi(ABI, Some(Abi::new(ABI.major, ABI.minor + 1)))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        format!(
+            "module m: exports module ABI {ABI} from `trug_abi`, but its metadata declares ABI {}.{}",
+            ABI.major,
+            ABI.minor + 1
+        )
+    );
 }
 
 #[test]

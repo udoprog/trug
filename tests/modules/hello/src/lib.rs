@@ -23,4 +23,4 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
     Ok(())
 }
 
-trug_module::export!(run);
+trug_module::export!(run, abi = (1, 0));

@@ -83,7 +83,7 @@ pub enum SourceKind {
 /// A module crate's `[package.metadata.trug.module]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleMetadata {
-    pub abi: i32,
+    pub abi: crate::module::Abi,
     /// The prebuilt wasm, absolute.
     pub wasm: Option<PathBuf>,
     pub capabilities: Vec<String>,
@@ -477,15 +477,10 @@ pub fn module_metadata(
     };
     let abi = table
         .get("abi")
-        .and_then(|abi| abi.as_i64())
-        .and_then(|abi| i32::try_from(abi).ok())
-        .ok_or_else(|| error("`abi` must be an integer".into()))?;
-    if abi != crate::module::ABI {
-        return Err(error(format!(
-            "built for module ABI {abi}, but this trug speaks ABI {}",
-            crate::module::ABI
-        )));
-    }
+        .and_then(|abi| abi.as_str())
+        .and_then(crate::module::Abi::parse)
+        .ok_or_else(|| error("`abi` must be a `major.minor` string, such as \"1.0\"".into()))?;
+    abi.check(crate::module::ABI).map_err(error)?;
     let wasm = match table.get("wasm") {
         None => None,
         Some(serde_json::Value::String(wasm)) => {
