@@ -43,8 +43,10 @@ A write that leaves a file's content unchanged is not a change, so a hook that
 regenerates identical output does not loop. A hook whose output differs every
 time (a timestamp, say) rebuilds forever unless you ignore what it writes.
 
-`trug serve` reads `Trug.toml` once, when it starts. Restart it after editing
-`Trug.toml`.
+Each rebuild reads `Trug.toml` again, so module, hook and `[build]` edits
+apply to the next build. `[serve]`, `[[proxy]]`, `[watch] debounce_ms` and
+`[build] dist` are fixed once the server is up; trug warns when one changes,
+and a restart applies it.
 
 ## Single-page apps
 

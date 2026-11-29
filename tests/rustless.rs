@@ -314,3 +314,99 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// What `/_trug/reload` sends a page that connects now, read until `until` appears.
+fn events(addr: &str, until: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(stream, "GET /_trug/reload HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut seen = String::new();
+    let mut buf = [0u8; 1024];
+    while !seen.contains(until) {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "no {until:?} in {seen}");
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    seen
+}
+
+#[test]
+fn serve_applies_trug_toml_edits_on_the_next_build() {
+    let site = std::env::temp_dir().join(format!("trug-serve-toml-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head></head><body>hi</body></html>",
+    )
+    .unwrap();
+    let tiny = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny");
+    let module = |dir: &str, greeting: &str| {
+        format!(
+            "[[module]]\npackage = \"tiny-module\"\npath = {tiny:?}\ndir = \"{dir}\"\n\
+             config = {{ greeting = \"{greeting}\" }}\n"
+        )
+    };
+    let watch = "[watch]\ndebounce_ms = 50\n";
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!("{watch}{}", module("one", "first")),
+    )
+    .unwrap();
+    let read = |path: &str| std::fs::read_to_string(site.join("dist").join(path)).unwrap();
+
+    let mut serve = serve(&site);
+    let line = serve.wait_for("Serving");
+    let addr = line
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    assert!(read("one/tiny.txt").contains("first"));
+
+    // A module's config, a new module and a key only a restart applies.
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!(
+            "{watch}[serve]\nheaders = {{ X-Test = \"1\" }}\n{}{}",
+            module("one", "second"),
+            module("two", "third")
+        ),
+    )
+    .unwrap();
+    let warning = serve.wait_for("restart trug serve to apply");
+    assert!(
+        warning.contains("`[serve]` changed in Trug.toml"),
+        "{warning}"
+    );
+    serve.wait_for("Reloaded");
+    assert!(read("one/tiny.txt").contains("second"));
+    assert!(read("two/tiny.txt").contains("third"));
+
+    // A Trug.toml that doesn't parse fails the build and keeps dist.
+    std::fs::write(site.join("Trug.toml"), "[[module]\n").unwrap();
+    serve.wait_for("TOML parse error");
+    let overlay = events(&addr, "TOML parse error");
+    assert!(
+        overlay.contains("event: build-error\ndata: ") && overlay.contains("Trug.toml"),
+        "{overlay}"
+    );
+    assert!(read("two/tiny.txt").contains("third"));
+    assert!(get(&addr, "/").starts_with("HTTP/1.1 200"));
+
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!("{watch}{}", module("one", "fixed")),
+    )
+    .unwrap();
+    serve.wait_for("Reloaded");
+    assert!(read("one/tiny.txt").contains("fixed"));
+    assert!(!site.join("dist/two").exists());
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&site);
+}

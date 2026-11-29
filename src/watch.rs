@@ -6,7 +6,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ impl From<notify::Error> for Error {
 /// Decides which changed paths are ignored: a path is ignored when it, or any
 /// directory above it, matches a pattern (relative to the root) or lies under
 /// one of the excluded directories.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Ignore {
     root: PathBuf,
     globs: GlobSet,
@@ -187,9 +187,14 @@ pub struct WatchRequest {
     pub handle: WatchHandle,
 }
 
-/// Adds paths to a [`Watcher`] while it runs; clones share it.
+/// Changes what a [`Watcher`] watches while it runs; clones share it.
 #[derive(Clone, Default)]
-pub struct WatchHandle(Arc<Mutex<Watched>>);
+pub struct WatchHandle {
+    watched: Arc<Mutex<Watched>>,
+    /// Kept apart from `watched`: the watcher's event thread reads it, and is the thread
+    /// [`RecommendedWatcher::watch`] waits on while `watched` is locked.
+    ignore: Arc<RwLock<Ignore>>,
+}
 
 #[derive(Default)]
 struct Watched {
@@ -220,11 +225,39 @@ impl WatchHandle {
         self.add_all(deep.chain(inputs.dirs.iter().map(|p| (p, false))))
     }
 
+    /// Replaces the ignore rules with `ignore` and what is watched with `roots`, recursively;
+    /// everything else stops being watched until it is added again. Returns the roots watched.
+    pub fn set(&self, roots: &[PathBuf], ignore: Ignore) -> Vec<PathBuf> {
+        *self.ignore.write().unwrap_or_else(PoisonError::into_inner) = ignore;
+        {
+            let Ok(mut watched) = self.watched.lock() else {
+                return Vec::new();
+            };
+            let watched = &mut *watched;
+            let mut targets: BTreeSet<&Path> = BTreeSet::new();
+            targets.extend(watched.dirs.iter().map(PathBuf::as_path));
+            targets.extend(watched.listed.iter().map(PathBuf::as_path));
+            targets.extend(watched.files.iter().filter_map(|f| f.parent()));
+            targets.extend(watched.missing.iter().map(|(_, a)| a.as_path()));
+            if let Some(watcher) = &mut watched.watcher {
+                for target in targets {
+                    let _ = watcher.unwatch(target);
+                }
+            }
+            watched.dirs.clear();
+            watched.listed.clear();
+            watched.files.clear();
+            watched.missing.clear();
+        }
+        self.add(roots)
+    }
+
     /// Each path with whether a directory is watched recursively.
     fn add_all<'a>(&self, paths: impl Iterator<Item = (&'a PathBuf, bool)>) -> Vec<PathBuf> {
-        let Ok(mut watched) = self.0.lock() else {
+        let Ok(mut watched) = self.watched.lock() else {
             return Vec::new();
         };
+        let watched = &mut *watched;
         let mut added = Vec::new();
         for (path, recursive) in paths {
             let covered = watched.dirs.iter().any(|d| path.starts_with(d))
@@ -237,8 +270,8 @@ impl WatchHandle {
                 let Some(ancestor) = path.ancestors().skip(1).find(|a| a.is_dir()) else {
                     continue;
                 };
-                let known = watched.missing.iter().position(|(m, _)| m == path);
-                if known.is_some_and(|i| watched.missing[i].1 == ancestor) {
+                let known = watched.missing.iter_mut().find(|(m, _)| m == path);
+                if known.as_ref().is_some_and(|(_, a)| a == ancestor) {
                     continue;
                 }
                 let ok = match &mut watched.watcher {
@@ -249,7 +282,7 @@ impl WatchHandle {
                     continue;
                 }
                 match known {
-                    Some(i) => watched.missing[i].1 = ancestor.to_owned(),
+                    Some((_, through)) => *through = ancestor.to_owned(),
                     None => {
                         watched.missing.push((path.clone(), ancestor.to_owned()));
                         added.push(path.clone());
@@ -298,19 +331,25 @@ impl Watcher {
         on_built: impl FnMut() + Send + 'static,
     ) -> Result<Self, Error> {
         let (tx, rx): (Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>) = mpsc::channel();
-        let ignore = request.ignore;
+        let handle = request.handle;
         let reporter = request.reporter;
         let watch_reporter = reporter.clone();
         let mut contents = Contents::default();
         for path in &request.paths {
-            contents.scan(path, &ignore);
+            contents.scan(path, &request.ignore);
         }
+        *handle
+            .ignore
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = request.ignore;
+        let ignore = handle.ignore.clone();
         let watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
                 Ok(event) => {
                     if event.kind.is_access() {
                         return;
                     }
+                    let ignore = ignore.read().unwrap_or_else(PoisonError::into_inner);
                     // Every path is checked, so each content is recorded.
                     let changed: Vec<_> = event
                         .paths
@@ -326,10 +365,9 @@ impl Watcher {
                     watch_reporter.emit(&Event::Warning(&format!("watch error: {error}")))
                 }
             })?;
-        let handle = request.handle;
         {
             let mut watched = handle
-                .0
+                .watched
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut watcher = watcher;
@@ -351,7 +389,7 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        if let Ok(mut watched) = self.handle.0.lock() {
+        if let Ok(mut watched) = self.handle.watched.lock() {
             watched.watcher.take();
         }
         if let Some(thread) = self.thread.take() {
@@ -569,6 +607,47 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         std::fs::write(&file, "x").unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_replaces_the_roots_and_the_ignore_rules() {
+        let dir = std::env::temp_dir().join(format!("trug-watch-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.join("a")],
+                ignore: Ignore::new(&dir, &[], vec![], None).unwrap(),
+                debounce: Duration::from_millis(50),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            move |changed: &[PathBuf]| {
+                let _ = tx.send(changed.to_vec());
+                Ok::<_, String>(())
+            },
+            || {},
+        )
+        .unwrap();
+        std::fs::write(dir.join("a/one.txt"), "1").unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first, [PathBuf::from("a/one.txt")]);
+
+        let roots = [dir.join("b")];
+        let ignore = Ignore::new(&dir, &["*.skip".into()], vec![], None).unwrap();
+        assert_eq!(handle.set(&roots, ignore), roots);
+        std::fs::write(dir.join("a/two.txt"), "2").unwrap();
+        std::fs::write(dir.join("b/three.skip"), "3").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
+        std::fs::write(dir.join("b/four.txt"), "4").unwrap();
+        let next = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next, [PathBuf::from("b/four.txt")]);
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -261,7 +261,14 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             ignore,
             cargo,
         } => {
+            let file = trug::build::ConfigFile {
+                path: std::path::absolute(config_path(config.as_ref()))?,
+                dist: None,
+                optional: config.is_none(),
+            };
+            let dist_flag = dist.is_some();
             let (config, root) = load_config(config, dist)?;
+            let startup = config.clone();
             let serve = config.serve.clone();
             let proxies = config.proxy.clone();
             let dist = config.paths(&root).dist;
@@ -277,7 +284,12 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             };
             let start = Instant::now();
-            let mut pipeline = trug::build::Pipeline::new(request);
+            // Rebuilds read Trug.toml again, but keep writing the dist being served.
+            let mut pipeline =
+                trug::build::Pipeline::new(request).with_config_file(trug::build::ConfigFile {
+                    dist: Some(dist.clone()),
+                    ..file
+                });
             // With watching, a failed first build is shown like any failed rebuild, and the
             // server waits for a fix; without it, nothing could ever fix it.
             let (public_url, observed, metadata, failed) = match pipeline.build() {
@@ -326,6 +338,11 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             } else {
                 Some(start_watch(
                     pipeline,
+                    Fixed {
+                        config: startup,
+                        dist_flag,
+                        public_url: public_url.clone(),
+                    },
                     ignore,
                     &observed,
                     metadata,
@@ -444,12 +461,19 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// The Trug.toml `config` names, else the one in the current directory.
+fn config_path(config: Option<&PathBuf>) -> PathBuf {
+    config
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(trug::config::FILE_NAME))
+}
+
 fn load_config(
     config: Option<PathBuf>,
     dist: Option<PathBuf>,
 ) -> Result<(trug::config::Config, PathBuf), Box<dyn std::error::Error>> {
     let explicit = config.is_some();
-    let path = config.unwrap_or_else(|| PathBuf::from(trug::config::FILE_NAME));
+    let path = config_path(config.as_ref());
     if explicit && !path.exists() {
         return Err(format!("config file not found: {}", path.display()).into());
     }
@@ -477,10 +501,78 @@ fn shown_path(root: &std::path::Path, path: &std::path::Path) -> String {
     }
 }
 
+/// What `trug serve` set up from at start and can't change while it runs.
+struct Fixed {
+    /// Trug.toml as read at start, `--dist` applied.
+    config: trug::config::Config,
+    /// Whether `--dist` was given, so `[build] dist` doesn't matter.
+    dist_flag: bool,
+    public_url: String,
+}
+
+impl Fixed {
+    /// The Trug.toml keys in `now` that differ from the ones the server started with.
+    fn changed(&self, now: &trug::config::Config, root: &std::path::Path) -> Vec<&'static str> {
+        let start = &self.config;
+        let mut changed = Vec::new();
+        if start.serve != now.serve {
+            changed.push("[serve]");
+        }
+        if start.proxy != now.proxy {
+            changed.push("[[proxy]]");
+        }
+        if start.watch.debounce_ms != now.watch.debounce_ms {
+            changed.push("[watch] debounce_ms");
+        }
+        if !self.dist_flag && start.paths(root).dist != now.paths(root).dist {
+            changed.push("[build] dist");
+        }
+        changed
+    }
+}
+
+/// What `[watch]` and `--ignore` make the watcher watch and ignore.
+struct WatchSettings {
+    root: PathBuf,
+    dist: PathBuf,
+    /// Never watched: dist, target dirs, `.git`.
+    ignored: Vec<PathBuf>,
+    /// `--ignore`.
+    flags: Vec<String>,
+}
+
+impl WatchSettings {
+    fn roots(&self, watch: &trug::config::Watch) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = match &watch.watch {
+            Some(list) => list.iter().map(|p| self.root.join(p)).collect(),
+            None => vec![self.root.clone()],
+        };
+        roots.retain(|path| path.exists());
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    fn ignore(
+        &self,
+        watch: &trug::config::Watch,
+    ) -> Result<trug::watch::Ignore, trug::watch::Error> {
+        let mut patterns = watch.ignore.clone();
+        patterns.extend(self.flags.iter().cloned());
+        trug::watch::Ignore::new(
+            &self.root,
+            &patterns,
+            self.ignored.clone(),
+            Some(&self.dist),
+        )
+    }
+}
+
 /// Starts rebuilding on changes; returns the watcher and the paths it watches.
 fn start_watch(
     mut pipeline: trug::build::Pipeline,
-    ignore: Vec<String>,
+    fixed: Fixed,
+    flags: Vec<String>,
     observed: &trug::Inputs,
     metadata: Option<Arc<cargo_metadata::Metadata>>,
     site: trug::serve::Site,
@@ -488,15 +580,7 @@ fn start_watch(
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
     let request = pipeline.request().clone();
     let root = request.root.clone();
-    // Each module's grants say where its inputs are, whether or not it has run yet.
-    let granted = trug::modules::step::grant_paths(&request.config.modules, &root);
-    let mut settings = request.config.watch.clone();
-    settings.ignore.extend(ignore);
     let paths = request.config.paths(&root);
-    let mut watch: Vec<PathBuf> = match &settings.watch {
-        Some(list) => list.iter().map(|p| root.join(p)).collect(),
-        None => vec![root.clone()],
-    };
     let mut ignored = vec![paths.dist.clone(), root.join("target"), root.join(".git")];
     // The first build's metadata, or our own when it failed or had no Rust app.
     let target = match metadata {
@@ -506,15 +590,31 @@ fn start_watch(
     if let Some(target) = target {
         ignored.push(target.into_std_path_buf());
     }
-    watch.retain(|path| path.exists());
-    watch.sort();
-    watch.dedup();
-    let ignore = trug::watch::Ignore::new(&root, &settings.ignore, ignored, Some(&paths.dist))?;
-    let debounce = settings.debounce_ms.map_or(
+    let settings = WatchSettings {
+        root: root.clone(),
+        dist: paths.dist.clone(),
+        ignored,
+        flags,
+    };
+    let mut applied = pipeline
+        .config_read()
+        .map_or_else(|| request.config.watch.clone(), |c| c.watch.clone());
+    let mut watch = settings.roots(&applied);
+    let ignore = settings.ignore(&applied)?;
+    let debounce = applied.debounce_ms.map_or(
         trug::watch::DEFAULT_DEBOUNCE,
         std::time::Duration::from_millis,
     );
+    // Trug.lock pins the modules, which may read what they are granted, whether or not they
+    // have run yet; the rest is what the last build's steps read.
+    let lock = root.join(trug::modules::LOCK_FILE);
+    let fixed_paths = move |config: &trug::config::Config| {
+        let mut paths = vec![lock.clone()];
+        paths.extend(trug::modules::step::grant_paths(&config.modules, &root));
+        paths
+    };
     let handle = trug::watch::WatchHandle::default();
+    let extra = fixed_paths(&request.config);
     let watcher = trug::watch::Watcher::start(
         trug::watch::WatchRequest {
             paths: watch.clone(),
@@ -527,23 +627,48 @@ fn start_watch(
             let term = term.clone();
             let site = site.clone();
             let handle = handle.clone();
-            let granted = granted.clone();
-            let root = root.clone();
+            let mut warned: Vec<String> = Vec::new();
+            let mut url_changed = false;
             move |changed: &[PathBuf]| {
                 let start = Instant::now();
-                // Anything granted that has appeared, such as a new directory on the way to a
-                // granted file.
-                handle.add(&granted);
                 // Until `[watch] watch` means extra paths, a change below it that no step
                 // reads (and that still exists) rebuilds everything.
                 let unread = changed
                     .iter()
-                    .map(|path| root.join(path))
+                    .map(|path| settings.root.join(path))
                     .any(|path| path.exists() && !pipeline.reads(&path));
                 if unread {
                     pipeline.forget();
                 }
-                match pipeline.build() {
+                let result = pipeline.build();
+                if let Some(read) = pipeline.config_read() {
+                    if read.watch.watch != applied.watch || read.watch.ignore != applied.ignore {
+                        match settings.ignore(&read.watch) {
+                            Ok(ignore) => {
+                                handle.set(&settings.roots(&read.watch), ignore);
+                                applied = read.watch.clone();
+                            }
+                            Err(error) => term.warning(&format!("Trug.toml: {error}")),
+                        }
+                    }
+                    if let Ok(report) = &result {
+                        url_changed = report.public_url != fixed.public_url;
+                    }
+                    let mut restart: Vec<String> = fixed
+                        .changed(read, &settings.root)
+                        .into_iter()
+                        .map(|key| format!("`{key}` changed in Trug.toml"))
+                        .collect();
+                    if url_changed {
+                        restart.push("the public URL changed".to_owned());
+                    }
+                    for line in restart.iter().filter(|line| !warned.contains(line)) {
+                        term.warning(&format!("{line}; restart trug serve to apply"));
+                    }
+                    warned = restart;
+                }
+                handle.add(&fixed_paths(&pipeline.request().config));
+                match result {
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
                         handle.add_inputs(&report.inputs);
@@ -559,10 +684,6 @@ fn start_watch(
         },
         move || term.reloaded(site.notify_reload()),
     )?;
-    // Trug.lock pins the modules, which may read what they are granted; the rest is what the
-    // first build's steps read.
-    let mut extra = vec![root.join(trug::modules::LOCK_FILE)];
-    extra.extend(granted);
     watch.extend(handle.add(&extra));
     watch.extend(handle.add_inputs(observed));
     Ok((watcher, watch))
@@ -571,6 +692,37 @@ fn start_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_settings_name_what_changed() {
+        let root = std::path::Path::new("/app");
+        let start = trug::config::Config::parse("[watch]\nwatch = [\"src\"]\n").unwrap();
+        let fixed = |dist_flag| Fixed {
+            config: start.clone(),
+            dist_flag,
+            public_url: "/".into(),
+        };
+        let live = trug::config::Config::parse("[watch]\nignore = [\"*.log\"]\n").unwrap();
+        assert!(fixed(false).changed(&live, root).is_empty());
+        let now = trug::config::Config::parse(
+            "[serve]\nport = 1\n[[proxy]]\nbackend = \"http://b\"\n\
+             [watch]\ndebounce_ms = 5\n[build]\ntarget = \"web/index.html\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fixed(false).changed(&now, root),
+            [
+                "[serve]",
+                "[[proxy]]",
+                "[watch] debounce_ms",
+                "[build] dist"
+            ]
+        );
+        assert_eq!(
+            fixed(true).changed(&now, root),
+            ["[serve]", "[[proxy]]", "[watch] debounce_ms"]
+        );
+    }
 
     #[test]
     fn serve_ignore_is_repeatable() {

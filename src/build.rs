@@ -41,6 +41,7 @@ pub enum Error {
     Bindgen(String),
     Css(String),
     Modules(crate::modules::Error),
+    Config(crate::config::Error),
     /// The build failed with `error` after reading `inputs`.
     Failed {
         error: Box<Error>,
@@ -59,6 +60,7 @@ impl fmt::Display for Error {
             | Error::Bindgen(m)
             | Error::Css(m) => m.fmt(f),
             Error::Modules(error) => error.fmt(f),
+            Error::Config(error) => error.fmt(f),
             Error::Failed { error, .. } => error.fmt(f),
         }
     }
@@ -232,6 +234,28 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
 pub struct Pipeline {
     request: BuildRequest,
     records: Records,
+    config_file: Option<ConfigFile>,
+    /// `Trug.toml` as the last build read it, before `dist` was applied.
+    read: Option<Config>,
+}
+
+/// The `Trug.toml` a [`Pipeline`] reads again before each build.
+#[derive(Clone, Debug)]
+pub struct ConfigFile {
+    pub path: PathBuf,
+    /// Overrides its `[build] dist`.
+    pub dist: Option<PathBuf>,
+    /// A missing file is the default configuration rather than an error.
+    pub optional: bool,
+}
+
+impl ConfigFile {
+    fn load(&self) -> Result<Config, crate::config::Error> {
+        if self.optional && !self.path.exists() {
+            return Ok(Config::default());
+        }
+        Config::load(&self.path)
+    }
 }
 
 #[derive(Default)]
@@ -260,11 +284,27 @@ impl Pipeline {
         Self {
             request,
             records: Records::default(),
+            config_file: None,
+            read: None,
         }
     }
 
+    /// Reads `file` at the start of every build, so its edits apply to the next one; a file
+    /// that fails to load fails that build.
+    pub fn with_config_file(mut self, file: ConfigFile) -> Self {
+        self.config_file = Some(file);
+        self
+    }
+
+    /// The request the next build runs with, its config as the last build read it.
     pub fn request(&self) -> &BuildRequest {
         &self.request
+    }
+
+    /// `Trug.toml` as the last build read it, before [`ConfigFile::dist`] was applied; `None`
+    /// without a config file or before a build has read it.
+    pub fn config_read(&self) -> Option<&Config> {
+        self.read.as_ref()
     }
 
     /// Runs the steps that are dirty, then stages every step's outputs and swaps them over
@@ -314,7 +354,22 @@ impl Pipeline {
     /// Builds, reusing each step's record when it is clean. Every step returns its
     /// [`Outputs`]; [`stage`] writes them all into staging once the last has run.
     fn run(&mut self) -> Result<Report, Error> {
-        let Pipeline { request, records } = self;
+        let Pipeline {
+            request,
+            records,
+            config_file,
+            read,
+        } = self;
+        if let Some(file) = config_file {
+            // Until it loads, what the last good plan read is still watched.
+            records.plan.files.insert(absolute(&file.path));
+            let config = file.load().map_err(Error::Config)?;
+            request.config = config.clone();
+            if let Some(dist) = &file.dist {
+                request.config.build.dist = Some(dist.clone());
+            }
+            *read = Some(config);
+        }
         let paths = request.config.paths(&request.root);
         let mut report = Report {
             dist: paths.dist.clone(),
@@ -326,6 +381,9 @@ impl Pipeline {
             reporter,
         };
         records.plan = Inputs::new();
+        if let Some(file) = config_file {
+            records.plan.files.insert(absolute(&file.path));
+        }
         records.plan.files.insert(absolute(&paths.target));
         let html = std::fs::read_to_string(&paths.target)
             .map_err(|e| Error::Io(paths.target.clone(), e))?;

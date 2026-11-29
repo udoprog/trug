@@ -405,7 +405,9 @@ without breaking anything.
   observed, the rebuild re-checks that module's trace. Any other change that
   rebuilds hits the module cache. A path module's source is watched when it
   is under a watched path, as for any crate today. A registry module only
-  changes when `Trug.lock` or `Trug.toml` does, and both are watched.
+  changes when `Trug.lock` or `Trug.toml` does. Both are watched, and each
+  rebuild reads `Trug.toml` again, so an edited or added `[[module]]` entry
+  runs on the next build and its grants are watched from then on.
 - Outputs go to the staging dir like every other file. A failing module
   therefore leaves the served `dist` as it was and nothing is reloaded.
 

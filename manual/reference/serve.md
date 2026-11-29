@@ -42,7 +42,8 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 ## Watching and rebuilding
 
 - **What is watched:** each `[watch] watch` path (the project root by
-  default), `Trug.lock`, and what each build step read:
+  default), `Trug.toml`, the `index.html` it names, `Trug.lock`, and what
+  each build step read:
   - styles: each stylesheet, every file it loaded, `pkg:` ones included, and
     the directories its URLs were resolved in, so a new file that would
     change what a URL resolves to rebuilds;
@@ -76,8 +77,14 @@ answers itself, but not to proxied ones. The content type comes from the file ex
   when there are hooks. A change under a `[watch]` path that no step reads
   runs every step. `dist` is still replaced whole, and is the same as a fresh
   build's.
-- `Trug.toml` itself is read once, at start. Restart `trug serve` to apply
-  changes to it.
+- **Editing `Trug.toml`:** every rebuild reads it again, so `[build]`,
+  `[[module]]` and hook changes apply to the next build, and `[watch] watch`
+  and `ignore` change what is watched. A few settings are fixed once the
+  server is up: `[serve]`, `[[proxy]]`, `[watch] debounce_ms`, `[build] dist`
+  and the public URL. Changing one prints a warning to restart
+  `trug serve`, and the old value stays in use until then. A `Trug.toml`
+  that doesn't parse fails the build like any other error: the page shows
+  it, and the last good `dist` is still served.
 
 ## Reload and the error overlay
 
