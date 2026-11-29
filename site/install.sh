@@ -3,7 +3,8 @@
 #
 #   curl -fsSL https://udoprog.github.io/trug/install.sh | sh
 #
-# TRUG_VERSION pins a release (the tag, e.g. 0.1.0) instead of the latest.
+# TRUG_VERSION pins a release (e.g. 0.1.5 or its tag, trug-0.1.5) instead of
+# the latest. Releases are tagged trug-<version>; older ones, <version>.
 # Windows is not supported by this script; download the zip from the releases.
 
 set -eu
@@ -66,11 +67,13 @@ fetch() {
     fi
 }
 
-# Picks the download URL ending in -<platform>.tar.gz from release JSON on stdin.
+# Picks the first trug download URL ending in -<platform>.tar.gz from release
+# JSON on stdin, from a trug-<version> or bare <version> tag, so other
+# packages' releases in the list (such as trug-module-*) are skipped.
 pick_asset() {
     grep -o '"browser_download_url": *"[^"]*"' |
         sed 's/^[^:]*: *"//; s/"$//' |
-        grep -e "-$1\\.tar\\.gz\$" |
+        grep -e "/download/\\(trug-\\)\\{0,1\\}v\\{0,1\\}[0-9][^/]*/trug-[^/]*-$1\\.tar\\.gz\$" |
         head -n 1
 }
 
@@ -80,14 +83,26 @@ command -v tar >/dev/null 2>&1 || die "need tar"
 platform=$(detect_platform)
 dir=${TRUG_INSTALL_DIR:-$HOME/.local/bin}
 
-if [ -n "${TRUG_VERSION:-}" ]; then
-    release_url="$api/tags/$TRUG_VERSION"
-else
-    release_url="$api/latest"
-fi
-
 say "looking up release ${TRUG_VERSION:-latest}"
-release=$(fetch "$release_url") || die "could not read $release_url"
+case "${TRUG_VERSION:-}" in
+"")
+    # Newest first; the latest release may be another package's.
+    release_url="$api?per_page=100"
+    release=$(fetch "$release_url") || die "could not read $release_url"
+    ;;
+trug-*)
+    release_url="$api/tags/$TRUG_VERSION"
+    release=$(fetch "$release_url") || die "could not read $release_url"
+    ;;
+*)
+    # A bare version: trug-<version>, else a legacy <version> tag.
+    release_url="$api/tags/trug-$TRUG_VERSION"
+    release=$(fetch "$release_url" 2>/dev/null) || {
+        release_url="$api/tags/$TRUG_VERSION"
+        release=$(fetch "$release_url") || die "could not read $release_url"
+    }
+    ;;
+esac
 url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
 [ -n "$url" ] || die "no prebuilt trug for $platform in release ${TRUG_VERSION:-latest}"
 

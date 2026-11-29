@@ -10,11 +10,17 @@ use serde::Deserialize;
 use crate::report::{Event, Reporter};
 use crate::tools::{Progress, client, download, extract, get};
 
-const LATEST: &str = "https://api.github.com/repos/udoprog/trug/releases/latest";
+/// All releases, newest first. The repository also releases other packages
+/// (such as `trug-module-*`), so `/releases/latest` may not be trug's.
+const RELEASES: &str = "https://api.github.com/repos/udoprog/trug/releases?per_page=100";
 
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<Asset>,
 }
 
@@ -28,12 +34,13 @@ struct Asset {
 pub fn update(reporter: &Reporter) -> Result<(), String> {
     let current = env!("CARGO_PKG_VERSION");
     let client = client()?;
-    let text = get(&client, LATEST)?
+    let text = get(&client, RELEASES)?
         .ok_or("no release found")?
         .text()
-        .map_err(|e| format!("{LATEST}: {e}"))?;
-    let release: Release = serde_json::from_str(&text).map_err(|e| format!("{LATEST}: {e}"))?;
-    let latest = release.tag_name.trim_start_matches('v');
+        .map_err(|e| format!("{RELEASES}: {e}"))?;
+    let releases: Vec<Release> =
+        serde_json::from_str(&text).map_err(|e| format!("{RELEASES}: {e}"))?;
+    let (release, latest) = latest_release(&releases).ok_or("no trug release found")?;
     if !is_newer(latest, current)? {
         println!("trug {current} is up to date");
         return Ok(());
@@ -68,6 +75,24 @@ pub fn update(reporter: &Reporter) -> Result<(), String> {
     result?;
     println!("trug updated from {current} to {latest}");
     Ok(())
+}
+
+/// The trug version a release tag names: `trug-<version>`, or a bare legacy
+/// `<version>` (optionally `v`-prefixed). Other packages' tags give `None`.
+fn tag_version(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix("trug-").unwrap_or(tag);
+    let version = version.strip_prefix('v').unwrap_or(version);
+    parse_version(version).is_ok().then_some(version)
+}
+
+/// The newest published trug release and its version, skipping drafts,
+/// prereleases and other packages' releases.
+fn latest_release(releases: &[Release]) -> Option<(&Release, &str)> {
+    releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| Some((r, tag_version(&r.tag_name)?)))
+        .max_by(|(_, a), (_, b)| parse_version(a).ok().cmp(&parse_version(b).ok()))
 }
 
 /// Whether the dotted numeric version `latest` is newer than `current`.
@@ -168,6 +193,70 @@ mod tests {
         assert!(!is_newer("0.1", "0.1.0").unwrap());
         assert!(!is_newer("0.0.9", "0.1.0").unwrap());
         assert!(is_newer("x", "0.1.0").is_err());
+    }
+
+    fn release(tag: &str) -> Release {
+        Release {
+            tag_name: tag.to_string(),
+            draft: false,
+            prerelease: false,
+            assets: Vec::new(),
+        }
+    }
+
+    fn latest(releases: &[Release]) -> Option<&str> {
+        latest_release(releases).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn reads_versions_from_tags() {
+        assert_eq!(tag_version("trug-0.1.5"), Some("0.1.5"));
+        assert_eq!(tag_version("0.1.4"), Some("0.1.4"));
+        assert_eq!(tag_version("v0.1.0"), Some("0.1.0"));
+        assert_eq!(tag_version("trug-module-0.1.1"), None);
+        assert_eq!(tag_version("other-1.0.0"), None);
+    }
+
+    #[test]
+    fn picks_the_newest_trug_release() {
+        let list = [
+            release("trug-module-0.2.0"),
+            release("trug-0.1.5"),
+            release("trug-0.1.4"),
+            release("0.1.4"),
+        ];
+        assert_eq!(latest(&list), Some("0.1.5"));
+        let bare = [release("0.1.3"), release("0.1.10"), release("0.1.2")];
+        assert_eq!(latest(&bare), Some("0.1.10"));
+        let mixed = [release("trug-0.2.0"), release("0.1.4")];
+        assert_eq!(latest(&mixed), Some("0.2.0"));
+        assert_eq!(latest(&[release("trug-module-0.1.1")]), None);
+        assert_eq!(latest(&[]), None);
+    }
+
+    #[test]
+    fn skips_drafts_and_prereleases() {
+        let mut draft = release("trug-0.3.0");
+        draft.draft = true;
+        let mut pre = release("trug-0.2.0");
+        pre.prerelease = true;
+        assert_eq!(latest(&[draft, pre, release("trug-0.1.5")]), Some("0.1.5"));
+    }
+
+    #[test]
+    fn parses_the_release_list() {
+        let json = r#"[
+            {"tag_name": "trug-module-0.1.1", "draft": false, "prerelease": false, "assets": []},
+            {"tag_name": "trug-0.1.5", "draft": false, "prerelease": false, "assets": [
+                {"name": "trug-0.1.5-x86_64-linux.tar.gz",
+                 "browser_download_url": "https://example.com/trug-0.1.5-x86_64-linux.tar.gz"}
+            ]}
+        ]"#;
+        let list: Vec<Release> = serde_json::from_str(json).unwrap();
+        let (release, version) = latest_release(&list).unwrap();
+        assert_eq!(version, "0.1.5");
+        let asset = select_asset(&release.assets, "x86_64", "linux").unwrap();
+        assert_eq!(asset.name, "trug-0.1.5-x86_64-linux.tar.gz");
     }
 
     #[test]
