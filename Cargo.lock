@@ -1866,6 +1866,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "reinstallme"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "311015cf42c7e048eb203e480bb9769eb77cc37a32af954811f7c9c9a2688968"
+dependencies = [
+ "flate2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tar",
+ "zip",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2589,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "trug"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2601,6 +2615,7 @@ dependencies = [
  "libc",
  "musli",
  "notify",
+ "reinstallme",
  "reqwest",
  "sasso",
  "serde",
@@ -2612,7 +2627,6 @@ dependencies = [
  "toml",
  "wasmtime",
  "wat",
- "zip",
 ]
 
 [[package]]
