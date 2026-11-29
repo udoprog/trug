@@ -3,7 +3,6 @@ target = "index.html"
 dist = "dist"
 
 [watch]
-watch = [".", "../manual"]
 ignore = ["target", "dist"]
 
 # install.sh is rendered by the reinstallme-trug module.

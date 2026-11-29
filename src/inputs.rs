@@ -43,7 +43,7 @@ pub(crate) fn absolute(path: &Path) -> PathBuf {
 }
 
 /// `path` with `.` dropped and `..` applied lexically, without touching the file system.
-pub(crate) fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

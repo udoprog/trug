@@ -404,7 +404,10 @@ without breaking anything.
   input changes. When a watched change touches only paths a module
   observed, the rebuild re-checks that module's trace. Any other change that
   rebuilds hits the module cache. A path module's source is watched when it
-  is under a watched path, as for any crate today. A registry module only
+  is under a watched path. No step reads it, so a change under the module's
+  directory reruns every step, and cargo decides whether its wasm changed.
+  Other changes no step reads build nothing unless they are under an explicit
+  `[watch] watch` path or there are hooks. A registry module only
   changes when `Trug.lock` or `Trug.toml` does. Both are watched, and each
   rebuild reads `Trug.toml` again, so an edited or added `[[module]]` entry
   runs on the next build and its grants are watched from then on.

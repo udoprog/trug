@@ -568,6 +568,54 @@ impl WatchSettings {
     }
 }
 
+/// What `trug serve` does after a change.
+#[derive(Debug, PartialEq)]
+enum Rebuild {
+    /// Runs the steps that are dirty.
+    Dirty,
+    /// Runs every step: something no step reads changed under an explicit `[watch] watch`
+    /// path or a path module's directory, or hooks are configured; each may stand for inputs
+    /// trug can't see.
+    Full,
+    /// Builds nothing: no step reads any of these.
+    Nothing(Vec<PathBuf>),
+}
+
+/// Decides what a change to `changed` (relative to `root`, or absolute) rebuilds. `full`
+/// holds the absolute paths under which an unread change runs every step: the explicit
+/// `[watch] watch` paths and path modules' directories. `reads` is whether a step reads an
+/// absolute path. A path that is gone and that no step read changes nothing.
+fn rebuild_for(
+    changed: &[PathBuf],
+    root: &std::path::Path,
+    full: &[PathBuf],
+    hooks: bool,
+    reads: impl Fn(&std::path::Path) -> bool,
+) -> Rebuild {
+    if changed.is_empty() {
+        return Rebuild::Dirty;
+    }
+    let (mut dirty, mut everything) = (false, false);
+    let mut unread = Vec::new();
+    for path in changed {
+        let absolute = trug::inputs::normalize(&root.join(path));
+        if reads(&absolute) {
+            dirty = true;
+        } else if absolute.exists() && (hooks || full.iter().any(|r| absolute.starts_with(r))) {
+            everything = true;
+        } else {
+            unread.push(path.clone());
+        }
+    }
+    if everything {
+        Rebuild::Full
+    } else if dirty {
+        Rebuild::Dirty
+    } else {
+        Rebuild::Nothing(unread)
+    }
+}
+
 /// Starts rebuilding on changes; returns the watcher and the paths it watches.
 fn start_watch(
     mut pipeline: trug::build::Pipeline,
@@ -631,15 +679,33 @@ fn start_watch(
             let mut url_changed = false;
             move |changed: &[PathBuf]| {
                 let start = Instant::now();
-                // Until `[watch] watch` means extra paths, a change below it that no step
-                // reads (and that still exists) rebuilds everything.
-                let unread = changed
+                let config = &pipeline.request().config;
+                // No step reads a path module's sources: its build is cargo's to decide.
+                let sources = config.modules.iter().filter_map(|m| m.path.as_ref());
+                let full: Vec<_> = config
+                    .watch
+                    .watch
                     .iter()
-                    .map(|path| settings.root.join(path))
-                    .any(|path| path.exists() && !pipeline.reads(&path));
-                if unread {
-                    pipeline.forget();
+                    .flatten()
+                    .chain(sources)
+                    .map(|path| trug::inputs::normalize(&settings.root.join(path)))
+                    .collect();
+                let rebuild = rebuild_for(
+                    changed,
+                    &settings.root,
+                    &full,
+                    !config.hooks.is_empty(),
+                    |path| pipeline.reads(path),
+                );
+                match rebuild {
+                    Rebuild::Nothing(unread) => {
+                        term.unread(&unread);
+                        return Ok(false);
+                    }
+                    Rebuild::Full => pipeline.forget(),
+                    Rebuild::Dirty => {}
                 }
+                term.reporter().emit(&trug::Event::Changed(changed));
                 let result = pipeline.build();
                 if let Some(read) = pipeline.config_read() {
                     if read.watch.watch != applied.watch || read.watch.ignore != applied.ignore {
@@ -672,7 +738,7 @@ fn start_watch(
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
                         handle.add_inputs(&report.inputs);
-                        Ok(())
+                        Ok(true)
                     }
                     Err(error) => {
                         handle.add_inputs(error.inputs());
@@ -692,6 +758,48 @@ fn start_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_watch_paths_and_hooks_rebuild_what_no_step_reads() {
+        let root = std::env::temp_dir().join(format!("trug-rebuild-for-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        for file in ["notes.md", "style.scss", "tools/gen.py"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let style = root.join("style.scss");
+        let reads = |path: &std::path::Path| path == style;
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let decide = |changed: &[&str], full: &[PathBuf], hooks| {
+            rebuild_for(&paths(changed), &root, full, hooks, reads)
+        };
+
+        // The default: only what a step reads builds.
+        assert_eq!(
+            decide(&["notes.md", "gone.md"], &[], false),
+            Rebuild::Nothing(paths(&["notes.md", "gone.md"]))
+        );
+        assert_eq!(
+            decide(&["notes.md", "style.scss"], &[], false),
+            Rebuild::Dirty
+        );
+        // An explicit `[watch] watch` path (or a path module's directory), written as Trug.toml
+        // has it, rebuilds everything.
+        let explicit = [trug::inputs::normalize(&root.join("./tools/../tools"))];
+        assert_eq!(decide(&["tools/gen.py"], &explicit, false), Rebuild::Full);
+        assert_eq!(
+            decide(&["notes.md"], &explicit, false),
+            Rebuild::Nothing(paths(&["notes.md"]))
+        );
+        // A path that is gone and unread changes nothing, even under an explicit path.
+        assert_eq!(
+            decide(&["tools/old.py"], &explicit, false),
+            Rebuild::Nothing(paths(&["tools/old.py"]))
+        );
+        // Hooks are the catch-all.
+        assert_eq!(decide(&["notes.md"], &[], true), Rebuild::Full);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn fixed_settings_name_what_changed() {

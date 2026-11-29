@@ -143,14 +143,16 @@ fn hash_file(path: &Path) -> Option<u64> {
     Some(hasher.finish())
 }
 
-/// Runs `build` with the changed paths after changes: waits for `debounce` of quiet, reports
-/// the changed paths, builds, and when changes arrived during the build builds once more. `on_built` fires after each build
-/// that returns `Ok`; a failed build goes to `reporter`. Returns when `changes` is closed.
+/// Runs `build` with the changed paths after changes: waits for `debounce` of quiet, builds,
+/// and when changes arrived during the build builds once more. `build` reports the changes
+/// itself ([`Event::Changed`] when it builds) and returns whether it built anything;
+/// `on_built` fires after each build that returns `Ok(true)`, and a failed build goes to
+/// `reporter`. Returns when `changes` is closed.
 pub fn rebuild_loop<E: fmt::Display>(
     changes: Receiver<Vec<PathBuf>>,
     debounce: Duration,
     reporter: &Reporter,
-    mut build: impl FnMut(&[PathBuf]) -> Result<(), E>,
+    mut build: impl FnMut(&[PathBuf]) -> Result<bool, E>,
     mut on_built: impl FnMut(),
 ) {
     while let Ok(first) = changes.recv() {
@@ -163,9 +165,9 @@ pub fn rebuild_loop<E: fmt::Display>(
             }
         }
         let changed: Vec<_> = changed.into_iter().collect();
-        reporter.emit(&Event::Changed(&changed));
         match build(&changed) {
-            Ok(()) => on_built(),
+            Ok(true) => on_built(),
+            Ok(false) => {}
             Err(error) => reporter.emit(&Event::BuildFailed(&error.to_string())),
         }
     }
@@ -327,7 +329,7 @@ impl WatchHandle {
 impl Watcher {
     pub fn start<E: fmt::Display>(
         request: WatchRequest,
-        build: impl FnMut(&[PathBuf]) -> Result<(), E> + Send + 'static,
+        build: impl FnMut(&[PathBuf]) -> Result<bool, E> + Send + 'static,
         on_built: impl FnMut() + Send + 'static,
     ) -> Result<Self, Error> {
         let (tx, rx): (Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>) = mpsc::channel();
@@ -447,7 +449,7 @@ mod tests {
                         *builds.lock().unwrap() += 1;
                         started_tx.send(()).unwrap();
                         go_rx.recv().unwrap();
-                        Ok::<_, String>(())
+                        Ok::<_, String>(true)
                     },
                     move || *swaps.lock().unwrap() += 1,
                 )
@@ -470,31 +472,26 @@ mod tests {
     }
 
     #[test]
-    fn changed_paths_are_merged_and_reported_before_the_build() {
+    fn changed_paths_are_merged_and_a_skipped_build_fires_no_hook() {
         let (tx, rx) = mpsc::channel();
         tx.send(vec![PathBuf::from("b.scss"), PathBuf::from("a.rs")])
             .unwrap();
         tx.send(vec![PathBuf::from("a.rs")]).unwrap();
         drop(tx);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let events = seen.clone();
-        let built = seen.clone();
+        let mut seen = Vec::new();
+        let mut swaps = 0;
         rebuild_loop(
             rx,
             Duration::from_millis(1),
-            &Reporter::new(move |event| {
-                if let Event::Changed(paths) = event {
-                    events.lock().unwrap().push(format!("{paths:?}"));
-                }
-            }),
-            move |changed| {
-                assert_eq!(changed.len(), 2);
-                built.lock().unwrap().push("build".into());
-                Ok::<_, String>(())
+            &Reporter::default(),
+            |changed| {
+                seen.push(changed.to_vec());
+                Ok::<_, String>(false)
             },
-            || {},
+            || swaps += 1,
         );
-        assert_eq!(*seen.lock().unwrap(), [r#"["a.rs", "b.scss"]"#, "build"]);
+        assert_eq!(seen, [[PathBuf::from("a.rs"), PathBuf::from("b.scss")]]);
+        assert_eq!(swaps, 0);
     }
 
     #[test]
@@ -513,7 +510,7 @@ mod tests {
                     failed.lock().unwrap().push(error.to_string());
                 }
             }),
-            |_| Err::<(), _>("boom"),
+            |_| Err::<bool, _>("boom"),
             || swaps += 1,
         );
         assert_eq!(swaps, 0);
@@ -544,7 +541,7 @@ mod tests {
                 move |_| {
                     *counter.lock().unwrap() += 1;
                     std::fs::write(&generated, &*content.lock().unwrap()).unwrap();
-                    Ok::<_, String>(())
+                    Ok::<_, String>(true)
                 }
             },
             move || {
@@ -589,7 +586,7 @@ mod tests {
                 move |_| {
                     // As `trug serve` does: the granted paths again on each rebuild.
                     handle.add(std::slice::from_ref(&file));
-                    Ok::<_, String>(())
+                    Ok::<_, String>(true)
                 }
             },
             move || {
@@ -630,7 +627,7 @@ mod tests {
             },
             move |changed: &[PathBuf]| {
                 let _ = tx.send(changed.to_vec());
-                Ok::<_, String>(())
+                Ok::<_, String>(true)
             },
             || {},
         )
@@ -666,7 +663,7 @@ mod tests {
                 reporter: Reporter::default(),
                 handle: WatchHandle::default(),
             },
-            |_| Ok::<_, String>(()),
+            |_| Ok::<_, String>(true),
             move || {
                 let _ = tx.send(());
             },

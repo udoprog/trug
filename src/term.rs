@@ -410,6 +410,20 @@ impl Term {
 
 /// Files changed under watch are named, up to this many.
 const CHANGED_SHOWN: usize = 3;
+
+/// The first few of `paths`, then how many more there are.
+fn shown(paths: &[std::path::PathBuf], show: impl Fn(&std::path::Path) -> String) -> String {
+    let mut text = paths
+        .iter()
+        .take(CHANGED_SHOWN)
+        .map(|p| show(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > CHANGED_SHOWN {
+        let _ = write!(text, " and {} more", paths.len() - CHANGED_SHOWN);
+    }
+    text
+}
 /// Watched paths listed in the serve banner.
 const WATCHING_SHOWN: usize = 8;
 
@@ -437,19 +451,17 @@ impl Term {
     }
 
     fn changed(&self, paths: &[std::path::PathBuf]) {
-        let mut text = paths
-            .iter()
-            .take(CHANGED_SHOWN)
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if paths.len() > CHANGED_SHOWN {
-            let _ = write!(text, " and {} more", paths.len() - CHANGED_SHOWN);
-        }
+        let mut text = shown(paths, |p| p.display().to_string());
         if text.is_empty() {
             text.push_str("after a change");
         }
         self.status("Rebuilding", &text);
+    }
+
+    /// After changes no build step reads: nothing is built.
+    pub fn unread(&self, paths: &[std::path::PathBuf]) {
+        let text = shown(paths, |p| format!("`{}`", p.display()));
+        self.status("Skipped", &format!("no step reads {text}"));
     }
 
     /// After a good rebuild: how many connected pages were told to reload.

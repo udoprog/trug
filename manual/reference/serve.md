@@ -43,7 +43,7 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 
 - **What is watched:** each `[watch] watch` path (the project root by
   default), `Trug.toml`, the `index.html` it names, `Trug.lock`, and what
-  each build step read:
+  each build step read (its inputs):
   - styles: each stylesheet, every file it loaded, `pkg:` ones included, and
     the directories its URLs were resolved in, so a new file that would
     change what a URL resolves to rebuilds;
@@ -74,9 +74,14 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 - **What a rebuild runs:** only the steps whose inputs (the list above, by
   content), configuration or upstream output changed; the rest reuse their
   last output, listed on a `Reused` line. Hooks always run, and so does cargo
-  when there are hooks. A change under a `[watch]` path that no step reads
-  runs every step. `dist` is still replaced whole, and is the same as a fresh
-  build's.
+  when there are hooks. `dist` is still replaced whole, and is the same as a
+  fresh build's.
+- **A change no step reads:** with no `[watch] watch` key, nothing is built:
+  editing `notes.md` prints a `Skipped` line ("no step reads") naming it, and
+  the page is not reloaded. Every step runs instead when the file is under a path
+  `[watch] watch` lists, under a path module's directory, or when there are
+  hooks. List a directory in `[watch] watch` for inputs trug can't see, such as
+  files a hook reads or a `build.rs` without `rerun-if-changed`.
 - **Editing `Trug.toml`:** every rebuild reads it again, so `[build]`,
   `[[module]]` and hook changes apply to the next build, and `[watch] watch`
   and `ignore` change what is watched. A few settings are fixed once the

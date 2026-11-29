@@ -410,3 +410,47 @@ fn serve_applies_trug_toml_edits_on_the_next_build() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&site);
 }
+
+#[test]
+fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
+    let site = std::env::temp_dir().join(format!("trug-serve-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(site.join("tools")).unwrap();
+    std::fs::write(site.join("index.html"), "<html><body>one</body></html>").unwrap();
+    std::fs::write(site.join("Trug.toml"), "[watch]\ndebounce_ms = 50\n").unwrap();
+    let read = || std::fs::read_to_string(site.join("dist/index.html")).unwrap();
+
+    let mut serve = serve(&site);
+    serve.wait_for("Serving");
+    // The default: a file no step reads builds nothing.
+    std::fs::write(site.join("notes.md"), "notes").unwrap();
+    let line = serve.wait_for("no step reads");
+    assert!(line.contains("`notes.md`"), "{line}");
+    assert!(
+        !serve.seen.contains("Rebuilding notes.md"),
+        "{}",
+        serve.seen
+    );
+    std::fs::write(site.join("index.html"), "<html><body>two</body></html>").unwrap();
+    serve.wait_for("Reloaded");
+    assert!(read().contains("two"));
+
+    // An explicit `[watch] watch` path rebuilds everything, read or not.
+    std::fs::write(
+        site.join("Trug.toml"),
+        "[watch]\ndebounce_ms = 50\nwatch = [\"tools\"]\n",
+    )
+    .unwrap();
+    serve.wait_for("Reloaded");
+    std::fs::write(site.join("tools/gen.py"), "print()").unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("tools/gen.py"), "{line}");
+    serve.wait_for("Reloaded");
+    assert!(
+        !serve.seen.contains("no step reads `tools"),
+        "{}",
+        serve.seen
+    );
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&site);
+}

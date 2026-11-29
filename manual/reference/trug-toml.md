@@ -88,7 +88,7 @@ command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `watch` | array of paths | `["."]` (the project root) | Paths to watch, recursively. Paths that do not exist are skipped. What the build reads outside them is watched too; see [Watching and rebuilding](serve.md#watching-and-rebuilding). |
+| `watch` | array of paths | the project root | Paths to watch, recursively. Paths that do not exist are skipped. What the build reads outside them is watched too. Without the key, only a change to a file a build step reads rebuilds. Given, a change under a listed path that no step reads rebuilds every step, for inputs trug can't see; see [Watching and rebuilding](serve.md#watching-and-rebuilding). |
 | `ignore` | array of globs | `[]` | Paths whose changes are ignored, relative to the project root. A path is ignored when it or any directory above it matches. `--ignore` adds to the list. |
 | `debounce_ms` | integer | `200` | Milliseconds of quiet after a change before a rebuild starts. |
 
