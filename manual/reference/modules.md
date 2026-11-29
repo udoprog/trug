@@ -125,15 +125,18 @@ There is no clock, randomness, network or process spawning, and no way to read
 
 ## The sandbox
 
-- **Paths** are relative and `/`-separated, resolved against the project root
-  (the directory of `Trug.toml`). An absolute path, an empty segment, `.`,
+- **Paths** are relative and `/`-separated, resolved against the module's
+  root: the project root (the directory of `Trug.toml`), or the entry's
+  [`root`](trug-toml.md#module) relative to it. With `root = ".."` a
+  `site/Trug.toml` module reads `../manual/intro.md` as `manual/intro.md`. An absolute path, an empty segment, `.`,
   `..`, `\` or `:` is invalid (`-3`).
 - **Reads** (`read`, `list`, `stat`) need a `read` grant. A glob grants the
   files it matches, and `list` and `stat` on every directory leading to a
   match. Symlinks are followed: a target outside the root is denied, and so is
   one inside it that no grant covers.
-- **Never readable**, whatever the grants: `dist`, the app's cargo target
-  directory, the staging directory and `Trug.lock`.
+- **Never readable**, whatever the grants and however wide `root` is:
+  `dist`, the app's cargo target directory (with trug's hidden module
+  workspace), the staging directory and the project's `Trug.lock`.
 - **Environment:** `env` succeeds only for names listed in the entry's `env`.
 - **Writes** go to `dist/<dir>/<path>` through staging. A path must be
   relative and inside `dist`; writing the same path twice fails the run. Two

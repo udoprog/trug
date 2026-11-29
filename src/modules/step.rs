@@ -59,6 +59,10 @@ pub fn run(
     if modules.is_empty() {
         return Ok(Vec::new());
     }
+    let roots = modules
+        .iter()
+        .map(|module| module_root(module, request.root))
+        .collect::<Result<Vec<_>, _>>()?;
     let workspace = Workspace::new(request.root, request.target);
     let resolved = workspace.resolve(modules, request.query)?;
     let mut runtime = None;
@@ -68,7 +72,7 @@ pub fn run(
         .map(|dir| Cache::new(dir.join("out")));
     let mut written: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut runs = Vec::new();
-    for module in modules {
+    for (module, module_root) in modules.iter().zip(&roots) {
         let key = normalize(&module.package);
         let Some(package) = resolved.iter().find(|r| normalize(&r.name) == key) else {
             return Err(Error::Command(format!(
@@ -88,15 +92,12 @@ pub fn run(
             read: module.read.clone(),
             env: module.env.clone(),
         };
-        let mut sandbox = Sandbox::new(request.root, &grants)
-            .map_err(Error::Run)?
-            .with_limits(limits(module.limits));
-        sandbox.forbid(request.target);
-        sandbox.forbid(staging);
-        for path in request.forbidden {
-            sandbox.forbid(path);
-        }
-        let sandbox = Arc::new(sandbox);
+        let mut forbidden = vec![request.target, staging];
+        forbidden.extend(request.forbidden);
+        let sandbox = Arc::new(
+            sandbox(module_root, request.root, &grants, &forbidden)?
+                .with_limits(limits(module.limits)),
+        );
         let input = input(module, request);
         let key = cache_key(&wasm, &input, &grants, &limits(module.limits));
         let (outcome, cached) = match cache.as_ref().and_then(|c| c.lookup(&key, &sandbox)) {
@@ -165,10 +166,44 @@ pub fn run(
             cached,
             files,
             denied: outcome.denied.clone(),
-            watch: watch_paths(&outcome.trace, &grants, request.root),
+            watch: watch_paths(&outcome.trace, &grants, sandbox.root()),
         });
     }
     Ok(runs)
+}
+
+/// The directory a `[[module]]` entry's guest paths are relative to:
+/// `root` joined to `project` (the directory of `Trug.toml`), checked to be a
+/// directory.
+fn module_root(module: &Module, project: &Path) -> Result<PathBuf, Error> {
+    let Some(root) = &module.root else {
+        return Ok(project.to_owned());
+    };
+    let path = project.join(root);
+    if !path.is_dir() {
+        return Err(Error::Config(format!(
+            "{}: root {:?} is not a directory",
+            module.package,
+            root.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// The sandbox of a module rooted at `root`: `Trug.lock` of `project` and
+/// everything under `forbidden` stay unreadable however wide the root is.
+fn sandbox(
+    root: &Path,
+    project: &Path,
+    grants: &Grants,
+    forbidden: &[&Path],
+) -> Result<Sandbox, Error> {
+    let mut sandbox = Sandbox::new(root, grants).map_err(Error::Run)?;
+    sandbox.forbid(&project.join(super::LOCK_FILE));
+    for path in forbidden {
+        sandbox.forbid(path);
+    }
+    Ok(sandbox)
 }
 
 fn limits(overrides: ModuleLimits) -> Limits {

@@ -91,7 +91,10 @@ pub struct Module {
     pub build: ModuleBuild,
     /// The output directory inside dist; `.` by default.
     pub dir: Option<PathBuf>,
-    /// Read grants: globs relative to `Trug.toml`.
+    /// The directory the module's guest paths and read grants are relative
+    /// to, itself relative to `Trug.toml`'s directory; `.` by default.
+    pub root: Option<PathBuf>,
+    /// Read grants: globs relative to `root`.
     #[serde(default)]
     pub read: Vec<String>,
     /// Environment variables the module may read.
@@ -270,6 +273,7 @@ package = "local"
 path = "../local"
 build = "source"
 dir = "gen"
+root = ".."
 "#,
         )
         .unwrap();
@@ -286,6 +290,8 @@ dir = "gen"
         assert_eq!(second.path.as_deref(), Some(Path::new("../local")));
         assert_eq!(second.build, ModuleBuild::Source);
         assert_eq!(second.dir.as_deref(), Some(Path::new("gen")));
+        assert_eq!(first.root, None);
+        assert_eq!(second.root.as_deref(), Some(Path::new("..")));
         assert!(second.config.is_empty());
         assert!(Config::parse("[[module]]\npackage = \"a\"\nbuild = \"never\"").is_err());
         assert!(Config::parse("[[module]]\npackage = \"a\"\ninputs = []").is_err());

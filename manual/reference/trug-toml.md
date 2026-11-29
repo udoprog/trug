@@ -130,7 +130,8 @@ Repeatable. See [Modules: sandbox, ABI and cache](modules.md).
 | `path` | path | | The module crate's directory. |
 | `build` | `"auto"`, `"source"` or `"prebuilt"` | `"auto"` | Where its wasm comes from. `auto` uses the crate's prebuilt wasm when it is a registry or git package that ships one, else builds from source; `source` always builds; `prebuilt` requires the prebuilt wasm. |
 | `dir` | path | `"."` | The directory inside `dist` its files are written to. Must stay inside `dist`. |
-| `read` | array of globs | `[]` | Read grants: the files the module may read, relative to the project root. |
+| `root` | path | `"."` | The directory the module's paths and `read` globs are relative to, itself relative to the project root, such as `".."` for content beside a `site/` directory. Must be an existing directory. See [the sandbox](modules.md#the-sandbox). |
+| `read` | array of globs | `[]` | Read grants: the files the module may read, relative to `root`. |
 | `env` | array of strings | `[]` | Environment variables the module may read. |
 | `limits` | table | see below | Overrides of the run's limits. |
 | `config` | table | `{}` | Passed to the module as JSON; trug does not read it. |

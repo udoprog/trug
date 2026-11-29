@@ -249,6 +249,7 @@ package = "reinstallme-trug"
 version = "0.1"         # or: path = "../reinstallme/trug"
 build = "auto"          # default; or "source", "prebuilt"
 dir = "."               # default; the output directory inside dist
+root = "."              # default; the directory `read` and guest paths are relative to
 read = ["Cargo.toml", "docs/**/*.md"]  # read grants; none by default
 env = []                # environment variables it may read; none by default
 limits = { fuel = 20000000000, memory = 268435456, read_bytes = 67108864, write_bytes = 67108864, write_files = 1000 }
@@ -276,8 +277,10 @@ with another `config` or `dir`, but with the same `version` or `path`.
   `build = "source"` or `"prebuilt"` forces one. A `path` module always builds
   from source unless `build = "prebuilt"`. The build report says which.
 - A module sees the project only through trug: it may read the files its
-  `read` globs match (relative to Trug.toml, never `dist`, the target dir or
-  `Trug.lock`) and the environment variables named in `env`. A denied call
+  `read` globs match (relative to its `root`, never `dist`, the target dir or
+  `Trug.lock`) and the environment variables named in `env`. `root` is the
+  directory of Trug.toml by default; `root = ".."` lets a `site/Trug.toml`
+  module read `../manual`. It must be an existing directory. A denied call
   fails that call, not the build, and is listed as a warning with the grant
   that would allow it. `limits` raises the fuel, memory and quotas.
 - The files it writes go to `dist/<dir>` under the names it gives them. Two

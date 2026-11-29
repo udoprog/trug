@@ -48,7 +48,11 @@ fn grants(read: &[&str]) -> Grants {
 
 /// Looks `wasm` up in `cache` and runs it on a miss, as the step does.
 fn run_cached(cache: &Cache, root: &Path, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
-    let sandbox = Arc::new(Sandbox::new(root, grants).unwrap());
+    run_in(cache, Sandbox::new(root, grants).unwrap(), wasm, grants)
+}
+
+fn run_in(cache: &Cache, sandbox: Sandbox, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
+    let sandbox = Arc::new(sandbox);
     let key = cache_key(wasm, b"{}", grants, &Limits::default());
     if let Some(outcome) = cache.lookup(&key, &sandbox) {
         return (outcome.files["out.txt"].clone(), true);
@@ -193,4 +197,98 @@ fn output_dirs_stay_inside_dist() {
     assert!(output_dir(&module).is_err());
     module.dir = Some("/a".into());
     assert!(output_dir(&module).is_err());
+}
+
+/// A project at `repo/site` whose module reads `repo/a.txt` through `root = ".."`.
+fn wider(name: &str) -> (PathBuf, PathBuf, Module) {
+    let dir = temp(name);
+    let repo = dir.join("repo");
+    let site = repo.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let module: Module = toml::from_str("package = \"m\"\npath = \"m\"\nroot = \"..\"").unwrap();
+    (dir, site, module)
+}
+
+#[test]
+fn a_wider_root_reads_and_invalidates_outside_trug_toml() {
+    let (dir, site, module) = wider("wider");
+    let repo = site.parent().unwrap().to_owned();
+    std::fs::write(repo.join("a.txt"), "outside").unwrap();
+    let cache = Cache::new(dir.join("cache"));
+    let wasm = copier();
+    let granted = grants(&["a.txt"]);
+    let root = module_root(&module, &site).unwrap();
+    let open = || sandbox(&root, &site, &granted, &[]).unwrap();
+    assert_eq!(open().root(), repo.canonicalize().unwrap());
+
+    assert_eq!(
+        run_in(&cache, open(), &wasm, &granted),
+        (b"outside".to_vec(), false)
+    );
+    assert_eq!(
+        run_in(&cache, open(), &wasm, &granted),
+        (b"outside".to_vec(), true)
+    );
+    // Editing the file outside `Trug.toml`'s directory misses the cache.
+    std::fs::write(repo.join("a.txt"), "edited").unwrap();
+    assert_eq!(
+        run_in(&cache, open(), &wasm, &granted),
+        (b"edited".to_vec(), false)
+    );
+    let watch = watch_paths(&[], &granted, open().root());
+    assert_eq!(watch, [repo.canonicalize().unwrap().join("a.txt")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wider_root_keeps_never_readable_paths() {
+    let (dir, site, module) = wider("never");
+    let repo = site.parent().unwrap().to_owned();
+    let target = site.join("target");
+    std::fs::create_dir_all(target.join("trug/modules")).unwrap();
+    std::fs::write(target.join("trug/modules/Cargo.toml"), "x").unwrap();
+    std::fs::create_dir_all(site.join("dist")).unwrap();
+    std::fs::write(site.join("dist/index.html"), "x").unwrap();
+    std::fs::write(site.join("Trug.lock"), "x").unwrap();
+    std::fs::write(site.join("ok.txt"), "x").unwrap();
+    let wasm = copier();
+    let root = module_root(&module, &site).unwrap();
+    let dist = site.join("dist");
+    for path in [
+        "site/Trug.lock",
+        "site/target/trug/modules/Cargo.toml",
+        "site/dist/index.html",
+        "site/ok.txt",
+    ] {
+        // Put the file where the copier reads it: `a.txt` links to `path`.
+        let link = repo.join("a.txt");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(repo.join(path), &link).unwrap();
+        let granted = grants(&["a.txt", "site/**"]);
+        let sandbox = sandbox(&root, &site, &granted, &[&target, &dist]).unwrap();
+        let cache = Cache::new(dir.join("cache").join(path));
+        let (out, _) = run_in(&cache, sandbox, &wasm, &granted);
+        let expected: &[u8] = if path == "site/ok.txt" {
+            b"x"
+        } else {
+            b"missing"
+        };
+        assert_eq!(out, expected, "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_root_must_be_a_directory() {
+    let (dir, site, mut module) = wider("root");
+    std::fs::write(site.join("file"), "").unwrap();
+    for root in ["missing", "file"] {
+        module.root = Some(root.into());
+        let error = module_root(&module, &site).unwrap_err().to_string();
+        assert!(error.contains("m: root") && error.contains(root), "{error}");
+    }
+    module.root = None;
+    assert_eq!(module_root(&module, &site).unwrap(), site);
+    let _ = std::fs::remove_dir_all(&dir);
 }

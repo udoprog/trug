@@ -222,14 +222,16 @@ what the cache records (section 5).
 ### The sandbox
 
 - **Paths** are relative and `/`-separated, and are resolved against the
-  project root, which is the directory of `Trug.toml`. A path that is
+  module's root: the directory of `Trug.toml`, or the entry's `root` (relative
+  to it, e.g. `root = ".."`; section 4). A path that is
   absolute or contains `..` gets `-3`. The resolved path is canonicalized,
   so symlinks are followed. A target outside the root gets `-1`, even when
   a grant would match the link.
 - **Reads** (`read`, `list`, `stat`) succeed only when the path matches a
   `read` grant. A glob grants the files it matches, and `list` or `stat` on
-  any directory that leads to a match. `dist`, the target dir and
-  `Trug.lock` are never readable, whatever the grants say.
+  any directory that leads to a match. `dist`, the target dir (and the
+  hidden workspace under it), staging and the project's `Trug.lock` are
+  never readable, whatever the grants say, however wide `root` is.
 - **Environment**: `env` succeeds only for the names listed in `env`.
 - **Writes** only add to the output set. The paths are relative and are
   checked as `data-target-path` is today. They land in `dist/<dir>`
@@ -319,7 +321,8 @@ package = "reinstallme-trug"
 version = "0.1"            # or: path = "../reinstallme/trug" (relative to Trug.toml)
 build = "auto"             # "auto" (default), "source", "prebuilt" (section 1)
 dir = "."                  # output dir inside dist; "." by default
-read = ["Cargo.toml", "docs/**/*.md"]  # read grants, globs relative to Trug.toml; none by default
+root = "."                 # the directory read grants and guest paths are relative to; "." (Trug.toml's) by default
+read = ["Cargo.toml", "docs/**/*.md"]  # read grants, globs relative to root; none by default
 env = []                   # environment variable names the module may read; none by default
 config = { platforms = ["x86_64-linux", "aarch64-macos"], windows = "zip" }
 ```
@@ -332,6 +335,13 @@ config = { platforms = ["x86_64-linux", "aarch64-macos"], windows = "zip" }
   (two outputs from one module), but only with the same `version` or
   `path`. Otherwise it is an error, because the hidden manifest holds a
   single dependency per package.
+- `root` widens (or moves) what the module can see: a path relative to
+  `Trug.toml`'s directory, such as `".."` for a `site/Trug.toml` whose
+  content lives beside it in `../manual`. The read grants and the module's
+  guest paths are relative to it, the never-readable paths (section 3) stay
+  so, and `trug serve` and the output cache (section 5) see files under it.
+  A `root` that is missing or not a directory is a config error naming the
+  module.
 - `config` is any TOML table. It is passed through as JSON, and trug does
   not read it.
 - Outputs keep the names the module gives them, unhashed, because files such

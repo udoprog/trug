@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[package.metadata.trug.module]
+abi = "1.0"
+capabilities = ["read", "env"]
+
 [dependencies]
 trug-module = { path = "../../../crates/trug-module" }
 

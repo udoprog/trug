@@ -334,7 +334,8 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// `root` is the directory of `Trug.toml`; its `Trug.lock` is never readable.
+    /// `root` is the module's root: the directory of `Trug.toml`, or its
+    /// `[[module]] root`. A `Trug.lock` there is never readable.
     pub fn new(root: &Path, grants: &Grants) -> Result<Self, Error> {
         let root = root
             .canonicalize()
@@ -394,7 +395,7 @@ impl Sandbox {
         self
     }
 
-    /// The directory of `Trug.toml`, canonical.
+    /// The module's root, canonical.
     pub fn root(&self) -> &Path {
         &self.root
     }

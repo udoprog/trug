@@ -144,3 +144,57 @@ fn a_missing_copy_file_is_an_error_naming_it() {
     assert!(stderr.contains("gone.html"), "{stderr}");
     assert!(!site.join("dist").exists());
 }
+
+#[test]
+fn a_module_reads_above_trug_toml_through_root() {
+    let repo = work_dir().join("root");
+    let _ = std::fs::remove_dir_all(&repo);
+    let site = repo.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/hello");
+    std::fs::write(repo.join("name.txt"), "world\n").unwrap();
+    std::fs::write(site.join("index.html"), "<html><head></head></html>").unwrap();
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!(
+            "[[module]]\npackage = \"hello-module\"\npath = {hello:?}\nroot = \"..\"\n\
+             read = [\"name.txt\"]\nenv = [\"HELLO_USER\"]\nconfig = {{ greeting = \"Hi\" }}\n"
+        ),
+    )
+    .unwrap();
+
+    let first = build(&site);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(stderr.contains("hello-module (built"), "{stderr}");
+    let hello_txt = site.join("dist/hello.txt");
+    assert_eq!(
+        std::fs::read_to_string(&hello_txt).unwrap(),
+        "Hi, world!  name.txt"
+    );
+
+    // Editing the file outside `Trug.toml`'s directory runs the module again.
+    std::fs::write(repo.join("name.txt"), "there\n").unwrap();
+    let second = build(&site);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(!stderr.contains("output cached"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&hello_txt).unwrap(),
+        "Hi, there!  name.txt"
+    );
+    let third = build(&site);
+    let stderr = String::from_utf8_lossy(&third.stderr);
+    assert!(stderr.contains("output cached"), "{stderr}");
+
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!("[[module]]\npackage = \"hello-module\"\npath = {hello:?}\nroot = \"gone\"\n"),
+    )
+    .unwrap();
+    let output = run(&site);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("hello-module: root \"gone\" is not a directory"),
+        "{stderr}"
+    );
+}
