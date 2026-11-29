@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Error, Obtain, Workspace, obtain};
 use crate::config::{Module, ModuleLimits};
+use crate::inputs::Inputs;
 use crate::module::{self, Grants, Level, Limits, Observation, Outcome, Runtime, Sandbox};
 use crate::packages::{Query, normalize};
 use crate::report::{Event, Reporter};
@@ -48,6 +49,9 @@ pub struct ModuleRun {
     pub denied: Vec<String>,
     /// Paths to watch: what the module observed and its grants' prefixes.
     pub watch: Vec<PathBuf>,
+    /// What decides whether it would run the same again: what it read, listed and stat'ed,
+    /// its wasm or source package, and `Trug.lock`.
+    pub inputs: Inputs,
 }
 
 /// One `[[module]]` entry's run and the files it wrote, relative to dist.
@@ -153,6 +157,20 @@ pub fn run(
         }
         let dir = output_dir(module)?;
         let watch = watch_paths(&outcome.trace, &sandbox);
+        let mut inputs = trace_inputs(&outcome.trace, &sandbox);
+        inputs.files.insert(request.root.join(super::LOCK_FILE));
+        match &how {
+            Obtain::Prebuilt(path) => {
+                inputs.files.insert(path.clone());
+            }
+            Obtain::Build => {
+                if package.source == super::SourceKind::Path
+                    && let Some(dir) = package.manifest_path.parent()
+                {
+                    inputs.trees.insert(dir.to_owned());
+                }
+            }
+        }
         let files: Vec<_> = outcome
             .files
             .into_iter()
@@ -169,6 +187,7 @@ pub fn run(
                     .collect(),
                 denied: outcome.denied,
                 watch,
+                inputs,
             },
             files,
         });
@@ -291,6 +310,28 @@ fn watch_paths(trace: &[Observation], sandbox: &Sandbox) -> Vec<PathBuf> {
     out.sort();
     out.dedup();
     out
+}
+
+/// What a run read, listed and stat'ed, absolute: the run is the same while these are.
+fn trace_inputs(trace: &[Observation], sandbox: &Sandbox) -> Inputs {
+    let root = sandbox.root();
+    let mut inputs = Inputs::new();
+    for observation in trace {
+        match observation {
+            Observation::Read { path, .. } | Observation::Stat { path, .. } => {
+                inputs
+                    .files
+                    .insert(crate::inputs::normalize(&root.join(path)));
+            }
+            Observation::List { path, .. } => {
+                inputs
+                    .dirs
+                    .insert(crate::inputs::normalize(&root.join(path)));
+            }
+            Observation::Env { .. } => {}
+        }
+    }
+    inputs
 }
 
 /// The output cache key of a run: the ABI, the wasm, the input JSON, the

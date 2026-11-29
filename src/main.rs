@@ -277,16 +277,17 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             };
             let start = Instant::now();
+            let mut pipeline = trug::build::Pipeline::new(request);
             // With watching, a failed first build is shown like any failed rebuild, and the
             // server waits for a fix; without it, nothing could ever fix it.
-            let (public_url, observed, metadata, failed) = match trug::build::build(&request) {
+            let (public_url, observed, metadata, failed) = match pipeline.build() {
                 Ok(report) => {
                     term.finished(&report, release, start.elapsed(), true);
                     (report.public_url, report.inputs, report.metadata, None)
                 }
                 Err(error) if !no_watch => {
                     term.first_build_failed(&error.to_string());
-                    let public_url = trug::build::public_url(&request);
+                    let public_url = trug::build::public_url(pipeline.request());
                     (
                         public_url,
                         error.inputs().clone(),
@@ -319,12 +320,12 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                     Ok((mount, p.backend.clone()))
                 })
                 .collect::<Result<Vec<_>, trug::proxy::Error>>()?;
-            let root = request.root.clone();
+            let root = pipeline.request().root.clone();
             let watcher = if no_watch {
                 None
             } else {
                 Some(start_watch(
-                    request,
+                    pipeline,
                     ignore,
                     &observed,
                     metadata,
@@ -478,13 +479,14 @@ fn shown_path(root: &std::path::Path, path: &std::path::Path) -> String {
 
 /// Starts rebuilding on changes; returns the watcher and the paths it watches.
 fn start_watch(
-    request: trug::build::BuildRequest,
+    mut pipeline: trug::build::Pipeline,
     ignore: Vec<String>,
     observed: &trug::Inputs,
-    metadata: Option<cargo_metadata::Metadata>,
+    metadata: Option<Arc<cargo_metadata::Metadata>>,
     site: trug::serve::Site,
     term: Arc<Term>,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
+    let request = pipeline.request().clone();
     let root = request.root.clone();
     // Each module's grants say where its inputs are, whether or not it has run yet.
     let granted = trug::modules::step::grant_paths(&request.config.modules, &root);
@@ -497,8 +499,12 @@ fn start_watch(
     };
     let mut ignored = vec![paths.dist.clone(), root.join("target"), root.join(".git")];
     // The first build's metadata, or our own when it failed or had no Rust app.
-    if let Ok(metadata) = metadata.map_or_else(|| request.query.metadata(), Ok) {
-        ignored.push(metadata.target_directory.into_std_path_buf());
+    let target = match metadata {
+        Some(metadata) => Some(metadata.target_directory.clone()),
+        None => request.query.metadata().ok().map(|m| m.target_directory),
+    };
+    if let Some(target) = target {
+        ignored.push(target.into_std_path_buf());
     }
     watch.retain(|path| path.exists());
     watch.sort();
@@ -522,12 +528,22 @@ fn start_watch(
             let site = site.clone();
             let handle = handle.clone();
             let granted = granted.clone();
-            move || {
+            let root = root.clone();
+            move |changed: &[PathBuf]| {
                 let start = Instant::now();
                 // Anything granted that has appeared, such as a new directory on the way to a
                 // granted file.
                 handle.add(&granted);
-                match trug::build::build(&request) {
+                // Until `[watch] watch` means extra paths, a change below it that no step
+                // reads (and that still exists) rebuilds everything.
+                let unread = changed
+                    .iter()
+                    .map(|path| root.join(path))
+                    .any(|path| path.exists() && !pipeline.reads(&path));
+                if unread {
+                    pipeline.forget();
+                }
+                match pipeline.build() {
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
                         handle.add_inputs(&report.inputs);

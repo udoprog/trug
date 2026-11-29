@@ -9,13 +9,17 @@ use sha2::{Digest, Sha256};
 use crate::build::{Assets, Error, Output, OutputKind, copy_dir};
 use crate::modules::step::ModuleRun;
 
-/// A build step whose outputs go into staging.
+/// A build step; the indexed ones count the style links, `[[module]]` entries and
+/// copy-file, copy-dir and icon links in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum StepId {
+pub enum StepId {
     Hooks,
+    Metadata,
     Style(usize),
     Module(usize),
     Static(usize),
+    Cargo,
+    Bindgen,
     WasmOpt,
     Output,
 }
@@ -24,10 +28,10 @@ impl StepId {
     /// Where its files go in [`stage`]'s order.
     fn rank(self) -> u8 {
         match self {
-            StepId::Hooks => 0,
+            StepId::Hooks | StepId::Metadata => 0,
             StepId::Style(_) => 1,
             StepId::Module(_) => 2,
-            StepId::WasmOpt => 3,
+            StepId::Cargo | StepId::Bindgen | StepId::WasmOpt => 3,
             StepId::Static(_) => 4,
             StepId::Output => 5,
         }
@@ -86,8 +90,6 @@ impl Outputs {
 
     /// Over the files, links and value: two outputs with the same hash stage the same dist,
     /// as long as the sources and caches they point at are unchanged.
-    // Read by the early cutoff of the pipeline's next phase.
-    #[allow(dead_code)]
     pub fn hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         for file in &self.files {

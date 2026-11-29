@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use trug::build::{OutputKind, Report, WasmOpt};
+use trug::build::{OutputKind, Report, StepId, WasmOpt};
 use trug::{Event, Reporter};
 
 /// Directories larger than this are not gzipped for the summary.
@@ -321,6 +321,9 @@ impl Term {
         if files {
             self.write(&self.summary(report));
         }
+        if !report.reused.is_empty() {
+            self.status("Reused", &reused(&report.reused));
+        }
         let profile = if release { "release" } else { "dev" };
         self.status(
             "Finished",
@@ -478,6 +481,37 @@ impl Term {
     fn set_unbuilt(&self, unbuilt: bool) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).unbuilt = unbuilt;
     }
+}
+
+/// The reused steps by kind, as `metadata, 2 styles, cargo`.
+fn reused(steps: &[StepId]) -> String {
+    let mut kinds: Vec<(&str, &str, usize)> = Vec::new();
+    for step in steps {
+        let (one, many) = match step {
+            StepId::Hooks => ("hooks", "hooks"),
+            StepId::Metadata => ("metadata", "metadata"),
+            StepId::Style(_) => ("style", "styles"),
+            StepId::Module(_) => ("modules", "modules"),
+            StepId::Static(_) => ("static", "statics"),
+            StepId::Cargo => ("cargo", "cargo"),
+            StepId::Bindgen => ("wasm-bindgen", "wasm-bindgen"),
+            StepId::WasmOpt => ("wasm-opt", "wasm-opt"),
+            StepId::Output => ("output", "output"),
+        };
+        match kinds.iter_mut().find(|(kind, ..)| *kind == one) {
+            Some((.., count)) => *count += 1,
+            None => kinds.push((one, many, 1)),
+        }
+    }
+    kinds
+        .into_iter()
+        .map(|(one, many, count)| match count {
+            1 => one.to_owned(),
+            _ if one == many => one.to_owned(),
+            n => format!("{n} {many}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The verb and label a step is shown with.
@@ -725,6 +759,23 @@ mod tests {
             reporter.emit(&Event::ProxyError("down"));
         }
         assert_eq!(buffer.text(), "warning: proxy: down\n");
+    }
+
+    #[test]
+    fn reused_steps_are_counted_by_kind() {
+        let steps = [
+            StepId::Metadata,
+            StepId::Style(0),
+            StepId::Style(2),
+            StepId::Module(0),
+            StepId::Static(1),
+            StepId::Cargo,
+            StepId::Bindgen,
+        ];
+        assert_eq!(
+            reused(&steps),
+            "metadata, 2 styles, modules, static, cargo, wasm-bindgen"
+        );
     }
 
     #[test]

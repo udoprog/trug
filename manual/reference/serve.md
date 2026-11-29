@@ -70,6 +70,12 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 - **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.
   One build runs at a time; changes during a build queue one more build,
   however many there were.
+- **What a rebuild runs:** only the steps whose inputs (the list above, by
+  content), configuration or upstream output changed; the rest reuse their
+  last output, listed on a `Reused` line. Hooks always run, and so does cargo
+  when there are hooks. A change under a `[watch]` path that no step reads
+  runs every step. `dist` is still replaced whole, and is the same as a fresh
+  build's.
 - `Trug.toml` itself is read once, at start. Restart `trug serve` to apply
   changes to it.
 

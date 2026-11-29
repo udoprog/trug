@@ -1,0 +1,277 @@
+//! Rebuilds with a kept [`Pipeline`]: which steps run again after an edit, and that the dist
+//! they leave is the one a fresh build makes.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Once};
+
+use common::fixture;
+use trug::build::{BuildRequest, Pipeline, StepId};
+use trug::config::Config;
+use trug::{Event, Query, Reporter};
+
+fn work_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests")
+}
+
+/// The caches `tests/build.rs` uses, so wasm-bindgen is installed once for both.
+fn setup() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: every test calls this before anything reads the environment or spawns.
+        unsafe {
+            std::env::set_var("CARGO_TARGET_DIR", work_dir().join("target"));
+            std::env::set_var("TRUG_CACHE_DIR", work_dir().join("cache"));
+        }
+    });
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A pipeline over `root` and the steps it started, drained by [`Builder::build`].
+struct Builder {
+    request: BuildRequest,
+    pipeline: Pipeline,
+    started: Arc<Mutex<Vec<&'static str>>>,
+}
+
+/// What a rebuild did.
+struct Built {
+    started: Vec<&'static str>,
+    ran: Vec<StepId>,
+    reused: Vec<StepId>,
+}
+
+impl Builder {
+    fn new(root: &Path, config: Config) -> Self {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = started.clone();
+        let request = BuildRequest {
+            config,
+            root: root.to_owned(),
+            query: Query {
+                offline: true,
+                ..Query::default()
+            },
+            release: false,
+            jobs: None,
+            public_url: None,
+            quiet: true,
+            color: false,
+            reporter: Reporter::new(move |event| {
+                if let Event::StepStarted { step, .. } = event {
+                    seen.lock().unwrap().push(*step);
+                }
+            }),
+        };
+        // A first build writes `Cargo.lock` and `Trug.lock` while its steps run, so they
+        // rerun once more; settle those before the builds under test.
+        if let Err(error) = Pipeline::new(request.clone()).build() {
+            panic!("{}", error.detail());
+        }
+        started.lock().unwrap().clear();
+        Self {
+            pipeline: Pipeline::new(request.clone()),
+            request,
+            started,
+        }
+    }
+
+    /// Builds once edits have settled, as `trug serve`'s debounce does: an input written within
+    /// moments of its step starting counts as changed again on the next build.
+    fn build(&mut self) -> Built {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let report = match self.pipeline.build() {
+            Ok(report) => report,
+            Err(error) => panic!("{}", error.detail()),
+        };
+        Built {
+            started: std::mem::take(&mut *self.started.lock().unwrap()),
+            ran: report.ran,
+            reused: report.reused,
+        }
+    }
+
+    /// Asserts that dist is what a build without records makes, byte for byte.
+    fn assert_fresh(&self) {
+        let dist = self.request.config.paths(&self.request.root).dist;
+        let incremental = snapshot(&dist);
+        let mut fresh = Pipeline::new(self.request.clone());
+        if let Err(error) = fresh.build() {
+            panic!("{}", error.detail());
+        }
+        self.started.lock().unwrap().clear();
+        assert_eq!(incremental, snapshot(&dist));
+    }
+}
+
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(at) = pending.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path.strip_prefix(dir).unwrap().to_owned(), bytes);
+            }
+        }
+    }
+    out
+}
+
+fn append(path: &Path, text: &str) {
+    let mut contents = std::fs::read_to_string(path).unwrap();
+    contents.push_str(text);
+    std::fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn rustless_page_reruns_only_what_an_edit_reaches() {
+    setup();
+    let site = work_dir().join("pipeline-rustless");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(site.join("assets")).unwrap();
+    std::fs::write(site.join("assets/a.txt"), "a").unwrap();
+    std::fs::write(site.join("main.scss"), "p { color: red; }\n").unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<!DOCTYPE html>\n<html><head>\
+         <link data-trug rel=\"scss\" href=\"main.scss\">\
+         <link data-trug rel=\"copy-dir\" href=\"assets\">\
+         </head><body>hi</body></html>\n",
+    )
+    .unwrap();
+    let tiny = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny");
+    let toml = format!("[[module]]\npackage = \"tiny-module\"\npath = {tiny:?}\ndir = \"built\"\n");
+    std::fs::write(site.join("Trug.toml"), &toml).unwrap();
+    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let mut builder = Builder::new(&site, config);
+
+    let first = builder.build();
+    assert_eq!(first.started, ["styles", "modules", "output", "swap"]);
+    assert!(first.reused.is_empty());
+
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"]);
+    assert_eq!(
+        again.reused,
+        [StepId::Style(0), StepId::Module(0), StepId::Static(0)]
+    );
+
+    std::fs::write(site.join("assets/a.txt"), "edited").unwrap();
+    let copied = builder.build();
+    assert_eq!(copied.started, ["output", "swap"]);
+    assert_eq!(copied.ran, [StepId::Static(0), StepId::Output]);
+    builder.assert_fresh();
+
+    append(&site.join("main.scss"), "a { color: blue; }\n");
+    let styled = builder.build();
+    assert_eq!(styled.started, ["styles", "output", "swap"]);
+    assert_eq!(styled.ran, [StepId::Style(0), StepId::Output]);
+    builder.assert_fresh();
+
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+/// Held by each full-app test: their copies build the same package into one target dir, so
+/// one's cargo would replace the other's wasm.
+static FULL_APP: Mutex<()> = Mutex::new(());
+
+/// full-app and dep-a beside it, with `Trug.toml` as given.
+fn full_app(name: &str, toml: Option<&str>) -> (PathBuf, Builder) {
+    setup();
+    let root = work_dir().join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(&fixture("dep-a"), &root.join("dep-a"));
+    let app = root.join("app");
+    copy_dir(&fixture("full-app"), &app);
+    if let Some(toml) = toml {
+        std::fs::write(app.join("Trug.toml"), toml).unwrap();
+    }
+    let config = Config::load(&app.join("Trug.toml")).unwrap();
+    let builder = Builder::new(&app, config);
+    (root, builder)
+}
+
+// Installs wasm-bindgen-cli into target/trug-tests/cache on the first run, which takes minutes.
+#[test]
+#[ignore]
+fn full_app_reruns_only_what_an_edit_reaches() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut builder) = full_app("pipeline-full", Some(""));
+    let app = root.join("app");
+    let first = builder.build();
+    assert_eq!(
+        first.started,
+        ["styles", "cargo", "wasm-bindgen", "output", "swap"]
+    );
+
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"]);
+    assert!(again.reused.contains(&StepId::Cargo), "{:?}", again.reused);
+
+    append(&app.join("style/main.scss"), ".edited { color: teal; }\n");
+    let styled = builder.build();
+    assert_eq!(styled.started, ["styles", "output", "swap"]);
+    assert_eq!(styled.ran, [StepId::Style(0), StepId::Output]);
+    builder.assert_fresh();
+
+    append(&app.join("src/lib.rs"), "\npub fn edited() {}\n");
+    let built = builder.build();
+    assert_eq!(built.started, ["cargo", "wasm-bindgen", "output", "swap"]);
+    assert!(!built.ran.contains(&StepId::Style(0)), "{:?}", built.ran);
+    builder.assert_fresh();
+
+    // A partial of dep-a, outside the app: only the stylesheet that loads it.
+    append(
+        &root.join("dep-a/style/_base.scss"),
+        ".a-edited { color: teal; }\n",
+    );
+    let partial = builder.build();
+    assert_eq!(partial.ran, [StepId::Style(0), StepId::Output]);
+    builder.assert_fresh();
+
+    std::fs::write(app.join("assets/hello.txt"), "edited\n").unwrap();
+    let copied = builder.build();
+    assert_eq!(copied.started, ["output", "swap"]);
+    // The icon is the first static, then the two copy-dirs.
+    assert_eq!(copied.ran, [StepId::Static(1), StepId::Output]);
+    builder.assert_fresh();
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore]
+fn hooks_always_run_and_so_does_cargo() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut builder) = full_app("pipeline-hooks", None);
+    builder.build();
+    let again = builder.build();
+    assert_eq!(
+        again.started,
+        ["hooks", "cargo", "output", "swap"],
+        "{:?}",
+        again.ran
+    );
+    assert!(again.reused.contains(&StepId::Bindgen));
+    assert!(again.reused.contains(&StepId::Style(0)));
+    builder.assert_fresh();
+    let _ = std::fs::remove_dir_all(&root);
+}

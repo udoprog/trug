@@ -143,14 +143,14 @@ fn hash_file(path: &Path) -> Option<u64> {
     Some(hasher.finish())
 }
 
-/// Runs `build` after changes: waits for `debounce` of quiet, reports the changed paths, builds,
-/// and when changes arrived during the build builds once more. `on_built` fires after each build
+/// Runs `build` with the changed paths after changes: waits for `debounce` of quiet, reports
+/// the changed paths, builds, and when changes arrived during the build builds once more. `on_built` fires after each build
 /// that returns `Ok`; a failed build goes to `reporter`. Returns when `changes` is closed.
 pub fn rebuild_loop<E: fmt::Display>(
     changes: Receiver<Vec<PathBuf>>,
     debounce: Duration,
     reporter: &Reporter,
-    mut build: impl FnMut() -> Result<(), E>,
+    mut build: impl FnMut(&[PathBuf]) -> Result<(), E>,
     mut on_built: impl FnMut(),
 ) {
     while let Ok(first) = changes.recv() {
@@ -162,8 +162,9 @@ pub fn rebuild_loop<E: fmt::Display>(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        reporter.emit(&Event::Changed(&changed.into_iter().collect::<Vec<_>>()));
-        match build() {
+        let changed: Vec<_> = changed.into_iter().collect();
+        reporter.emit(&Event::Changed(&changed));
+        match build(&changed) {
             Ok(()) => on_built(),
             Err(error) => reporter.emit(&Event::BuildFailed(&error.to_string())),
         }
@@ -293,7 +294,7 @@ impl WatchHandle {
 impl Watcher {
     pub fn start<E: fmt::Display>(
         request: WatchRequest,
-        build: impl FnMut() -> Result<(), E> + Send + 'static,
+        build: impl FnMut(&[PathBuf]) -> Result<(), E> + Send + 'static,
         on_built: impl FnMut() + Send + 'static,
     ) -> Result<Self, Error> {
         let (tx, rx): (Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>) = mpsc::channel();
@@ -404,7 +405,7 @@ mod tests {
                     rx,
                     Duration::from_millis(30),
                     &Reporter::default(),
-                    move || {
+                    move |_| {
                         *builds.lock().unwrap() += 1;
                         started_tx.send(()).unwrap();
                         go_rx.recv().unwrap();
@@ -448,7 +449,8 @@ mod tests {
                     events.lock().unwrap().push(format!("{paths:?}"));
                 }
             }),
-            move || {
+            move |changed| {
+                assert_eq!(changed.len(), 2);
                 built.lock().unwrap().push("build".into());
                 Ok::<_, String>(())
             },
@@ -473,7 +475,7 @@ mod tests {
                     failed.lock().unwrap().push(error.to_string());
                 }
             }),
-            || Err::<(), _>("boom"),
+            |_| Err::<(), _>("boom"),
             || swaps += 1,
         );
         assert_eq!(swaps, 0);
@@ -501,7 +503,7 @@ mod tests {
             {
                 let counter = counter.clone();
                 let content = content.clone();
-                move || {
+                move |_| {
                     *counter.lock().unwrap() += 1;
                     std::fs::write(&generated, &*content.lock().unwrap()).unwrap();
                     Ok::<_, String>(())
@@ -546,7 +548,7 @@ mod tests {
             {
                 let handle = handle.clone();
                 let file = file.clone();
-                move || {
+                move |_| {
                     // As `trug serve` does: the granted paths again on each rebuild.
                     handle.add(std::slice::from_ref(&file));
                     Ok::<_, String>(())
@@ -585,7 +587,7 @@ mod tests {
                 reporter: Reporter::default(),
                 handle: WatchHandle::default(),
             },
-            || Ok::<_, String>(()),
+            |_| Ok::<_, String>(()),
             move || {
                 let _ = tx.send(());
             },

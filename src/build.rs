@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cargo_metadata::diagnostic::DiagnosticLevel;
@@ -18,7 +19,10 @@ use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
 use crate::packages::{Query, StylePackage};
 use crate::report::{Event, Reporter, command_line};
-use crate::stage::{Blob, Outputs, StepId, Value, stage};
+use crate::stage::{Blob, Outputs, Value, stage};
+use crate::stamp::{Hash, Key, Seen, Slot, Walk};
+
+pub use crate::stage::StepId;
 
 pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
@@ -141,8 +145,12 @@ pub struct Report {
     pub modules: Vec<crate::modules::step::ModuleRun>,
     /// What the build's steps read, for `trug serve` to watch.
     pub inputs: Inputs,
-    /// The `cargo metadata` the build ran, if it was a Rust app.
-    pub metadata: Option<Metadata>,
+    /// The `cargo metadata` the build ran or reused, if it was a Rust app.
+    pub metadata: Option<Arc<Metadata>>,
+    /// The steps that ran, in order.
+    pub ran: Vec<StepId>,
+    /// The steps whose last outputs were used again; `Module(0)` stands for every module.
+    pub reused: Vec<StepId>,
 }
 
 /// A file or directory the build wrote to dist.
@@ -213,205 +221,554 @@ impl Timer<'_> {
     }
 }
 
+/// Builds once, with no records of earlier builds: every step runs.
 pub fn build(request: &BuildRequest) -> Result<Report, Error> {
-    let mut inputs = Inputs::new();
-    match run(request, &mut inputs) {
-        Ok(mut report) => {
-            report.inputs = inputs;
-            Ok(report)
+    Pipeline::new(request.clone()).build()
+}
+
+/// A build's steps and the record of each one's last run. [`Pipeline::build`] runs again only
+/// the steps whose configuration, inputs or upstream outputs changed since their record, and
+/// reuses the outputs of the rest; staging is still assembled whole and swapped over dist.
+pub struct Pipeline {
+    request: BuildRequest,
+    records: Records,
+}
+
+#[derive(Default)]
+struct Records {
+    /// The target html.
+    plan: Inputs,
+    metadata: Slot<Arc<Metadata>>,
+    styles: Vec<Slot<Outputs>>,
+    modules: Slot<Vec<Outputs>>,
+    statics: Vec<Slot<Outputs>>,
+    cargo: Slot<PathBuf>,
+    bindgen: Slot<Bindgen>,
+    wasm_opt: Slot<Optimized>,
+}
+
+/// The wasm-bindgen files after wasm-opt, as the html loads them.
+#[derive(Clone)]
+struct Optimized {
+    outputs: Outputs,
+    ran: WasmOpt,
+    unoptimized: Option<u64>,
+}
+
+impl Pipeline {
+    pub fn new(request: BuildRequest) -> Self {
+        Self {
+            request,
+            records: Records::default(),
         }
-        Err(error) => {
-            if let Error::Modules(crate::modules::Error::Failed { watch, .. }) = &error {
-                inputs.trees.extend(watch.iter().cloned());
+    }
+
+    pub fn request(&self) -> &BuildRequest {
+        &self.request
+    }
+
+    /// Runs the steps that are dirty, then stages every step's outputs and swaps them over
+    /// dist. Dirtiness is decided by fingerprints, never by which files a watcher saw change.
+    pub fn build(&mut self) -> Result<Report, Error> {
+        match self.run() {
+            Ok(mut report) => {
+                report.inputs = self.inputs();
+                Ok(report)
             }
-            Err(Error::Failed {
+            Err(error) => Err(Error::Failed {
                 error: Box::new(error),
-                inputs,
-            })
+                inputs: self.inputs(),
+            }),
         }
+    }
+
+    /// What every step read and watches, failed ones included: what `trug serve` watches.
+    pub fn inputs(&self) -> Inputs {
+        let records = &self.records;
+        let mut inputs = records.plan.clone();
+        records.metadata.add_inputs(&mut inputs);
+        for slot in records.styles.iter().chain(&records.statics) {
+            slot.add_inputs(&mut inputs);
+        }
+        records.modules.add_inputs(&mut inputs);
+        records.cargo.add_inputs(&mut inputs);
+        records.bindgen.add_inputs(&mut inputs);
+        records.wasm_opt.add_inputs(&mut inputs);
+        inputs
+    }
+
+    /// Whether a change to `path` (absolute) could reach any step.
+    pub fn reads(&self, path: &Path) -> bool {
+        let inputs = self.inputs();
+        inputs.files.contains(path)
+            || inputs.dirs.contains(path)
+            || path.parent().is_some_and(|dir| inputs.dirs.contains(dir))
+            || inputs.trees.iter().any(|tree| path.starts_with(tree))
+    }
+
+    /// Drops every record, so the next build runs every step.
+    pub fn forget(&mut self) {
+        self.records = Records::default();
+    }
+
+    /// Builds, reusing each step's record when it is clean. Every step returns its
+    /// [`Outputs`]; [`stage`] writes them all into staging once the last has run.
+    fn run(&mut self) -> Result<Report, Error> {
+        let Pipeline { request, records } = self;
+        let paths = request.config.paths(&request.root);
+        let mut report = Report {
+            dist: paths.dist.clone(),
+            ..Report::default()
+        };
+        let reporter = &request.reporter;
+        let mut timer = Timer {
+            report: &mut report,
+            reporter,
+        };
+        records.plan = Inputs::new();
+        records.plan.files.insert(absolute(&paths.target));
+        let html = std::fs::read_to_string(&paths.target)
+            .map_err(|e| Error::Io(paths.target.clone(), e))?;
+        let directives = html::directives(&html);
+        let base = html::public_url_base(&html);
+        let public_url = public_url_of(request, base.as_ref());
+        timer.report.public_url = public_url.clone();
+        let plan = Plan::new(&directives, &paths)?;
+        let mut walk = Walk {
+            skip: vec![paths.dist.clone(), request.root.join("target")],
+            staging_prefix: crate::dist::sibling_prefix(&paths.dist),
+        };
+
+        let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
+        let mut steps: Vec<(StepId, Outputs)> = Vec::new();
+
+        if !request.config.hooks.is_empty() {
+            timer.step("hooks", true, || {
+                for hook in &request.config.hooks {
+                    run_hook(hook, &paths, staging.path(), reporter)?;
+                }
+                Ok(())
+            })?;
+            timer.report.ran.push(StepId::Hooks);
+            steps.push((StepId::Hooks, hook_outputs(staging.path())?));
+        }
+
+        let mut query = request.query.clone();
+        query.manifest_path = Some(plan.manifest.clone());
+        query.target = Some(WASM_TARGET.to_owned());
+
+        // One `cargo metadata` per build at most: the app's, or without one the packages
+        // `--manifest-path` names to style with. Its errors are reported as a failed
+        // stylesheet when one needs it.
+        let first_scss = plan.styles.iter().find(|style| style.scss);
+        let metadata_query = if plan.rust_app {
+            Some(query.clone())
+        } else if let (Some(_), Some(manifest)) = (first_scss, &request.query.manifest_path) {
+            let mut query = query.clone();
+            query.manifest_path = Some(manifest.clone());
+            Some(query)
+        } else {
+            None
+        };
+        let metadata = match &metadata_query {
+            Some(query) => {
+                let key = Key::new("metadata").debug(query).finish();
+                let found = match records.metadata.reuse(&key, &walk) {
+                    Some(found) => {
+                        timer.report.reused.push(StepId::Metadata);
+                        found
+                    }
+                    None => {
+                        timer.report.ran.push(StepId::Metadata);
+                        records
+                            .metadata
+                            .run(key, &walk, |seen| run_metadata(query, seen), hash_metadata)
+                            .map_err(|e| match first_scss {
+                                Some(style) => Error::Css(format!("{}: {e}", style.path.display())),
+                                None => Error::Packages(e),
+                            })?
+                    }
+                };
+                walk.skip
+                    .push(found.0.target_directory.clone().into_std_path_buf());
+                Some(found)
+            }
+            None => None,
+        };
+        let metadata_hash = metadata.as_ref().map_or([0; 32], |(_, hash)| *hash);
+
+        records.styles.resize_with(plan.styles.len(), Slot::default);
+        let mut styles: Vec<_> = plan
+            .styles
+            .iter()
+            .zip(&mut records.styles)
+            .map(|(style, slot)| {
+                let key = Key::new("style")
+                    .path(&style.path)
+                    .debug(&(style.at, style.scss, request.release))
+                    .str(&public_url)
+                    .bytes(&metadata_hash)
+                    .finish();
+                let reused = slot.reuse(&key, &walk).map(|(outputs, _)| outputs);
+                (style, slot, key, reused)
+            })
+            .collect();
+        let reran: Vec<usize> = (0..styles.len())
+            .filter(|n| styles.get(*n).is_some_and(|(.., reused)| reused.is_none()))
+            .collect();
+        if !reran.is_empty() {
+            timer.step("styles", false, || {
+                let mut packages = None;
+                for (style, slot, key, reused) in &mut styles {
+                    if reused.is_some() {
+                        continue;
+                    }
+                    let (outputs, _) = slot.run(
+                        *key,
+                        &walk,
+                        |seen| {
+                            if style.scss && packages.is_none() {
+                                let css = |e: crate::packages::Error| {
+                                    Error::Css(format!("{}: {e}", style.path.display()))
+                                };
+                                packages = Some(match &metadata {
+                                    Some((metadata, _)) => Some(
+                                        crate::packages::style_packages(metadata).map_err(css)?,
+                                    ),
+                                    None => None,
+                                });
+                            }
+                            run_style(
+                                style,
+                                packages.as_ref().and_then(Option::as_deref),
+                                &public_url,
+                                !request.release,
+                                reporter,
+                                &mut seen.inputs,
+                            )
+                        },
+                        Outputs::hash,
+                    )?;
+                    *reused = Some(outputs);
+                }
+                Ok(())
+            })?;
+        }
+        for (n, (.., outputs)) in styles.into_iter().enumerate() {
+            let id = StepId::Style(n);
+            if reran.contains(&n) {
+                timer.report.ran.push(id);
+            } else {
+                timer.report.reused.push(id);
+            }
+            steps.push((id, outputs.unwrap_or_default()));
+        }
+
+        // Only an app's metadata reaches cargo and the modules.
+        let metadata = metadata.filter(|_| plan.rust_app);
+
+        if !request.config.modules.is_empty() {
+            let package = module_package(&query, metadata.as_ref().map(|(m, _)| &**m));
+            let key = Key::new("modules")
+                .debug(&request.config.modules)
+                .debug(&package)
+                .debug(&(&request.query, request.release))
+                .finish();
+            let outputs = match records.modules.reuse(&key, &walk) {
+                Some((outputs, _)) => {
+                    timer.report.reused.push(StepId::Module(0));
+                    outputs
+                }
+                None => {
+                    timer.report.ran.push(StepId::Module(0));
+                    let metadata = metadata.as_ref().map(|(m, _)| &**m);
+                    let (outputs, _) = timer.step("modules", true, || {
+                        records.modules.run(
+                            key,
+                            &walk,
+                            |seen| {
+                                let runs =
+                                    run_modules(request, &paths, package, metadata, staging.path())
+                                        .inspect_err(|error| {
+                                            if let Error::Modules(crate::modules::Error::Failed {
+                                                watch,
+                                                ..
+                                            }) = error
+                                            {
+                                                seen.watch.extend(watch.iter().cloned());
+                                            }
+                                        })?;
+                                Ok(runs
+                                    .into_iter()
+                                    .map(|output| {
+                                        seen.inputs.extend(output.run.inputs.clone());
+                                        seen.watch.extend(output.run.watch.iter().cloned());
+                                        let mut outputs = Outputs::default();
+                                        for (path, bytes) in output.files {
+                                            outputs = outputs.file(
+                                                path,
+                                                Blob::Bytes(bytes.into()),
+                                                OutputKind::Module,
+                                            );
+                                        }
+                                        outputs.value = Value::Module(output.run);
+                                        outputs
+                                    })
+                                    .collect::<Vec<_>>())
+                            },
+                            |outputs| {
+                                let mut key = Key::new("modules-out");
+                                for outputs in outputs {
+                                    key = key.bytes(&outputs.hash());
+                                }
+                                key.finish()
+                            },
+                        )
+                    })?;
+                    outputs
+                }
+            };
+            for (n, outputs) in outputs.into_iter().enumerate() {
+                if let Value::Module(run) = &outputs.value {
+                    timer.report.modules.push(run.clone());
+                }
+                steps.push((StepId::Module(n), outputs));
+            }
+        }
+
+        records
+            .statics
+            .resize_with(plan.statics.len(), Slot::default);
+        for (n, ((at, item), slot)) in plan.statics.iter().zip(&mut records.statics).enumerate() {
+            let id = StepId::Static(n);
+            let key = Key::new("static")
+                .debug(&(at, item, directives.get(*at)))
+                .str(&public_url)
+                .finish();
+            let outputs = match slot.reuse(&key, &walk) {
+                Some((outputs, _)) => {
+                    timer.report.reused.push(id);
+                    outputs
+                }
+                None => {
+                    timer.report.ran.push(id);
+                    let run = |seen: &mut Seen| {
+                        item.sources(&mut seen.inputs);
+                        static_outputs(item, *at, &directives, &public_url)
+                    };
+                    slot.run(key, &walk, run, Outputs::hash)?.0
+                }
+            };
+            steps.push((id, outputs));
+        }
+
+        if let Some((metadata, metadata_hash)) = &metadata {
+            // A hook can write anywhere, so cargo's own fingerprints are the check.
+            let hooks = !request.config.hooks.is_empty();
+            let key = Key::new("cargo")
+                .debug(&(&query, request.release, request.jobs))
+                .bytes(metadata_hash)
+                .finish();
+            let wasm = match records.cargo.reuse(&key, &walk) {
+                Some(found) => {
+                    timer.report.reused.push(StepId::Cargo);
+                    found
+                }
+                None => {
+                    timer.report.ran.push(StepId::Cargo);
+                    let metadata_inputs = records.metadata.inputs().cloned().unwrap_or_default();
+                    timer.step("cargo", true, || {
+                        records.cargo.run(
+                            key,
+                            &walk,
+                            |seen| {
+                                let wasm = cargo_build(&query, request);
+                                let (inputs, found) = cargo_inputs(metadata, wasm.as_ref().ok());
+                                seen.inputs = inputs;
+                                seen.inputs.extend(metadata_inputs);
+                                seen.unknown = hooks || !found;
+                                let wasm = wasm?;
+                                seen.guards.push(wasm.clone());
+                                Ok(wasm)
+                            },
+                            |wasm| Key::new("wasm").path(wasm).stat(wasm).finish(),
+                        )
+                    })?
+                }
+            };
+            let key = Key::new("bindgen")
+                .bytes(&wasm.1)
+                .bytes(metadata_hash)
+                .finish();
+            let built = match records.bindgen.reuse(&key, &walk) {
+                Some(found) => {
+                    timer.report.reused.push(StepId::Bindgen);
+                    found
+                }
+                None => {
+                    timer.report.ran.push(StepId::Bindgen);
+                    timer.step("wasm-bindgen", false, || {
+                        records.bindgen.run(
+                            key,
+                            &walk,
+                            |seen| {
+                                let built = run_bindgen(metadata, &wasm.0, reporter)?;
+                                seen.guards.push(built.dir.join(&built.wasm));
+                                seen.guards
+                                    .push(built.dir.join(format!("{}.js", built.name)));
+                                Ok(built)
+                            },
+                            |built| Key::new("bindgen-out").debug(built).finish(),
+                        )
+                    })?
+                }
+            };
+            let key = Key::new("wasm-opt")
+                .bytes(&built.1)
+                .debug(&(request.release, request.config.build.wasm_opt))
+                .finish();
+            let optimized = match records.wasm_opt.reuse(&key, &walk) {
+                Some((optimized, _)) => {
+                    timer.report.reused.push(StepId::WasmOpt);
+                    optimized
+                }
+                None => {
+                    timer.report.ran.push(StepId::WasmOpt);
+                    let run = |seen: &mut Seen| {
+                        let mut built = built.0.clone();
+                        let (ran, unoptimized) = if !request.release {
+                            (WasmOpt::DevBuild, None)
+                        } else if request.config.build.wasm_opt == Some(false) {
+                            (WasmOpt::Disabled, None)
+                        } else {
+                            let before =
+                                std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
+                            let ran = timer.step("wasm-opt", false, || {
+                                built.optimize(|| crate::tools::wasm_opt(reporter), reporter)
+                            })?;
+                            let unoptimized = matches!(ran, WasmOpt::Ran | WasmOpt::Cached)
+                                .then(|| before.ok())
+                                .flatten();
+                            (ran, unoptimized)
+                        };
+                        let outputs = built.outputs()?;
+                        for file in &outputs.files {
+                            if let Blob::Cached(path) = &file.blob {
+                                seen.guards.push(path.clone());
+                            }
+                        }
+                        Ok::<_, Error>(Optimized {
+                            outputs,
+                            ran,
+                            unoptimized,
+                        })
+                    };
+                    records
+                        .wasm_opt
+                        .run(key, &walk, run, |optimized| optimized.outputs.hash())?
+                        .0
+                }
+            };
+            timer.report.wasm_opt = optimized.ran;
+            timer.report.wasm_unoptimized = optimized.unoptimized;
+            steps.push((StepId::WasmOpt, optimized.outputs));
+        } else {
+            timer.report.wasm_opt = WasmOpt::NoApp;
+        }
+
+        timer.report.ran.push(StepId::Output);
+        let files = timer.step("output", false, || {
+            let assets = steps.iter().find_map(|(_, outputs)| match &outputs.value {
+                Value::Assets(assets) => Some(assets),
+                _ => None,
+            });
+            let links: HashMap<usize, String> = steps
+                .iter()
+                .flat_map(|(_, outputs)| outputs.links.iter().cloned())
+                .collect();
+            let mut extra = Vec::new();
+            if let Some(base) = &base {
+                let tag = html::tag(
+                    "base",
+                    &base.attrs,
+                    &["data-trug-public-url"],
+                    ("href", &public_url),
+                );
+                extra.push((base.range.clone(), tag));
+            }
+            let out = render(
+                &html,
+                &directives,
+                &plan,
+                assets,
+                &links,
+                &public_url,
+                extra,
+            );
+            let output = Outputs::default().file(
+                "index.html",
+                Blob::Bytes(out.into_bytes().into()),
+                OutputKind::Html,
+            );
+            steps.push((StepId::Output, output));
+            let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
+            stage(&steps, staging.path())
+        })?;
+
+        timer.step("swap", false, || {
+            staging.swap().map_err(|e| Error::Io(paths.dist.clone(), e))
+        })?;
+        report.files = files;
+        report.metadata = metadata.map(|(metadata, _)| metadata);
+        Ok(report)
     }
 }
 
-/// Builds, adding to `inputs` what each step reads as it goes. Every step returns its
-/// [`Outputs`]; [`stage`] writes them all into staging once the last has run.
-fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
-    let paths = request.config.paths(&request.root);
-    let mut report = Report {
-        dist: paths.dist.clone(),
-        ..Report::default()
-    };
-    let reporter = &request.reporter;
-    let mut timer = Timer {
-        report: &mut report,
-        reporter,
-    };
-    let html =
-        std::fs::read_to_string(&paths.target).map_err(|e| Error::Io(paths.target.clone(), e))?;
-    let directives = html::directives(&html);
-    let base = html::public_url_base(&html);
-    let public_url = public_url_of(request, base.as_ref());
-    timer.report.public_url = public_url.clone();
-    let plan = Plan::new(&directives, &paths)?;
-    plan.sources(inputs);
-
-    let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
-    let mut steps: Vec<(StepId, Outputs)> = Vec::new();
-
-    if !request.config.hooks.is_empty() {
-        timer.step("hooks", true, || {
-            for hook in &request.config.hooks {
-                run_hook(hook, &paths, staging.path(), reporter)?;
-            }
-            Ok(())
-        })?;
-        steps.push((StepId::Hooks, hook_outputs(staging.path())?));
-    }
-
-    let mut query = request.query.clone();
-    query.manifest_path = Some(plan.manifest.clone());
-    query.target = Some(WASM_TARGET.to_owned());
-
-    // One `cargo metadata` per build. The styles step runs it when it needs packages, so its
-    // errors are reported there, as a failed stylesheet.
-    let mut metadata = None;
-    if !plan.styles.is_empty() {
-        let styles = timer.step("styles", false, || {
-            let packages = match plan.styles.iter().find(|style| style.scss) {
-                Some(style) => {
-                    let css = |e: crate::packages::Error| {
-                        Error::Css(format!("{}: {e}", style.path.display()))
-                    };
-                    if plan.rust_app {
-                        let found = metadata.insert(query.metadata().map_err(css)?);
-                        Some(crate::packages::style_packages(found).map_err(css)?)
-                    } else if let Some(manifest) = &request.query.manifest_path {
-                        // No Rust app, but `--manifest-path` names the packages to style with.
-                        let mut query = query.clone();
-                        query.manifest_path = Some(manifest.clone());
-                        Some(query.packages().map_err(css)?)
-                    } else {
-                        None
-                    }
+/// Runs `cargo metadata`; it read every path package's manifest, the lock file and the cargo
+/// configuration and toolchain files above the manifest.
+fn run_metadata(query: &Query, seen: &mut Seen) -> Result<Arc<Metadata>, crate::packages::Error> {
+    let result = query.metadata();
+    if let Some(manifest) = &query.manifest_path {
+        let manifest = absolute(manifest);
+        seen.inputs.files.insert(manifest.clone());
+        for dir in manifest.ancestors().skip(1) {
+            for name in [
+                ".cargo/config.toml",
+                ".cargo/config",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ] {
+                let path = dir.join(name);
+                if path.is_file() {
+                    seen.inputs.files.insert(path);
                 }
-                None => Some(Vec::new()),
-            };
-            run_styles(
-                &plan.styles,
-                packages.as_deref(),
-                &public_url,
-                !request.release,
-                reporter,
-                inputs,
-            )
-        })?;
-        steps.extend(
-            styles
-                .into_iter()
-                .enumerate()
-                .map(|(n, outputs)| (StepId::Style(n), outputs)),
-        );
-    }
-
-    let metadata = match metadata {
-        None if plan.rust_app => Some(query.metadata()?),
-        metadata => metadata,
-    };
-
-    if !request.config.modules.is_empty() {
-        let runs = timer.step("modules", true, || {
-            run_modules(request, &paths, &query, metadata.as_ref(), staging.path())
-        })?;
-        for (n, output) in runs.into_iter().enumerate() {
-            inputs.trees.extend(output.run.watch.iter().cloned());
-            timer.report.modules.push(output.run.clone());
-            let mut outputs = Outputs {
-                value: Value::Module(output.run),
-                ..Outputs::default()
-            };
-            for (path, bytes) in output.files {
-                outputs = outputs.file(path, Blob::Bytes(bytes.into()), OutputKind::Module);
             }
-            steps.push((StepId::Module(n), outputs));
         }
     }
-
-    for (n, (at, item)) in plan.statics.iter().enumerate() {
-        let outputs = static_outputs(item, *at, &directives, &public_url)?;
-        steps.push((StepId::Static(n), outputs));
-    }
-
-    if let Some(metadata) = &metadata {
-        let wasm = timer.step("cargo", true, || {
-            let wasm = cargo_build(&query, request);
-            inputs.extend(cargo_inputs(metadata, wasm.as_ref().ok()));
-            wasm
-        })?;
-        let mut built = timer.step("wasm-bindgen", false, || {
-            run_bindgen(metadata, &wasm, reporter)
-        })?;
-        if !request.release {
-            timer.report.wasm_opt = WasmOpt::DevBuild;
-        } else if request.config.build.wasm_opt == Some(false) {
-            timer.report.wasm_opt = WasmOpt::Disabled;
-        } else {
-            let before = std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
-            let ran = timer.step("wasm-opt", false, || {
-                built.optimize(|| crate::tools::wasm_opt(reporter), reporter)
-            })?;
-            if matches!(ran, WasmOpt::Ran | WasmOpt::Cached) {
-                timer.report.wasm_unoptimized = before.ok();
+    if let Some(home) = cargo_home() {
+        for name in ["config.toml", "config"] {
+            let path = home.join(name);
+            if path.is_file() {
+                seen.inputs.files.insert(path);
             }
-            timer.report.wasm_opt = ran;
         }
-        steps.push((StepId::WasmOpt, built.outputs()?));
-    } else {
-        timer.report.wasm_opt = WasmOpt::NoApp;
     }
+    let metadata = result?;
+    seen.inputs
+        .files
+        .insert(metadata.workspace_root.as_std_path().join("Cargo.lock"));
+    for package in metadata.packages.iter().filter(|p| p.source.is_none()) {
+        seen.inputs
+            .files
+            .insert(package.manifest_path.as_std_path().to_owned());
+    }
+    Ok(Arc::new(metadata))
+}
 
-    let files = timer.step("output", false, || {
-        let assets = steps.iter().find_map(|(_, outputs)| match &outputs.value {
-            Value::Assets(assets) => Some(assets),
-            _ => None,
-        });
-        let links: HashMap<usize, String> = steps
-            .iter()
-            .flat_map(|(_, outputs)| outputs.links.iter().cloned())
-            .collect();
-        let mut extra = Vec::new();
-        if let Some(base) = &base {
-            let tag = html::tag(
-                "base",
-                &base.attrs,
-                &["data-trug-public-url"],
-                ("href", &public_url),
-            );
-            extra.push((base.range.clone(), tag));
-        }
-        let out = render(
-            &html,
-            &directives,
-            &plan,
-            assets,
-            &links,
-            &public_url,
-            extra,
-        );
-        let output = Outputs::default().file(
-            "index.html",
-            Blob::Bytes(out.into_bytes().into()),
-            OutputKind::Html,
-        );
-        steps.push((StepId::Output, output));
-        let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-        stage(&steps, staging.path())
-    })?;
-
-    timer.step("swap", false, || {
-        staging.swap().map_err(|e| Error::Io(paths.dist.clone(), e))
-    })?;
-    report.files = files;
-    report.metadata = metadata;
-    Ok(report)
+fn hash_metadata(metadata: &Arc<Metadata>) -> Hash {
+    Key::new("metadata-out")
+        .bytes(&serde_json::to_vec(&**metadata).unwrap_or_default())
+        .finish()
 }
 
 /// What the hooks wrote into staging.
@@ -427,7 +784,7 @@ fn hook_outputs(staging: &Path) -> Result<Outputs, Error> {
 fn run_modules(
     request: &BuildRequest,
     paths: &Paths,
-    query: &Query,
+    package: Option<crate::module::Package>,
     metadata: Option<&Metadata>,
     staging: &Path,
 ) -> Result<Vec<crate::modules::step::ModuleOutput>, Error> {
@@ -435,19 +792,6 @@ fn run_modules(
         Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
         None => request.root.join("target"),
     };
-    let package = metadata
-        .and_then(|m| {
-            let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
-            m.packages
-                .iter()
-                .find(|p| p.manifest_path.as_std_path() == manifest)
-                .or_else(|| m.root_package())
-        })
-        .map(|p| crate::module::Package {
-            name: p.name.to_string(),
-            version: p.version.to_string(),
-            repository: p.repository.clone(),
-        });
     let step = crate::modules::step::StepRequest {
         root: &request.root,
         target: &target,
@@ -461,6 +805,23 @@ fn run_modules(
         reporter: &request.reporter,
     };
     crate::modules::step::run(&request.config.modules, &step, staging).map_err(Error::Modules)
+}
+
+/// The app's package, as module input.
+fn module_package(query: &Query, metadata: Option<&Metadata>) -> Option<crate::module::Package> {
+    metadata
+        .and_then(|m| {
+            let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
+            m.packages
+                .iter()
+                .find(|p| p.manifest_path.as_std_path() == manifest)
+                .or_else(|| m.root_package())
+        })
+        .map(|p| crate::module::Package {
+            name: p.name.to_string(),
+            version: p.version.to_string(),
+            repository: p.repository.clone(),
+        })
 }
 
 /// The public URL a build of `request` would use, without building: `--public-url`, else the
@@ -489,6 +850,7 @@ pub fn normalize_url(url: &str) -> String {
     url
 }
 
+#[derive(Debug)]
 enum Static {
     CopyDir { from: PathBuf, to: PathBuf },
     CopyFile { from: PathBuf, to: PathBuf },
@@ -515,17 +877,15 @@ struct Style {
     path: PathBuf,
 }
 
-impl Plan {
-    /// Adds the sources of the copy-file, copy-dir and icon links.
+impl Static {
+    /// Adds what it copies.
     fn sources(&self, inputs: &mut Inputs) {
-        for (_, item) in &self.statics {
-            match item {
-                Static::CopyFile { from, .. } | Static::Icon { from } => {
-                    inputs.files.insert(absolute(from));
-                }
-                Static::CopyDir { from, .. } => {
-                    inputs.trees.insert(absolute(from));
-                }
+        match self {
+            Static::CopyFile { from, .. } | Static::Icon { from } => {
+                inputs.files.insert(absolute(from));
+            }
+            Static::CopyDir { from, .. } => {
+                inputs.trees.insert(absolute(from));
             }
         }
     }
@@ -712,7 +1072,7 @@ impl Plan {
             }
         }
         let href = rust
-            .and_then(|at| directives[at].attr("href"))
+            .and_then(|at| directives.get(at)?.attr("href"))
             .unwrap_or("Cargo.toml");
         let mut manifest = dir.join(href);
         if manifest.is_dir() {
@@ -728,8 +1088,8 @@ impl Plan {
     }
 }
 
-/// Compiles or copies each style under a hashed name, with the link replacing its directive.
-/// Without `packages` (no Cargo project), `pkg:` URLs fail.
+/// Compiles or copies each style.
+#[cfg(test)]
 fn run_styles(
     styles: &[Style],
     packages: Option<&[StylePackage]>,
@@ -738,8 +1098,23 @@ fn run_styles(
     reporter: &Reporter,
     inputs: &mut Inputs,
 ) -> Result<Vec<Outputs>, Error> {
-    let mut out = Vec::new();
-    for style in styles {
+    styles
+        .iter()
+        .map(|style| run_style(style, packages, public_url, source_map, reporter, inputs))
+        .collect()
+}
+
+/// Compiles or copies a style under a hashed name, with the link replacing its directive.
+/// Without `packages` (no Cargo project), `pkg:` URLs fail.
+fn run_style(
+    style: &Style,
+    packages: Option<&[StylePackage]>,
+    public_url: &str,
+    source_map: bool,
+    reporter: &Reporter,
+    inputs: &mut Inputs,
+) -> Result<Outputs, Error> {
+    {
         let contents = if style.scss {
             crate::compile_with_inputs(
                 &style.path,
@@ -768,9 +1143,8 @@ fn run_styles(
             OutputKind::Style,
         );
         outputs.links.push((style.at, link));
-        out.push(outputs);
+        Ok(outputs)
     }
-    Ok(out)
 }
 
 fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> Result<(), Error> {
@@ -795,7 +1169,10 @@ fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> 
 }
 
 fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> {
-    let manifest = query.manifest_path.as_ref().expect("manifest set by build");
+    let manifest = query
+        .manifest_path
+        .as_ref()
+        .ok_or_else(|| cargo_error("no manifest to build".into()))?;
     let mut command = Command::new("cargo");
     command
         .args([
@@ -841,8 +1218,12 @@ fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> 
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| cargo_error(format!("`{line}`: {e}")))?;
-    let stdout = io::BufReader::new(child.stdout.take().expect("piped"));
-    let stderr = child.stderr.take().expect("piped");
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(cargo_error(format!("`{line}`: no output pipes")));
+    };
+    let stdout = io::BufReader::new(stdout);
     let stderr = std::thread::spawn(move || tee_stderr(stderr, io::stderr()));
     let ansi = request.color;
     let mut errors = String::new();
@@ -906,8 +1287,8 @@ fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> 
 /// What cargo read for `wasm`: the dep-info file beside it, less what is under the target dir and
 /// `$CARGO_HOME`, and every path package with a build script as a tree, since a build script
 /// that prints no `rerun-if-changed` reruns on any change in its package. Without a dep-info
-/// file (cargo failed, or wrote none), every path package as a tree.
-fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> Inputs {
+/// file (cargo failed, or wrote none), every path package as a tree, and `false` with them.
+fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
     let mut inputs = Inputs::new();
     let target = metadata.target_directory.as_std_path();
     let cargo_home = cargo_home();
@@ -934,7 +1315,7 @@ fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> Inputs {
             inputs.trees.insert(dir.as_std_path().to_owned());
         }
     }
-    inputs
+    (inputs, found)
 }
 
 /// `$CARGO_HOME`, else `~/.cargo`.
@@ -965,9 +1346,12 @@ fn tee_stderr(mut stderr: impl io::Read, mut out: impl Write) -> String {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let _ = out.write_all(&buf[..n]);
+        let Some(chunk) = buf.get(..n) else {
+            break;
+        };
+        let _ = out.write_all(chunk);
         let _ = out.flush();
-        for &b in &buf[..n] {
+        for &b in chunk {
             match b {
                 b'\r' => line.clear(),
                 b'\n' => {
@@ -1006,6 +1390,7 @@ fn terminal_width() -> usize {
 }
 
 /// The files wasm-bindgen produced.
+#[derive(Clone, Debug)]
 struct Bindgen {
     dir: PathBuf,
     name: String,
@@ -1110,7 +1495,7 @@ fn run_bindgen(metadata: &Metadata, wasm: &Path, reporter: &Reporter) -> Result<
         .target_directory
         .as_std_path()
         .join("trug/bindgen")
-        .join(&key[..16]);
+        .join(key.get(..16).unwrap_or(&key));
     if dir.join(format!("{name}.js")).exists() && dir.join(format!("{name}_bg.wasm")).exists() {
         return Ok(Bindgen::new(dir, name));
     }
@@ -1164,7 +1549,8 @@ fn hex(bytes: &[u8]) -> String {
 /// `stem-<hash of contents>.ext`.
 pub fn hashed_name(stem: &str, ext: &str, contents: &[u8]) -> String {
     let digest = Sha256::digest(contents);
-    format!("{stem}-{}.{ext}", &hex(&digest)[..16])
+    let hex = hex(&digest);
+    format!("{stem}-{}.{ext}", hex.get(..16).unwrap_or(&hex))
 }
 
 /// Hashed file names of what the app loads.

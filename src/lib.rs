@@ -161,6 +161,7 @@ pub mod proxy;
 pub mod report;
 pub mod serve;
 mod stage;
+mod stamp;
 mod tools;
 pub mod update;
 pub mod watch;

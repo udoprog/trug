@@ -1,0 +1,473 @@
+//! Fingerprints of what a build step read, and the record of its last run that `trug serve`
+//! keeps between builds to decide whether the step runs again.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+
+use crate::inputs::Inputs;
+
+pub(crate) type Hash = [u8; 32];
+
+/// A hash over a step's configuration and the hashes of the outputs it consumes.
+pub(crate) struct Key(Sha256);
+
+impl Key {
+    pub fn new(step: &str) -> Self {
+        Self(Sha256::new()).str(step)
+    }
+
+    pub fn str(self, value: &str) -> Self {
+        self.bytes(value.as_bytes())
+    }
+
+    pub fn path(self, value: &Path) -> Self {
+        self.bytes(value.as_os_str().as_encoded_bytes())
+    }
+
+    /// The file's length, modification time and inode, not its contents.
+    pub fn stat(self, path: &Path) -> Self {
+        self.debug(&meta(path))
+    }
+
+    /// For in-memory records only: `Debug` output is stable within one binary.
+    pub fn debug(self, value: &impl std::fmt::Debug) -> Self {
+        self.str(&format!("{value:?}"))
+    }
+
+    pub fn bytes(mut self, value: &[u8]) -> Self {
+        self.0.update((value.len() as u64).to_le_bytes());
+        self.0.update(value);
+        self
+    }
+
+    pub fn finish(self) -> Hash {
+        self.0.finalize().into()
+    }
+}
+
+/// What decides that a file changed without reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Meta {
+    len: u64,
+    mtime: Option<SystemTime>,
+    inode: u64,
+}
+
+fn meta(path: &Path) -> Option<Meta> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(Meta {
+        len: m.len(),
+        mtime: m.modified().ok(),
+        inode,
+    })
+}
+
+fn content(path: &Path) -> Option<Hash> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| Sha256::digest(bytes).into())
+}
+
+/// What is skipped below a tree: build output, staging and version control.
+pub(crate) struct Walk {
+    pub skip: Vec<PathBuf>,
+    /// Names starting with this are dist's staging siblings.
+    pub staging_prefix: String,
+}
+
+impl Walk {
+    fn skipped(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        self.skip.iter().any(|dir| path.starts_with(dir))
+            || name.is_some_and(|n| n == ".git" || n.starts_with(&self.staging_prefix))
+    }
+
+    /// Every file below `dir` with its metadata, in order; `None` when `dir` is missing.
+    fn tree(&self, dir: &Path) -> Option<Hash> {
+        let mut hasher = Sha256::new();
+        if dir.is_file() {
+            hasher.update(format!("{:?}", meta(dir)));
+            return Some(hasher.finalize().into());
+        }
+        if !dir.is_dir() {
+            return None;
+        }
+        let mut pending = vec![dir.to_owned()];
+        let mut files = Vec::new();
+        while let Some(at) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&at) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if self.skipped(&path) {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => pending.push(path),
+                    _ => files.push(path),
+                }
+            }
+        }
+        files.sort();
+        for file in files {
+            hasher.update(file.as_os_str().as_encoded_bytes());
+            hasher.update(format!("{:?}", meta(&file)));
+        }
+        Some(hasher.finalize().into())
+    }
+}
+
+/// The names in `dir`, in order.
+fn listing(dir: &Path) -> Option<Hash> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    names.sort();
+    let mut hasher = Sha256::new();
+    for name in names {
+        hasher.update(name.as_encoded_bytes());
+        hasher.update([0]);
+    }
+    Some(hasher.finalize().into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stamp {
+    /// A file's metadata and content hash, `None` when missing; metadata is checked first.
+    File(Option<Meta>, Option<Hash>),
+    /// The names in a directory.
+    Dir(Option<Hash>),
+    /// Every path and file metadata below a directory.
+    Tree(Option<Hash>),
+}
+
+impl Stamp {
+    fn file(path: &Path) -> Self {
+        let meta = meta(path);
+        Stamp::File(meta, meta.and_then(|_| content(path)))
+    }
+
+    fn take(kind: Kind, path: &Path, walk: &Walk) -> Self {
+        match kind {
+            Kind::File => Stamp::file(path),
+            Kind::Dir => Stamp::Dir(listing(path)),
+            Kind::Tree => Stamp::Tree(walk.tree(path)),
+        }
+    }
+
+    /// Whether `path` no longer matches; a file whose metadata moved but whose contents are
+    /// the same is updated in place and stays unchanged.
+    fn changed(&mut self, path: &Path, walk: &Walk) -> bool {
+        match self {
+            Stamp::File(old_meta, old_hash) => {
+                let now = meta(path);
+                if now == *old_meta {
+                    return false;
+                }
+                let hash = now.and_then(|_| content(path));
+                if old_hash.is_none() || hash != *old_hash {
+                    return true;
+                }
+                *old_meta = now;
+                false
+            }
+            Stamp::Dir(hash) => listing(path) != *hash,
+            Stamp::Tree(hash) => walk.tree(path) != *hash,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Dir,
+    Tree,
+}
+
+/// The stamps of a step's inputs, taken once it has run.
+#[derive(Debug, Default)]
+pub(crate) struct Stamps {
+    entries: Vec<(PathBuf, Kind, Stamp)>,
+    /// An input was written while the step ran, so its output may be older than the stamp.
+    racy: bool,
+}
+
+impl Stamps {
+    /// Stamps `inputs` and the `guards` (outputs the step left in caches, checked so a cleaned
+    /// cache reruns it). An input modified at or after `since` makes the record dirty.
+    pub fn take(inputs: &Inputs, guards: &[PathBuf], since: SystemTime, walk: &Walk) -> Self {
+        let mut entries = Vec::new();
+        let mut racy = false;
+        let all = inputs
+            .files
+            .iter()
+            .map(|p| (p, Kind::File))
+            .chain(inputs.dirs.iter().map(|p| (p, Kind::Dir)))
+            .chain(inputs.trees.iter().map(|p| (p, Kind::Tree)));
+        for (path, kind) in all {
+            if let Some(Meta {
+                mtime: Some(mtime), ..
+            }) = meta(path)
+                && mtime >= since
+            {
+                racy = true;
+            }
+            entries.push((path.clone(), kind, Stamp::take(kind, path, walk)));
+        }
+        for path in guards {
+            entries.push((path.clone(), Kind::File, Stamp::File(meta(path), None)));
+        }
+        Self { entries, racy }
+    }
+
+    pub fn changed(&mut self, walk: &Walk) -> bool {
+        self.racy
+            || self
+                .entries
+                .iter_mut()
+                .any(|(path, _, stamp)| stamp.changed(path, walk))
+    }
+}
+
+const RACY_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// What a step saw while it ran.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    /// What it read, stamped once it has run.
+    pub inputs: Inputs,
+    /// Watched as trees but not stamped: where a module's grants could match a new file.
+    pub watch: Vec<PathBuf>,
+    /// Outputs it left in caches, stamped so a cleaned cache reruns it.
+    pub guards: Vec<PathBuf>,
+    /// Its inputs can't be known, so it always runs.
+    pub unknown: bool,
+}
+
+/// The last run of one step.
+#[derive(Debug)]
+struct Record<T> {
+    key: Hash,
+    /// Merged with the last good run's when it failed, so fixing either side rebuilds.
+    seen: Seen,
+    stamps: Stamps,
+    /// The output and its hash; `None` when it failed.
+    out: Option<(T, Hash)>,
+}
+
+/// One step's record, if it has run.
+#[derive(Debug)]
+pub(crate) struct Slot<T>(Option<Record<T>>);
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Clone> Slot<T> {
+    /// The last output, when the step needn't run again for `key`.
+    pub fn reuse(&mut self, key: &Hash, walk: &Walk) -> Option<(T, Hash)> {
+        let record = self.0.as_mut()?;
+        if record.seen.unknown || record.key != *key || record.out.is_none() {
+            return None;
+        }
+        if record.stamps.changed(walk) {
+            return None;
+        }
+        record.out.clone()
+    }
+
+    /// Runs the step and keeps what it saw and produced as its record.
+    pub fn run<E>(
+        &mut self,
+        key: Hash,
+        walk: &Walk,
+        run: impl FnOnce(&mut Seen) -> Result<T, E>,
+        hash: impl FnOnce(&T) -> Hash,
+    ) -> Result<(T, Hash), E> {
+        // File times come from a coarse clock that can lag this one by a tick.
+        let since = SystemTime::now()
+            .checked_sub(RACY_MARGIN)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut seen = Seen::default();
+        let result = run(&mut seen).map(|value| {
+            let hash = hash(&value);
+            (value, hash)
+        });
+        let stamps = if result.is_ok() {
+            Stamps::take(&seen.inputs, &seen.guards, since, walk)
+        } else {
+            if let Some(old) = self.0.take() {
+                seen.inputs.extend(old.seen.inputs);
+                seen.watch.extend(old.seen.watch);
+            }
+            Stamps::default()
+        };
+        self.0 = Some(Record {
+            key,
+            seen,
+            stamps,
+            out: result.as_ref().ok().cloned(),
+        });
+        result
+    }
+}
+
+impl<T> Slot<T> {
+    /// What the step read and watches, failed runs included.
+    pub fn add_inputs(&self, to: &mut Inputs) {
+        if let Some(record) = &self.0 {
+            to.extend(record.seen.inputs.clone());
+            to.trees.extend(record.seen.watch.iter().cloned());
+        }
+    }
+
+    /// What the step read in its last run, without what it only watches.
+    pub fn inputs(&self) -> Option<&Inputs> {
+        self.0.as_ref().map(|r| &r.seen.inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk() -> Walk {
+        Walk {
+            skip: Vec::new(),
+            staging_prefix: ".dist.trug-".into(),
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trug-stamp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key() -> Hash {
+        Key::new("test").finish()
+    }
+
+    /// A slot whose one run read `inputs`, written before it started.
+    fn ran_once(inputs: Inputs) -> Slot<u32> {
+        std::thread::sleep(RACY_MARGIN * 2);
+        let mut slot = Slot::default();
+        ran(&mut slot, inputs, false, Ok(1));
+        slot
+    }
+
+    fn ran(slot: &mut Slot<u32>, inputs: Inputs, unknown: bool, result: Result<u32, ()>) {
+        let _ = slot.run(
+            key(),
+            &walk(),
+            |seen| {
+                seen.inputs = inputs;
+                seen.unknown = unknown;
+                result
+            },
+            |_| [0; 32],
+        );
+    }
+
+    #[test]
+    fn files_are_checked_by_contents_behind_their_metadata() {
+        let dir = temp("files");
+        let file = dir.join("a.scss");
+        std::fs::write(&file, "a").unwrap();
+        let mut slot = ran_once(Inputs {
+            files: [file.clone(), dir.join("missing.scss")].into(),
+            ..Inputs::default()
+        });
+        assert!(slot.reuse(&key(), &walk()).is_some());
+        assert!(slot.reuse(&Key::new("other").finish(), &walk()).is_none());
+        // Rewritten with the same contents: a new inode and mtime, still clean.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "a").unwrap();
+        assert!(slot.reuse(&key(), &walk()).is_some());
+        std::fs::write(&file, "b").unwrap();
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        // A missing file that appears.
+        let mut slot = ran_once(Inputs {
+            files: [dir.join("missing.scss")].into(),
+            ..Inputs::default()
+        });
+        assert!(slot.reuse(&key(), &walk()).is_some());
+        std::fs::write(dir.join("missing.scss"), "").unwrap();
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dirs_are_checked_by_names_and_trees_by_everything_below() {
+        let dir = temp("dirs");
+        std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
+        std::fs::write(dir.join("tree/sub/a.txt"), "a").unwrap();
+        let mut listed = ran_once(Inputs {
+            dirs: [dir.clone()].into(),
+            ..Inputs::default()
+        });
+        let mut tree = ran_once(Inputs {
+            trees: [dir.join("tree")].into(),
+            ..Inputs::default()
+        });
+        assert!(tree.reuse(&key(), &walk()).is_some());
+        std::fs::write(dir.join("tree/sub/a.txt"), "changed").unwrap();
+        assert!(listed.reuse(&key(), &walk()).is_some());
+        assert!(tree.reuse(&key(), &walk()).is_none());
+        std::fs::write(dir.join("new.txt"), "").unwrap();
+        assert!(listed.reuse(&key(), &walk()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn racy_unknown_and_failed_records_rerun() {
+        let dir = temp("racy");
+        let a = dir.join("a");
+        std::fs::write(&a, "a").unwrap();
+        let inputs = Inputs {
+            files: [a.clone()].into(),
+            ..Inputs::default()
+        };
+        // Written while the step ran.
+        let mut slot = Slot::default();
+        let _ = slot.run(
+            key(),
+            &walk(),
+            |seen| {
+                std::fs::write(&a, "b")?;
+                seen.inputs = inputs.clone();
+                Ok::<_, std::io::Error>(1)
+            },
+            |_| [0; 32],
+        );
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        std::thread::sleep(RACY_MARGIN * 2);
+        ran(&mut slot, inputs.clone(), true, Ok(1));
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        ran(&mut slot, inputs.clone(), false, Ok(1));
+        assert_eq!(slot.reuse(&key(), &walk()), Some((1, [0; 32])));
+        // A failure keeps watching what the good run read.
+        let b = Inputs {
+            files: [dir.join("b")].into(),
+            ..Inputs::default()
+        };
+        ran(&mut slot, b, false, Err(()));
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        let mut watched = Inputs::new();
+        slot.add_inputs(&mut watched);
+        assert_eq!(watched.files, [a, dir.join("b")].into());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
