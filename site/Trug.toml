@@ -1,0 +1,11 @@
+# index.html is built by trug; manual.html and style.css are copied as they are.
+[[hooks]]
+stage = "pre_build"
+command = "sh"
+command_arguments = ["-c", "cp manual.html style.css \"$TRUG_STAGING_DIR\""]
+
+# install.sh is rendered by the reinstallme-trug module.
+[[module]]
+package = "reinstallme-trug"
+version = "0.1"
+config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "aarch64-macos"], version = "semver", windows = "zip" }

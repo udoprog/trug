@@ -486,10 +486,13 @@ crate.
   site has `package = null` in its module input. A module that needs a name
   or repository takes it from `config`. A module that wants more can read
   `Cargo.toml` through a grant.
-- `pages.yml` then installs trug (using `install.sh`), runs
-  `trug build --release --locked` in `site/`, and uploads `site/dist`. Its
-  `paths` filter gains `Trug.toml` and `Trug.lock`. The hand-written
-  `site/install.sh` is deleted in phase 3.
+- `pages.yml` then builds trug from the checkout (`cargo build --release`),
+  runs `trug build --release --locked` in `site/`, and uploads `site/dist`.
+  `Trug.toml` and `Trug.lock` live in `site/`, so its `site/**` paths filter
+  already covers them. A `pre_build` hook copies `manual.html` and
+  `style.css` into the staging dir, because a Rust-less build only emits
+  `index.html` and module outputs. The hand-written `site/install.sh` is
+  deleted in phase 3.
 
 ## 8. The first module: install.sh
 
