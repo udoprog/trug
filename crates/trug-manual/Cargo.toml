@@ -1,0 +1,41 @@
+[package]
+name = "trug-manual"
+version = "0.1.0"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+description = "A trug module that renders a markdown manual into one JSON file, and the types and fetch helper an app reads it with."
+documentation = "https://docs.rs/trug-manual"
+readme = "README.md"
+homepage = "https://udoprog.github.io/trug/"
+repository = "https://github.com/udoprog/trug"
+license = "MIT OR Apache-2.0"
+keywords = ["manual", "markdown", "trug", "wasm"]
+categories = ["development-tools", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.trug.module]
+abi = "1.0"
+capabilities = ["read"]
+
+[features]
+default = ["module"]
+module = ["dep:pulldown-cmark", "dep:trug-module"]
+client = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+
+[dependencies]
+musli = { version = "0.2.1", features = ["json"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
+trug-module = { version = "0.1.1", path = "../trug-module", optional = true }
+wasm-bindgen = { version = "0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4.80", optional = true }
+web-sys = { version = "0.3.107", features = ["Response", "Window"], optional = true }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"

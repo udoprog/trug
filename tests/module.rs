@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use trug::module::{Grants, Level, Runtime, Sandbox};
+use trug::module::{Grants, Level, Limits, Loaded, Runtime, Sandbox};
 
 fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests/module")
@@ -69,5 +69,151 @@ fn runs_a_module_built_with_trug_module() {
     assert!(
         error.starts_with("module hello-module failed: bad config:") && error.contains("greeting"),
         "{error}"
+    );
+}
+
+fn build_manual_module(runtime: &Runtime) -> Loaded {
+    let target = work_dir().join("target");
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "-p", "trug-manual", "--lib", "--release"])
+        .args(["--target", "wasm32-unknown-unknown"])
+        .arg("--manifest-path")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let wasm =
+        std::fs::read(target.join("wasm32-unknown-unknown/release/trug_manual.wasm")).unwrap();
+    runtime.load("trug-manual", &wasm).unwrap()
+}
+
+/// A manual of `chapters` chapters of about 3 KiB each, linking to each other's headings.
+fn write_manual(root: &std::path::Path, chapters: usize) -> u64 {
+    let manual = root.join("manual");
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::create_dir_all(manual.join("reference")).unwrap();
+    let mut readme = String::from("# The manual\n\nIntro.\n\n## Chapters\n\n");
+    for n in 1..chapters {
+        readme.push_str(&format!("{n}. [Chapter {n}](chapter-{n}.md): about {n}.\n"));
+    }
+    readme.push_str("\n## Reference\n\n* [Reference](reference/)\n");
+    std::fs::write(manual.join("README.md"), readme).unwrap();
+    std::fs::write(
+        manual.join("reference/README.md"),
+        "# Reference\n\nSee [the source](../../src/lib.rs) and [chapter 1](../chapter-1.md#section-1).\n",
+    )
+    .unwrap();
+    for n in 1..chapters {
+        let mut page = format!("# Chapter {n}\n\n");
+        for s in 1..=6 {
+            page.push_str(&format!(
+                "## Section {s}\n\nSome *text* with `code`, a [link](chapter-{}.md#section-{s}) \
+                 and [one back](README.md).\n\n| a | b |\n|---|---|\n| {n} | {s} |\n\n\
+                 ```toml\n[[module]]\npackage = \"trug-manual\"\n```\n\n{}\n\n",
+                n % (chapters - 1) + 1,
+                "Lorem ipsum dolor sit amet. ".repeat(10),
+            ));
+        }
+        std::fs::write(manual.join(format!("chapter-{n}.md")), page).unwrap();
+    }
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(&manual)
+        .unwrap()
+        .chain(std::fs::read_dir(manual.join("reference")).unwrap())
+    {
+        let meta = entry.unwrap().metadata().unwrap();
+        if meta.is_file() {
+            bytes += meta.len();
+        }
+    }
+    bytes
+}
+
+fn manual_sandbox(root: &std::path::Path) -> Sandbox {
+    let grants = Grants {
+        read: vec!["manual/**/*.md".into()],
+        env: Vec::new(),
+    };
+    Sandbox::new(root, &grants).unwrap()
+}
+
+const MANUAL_INPUT: &[u8] =
+    br#"{"config":{"source":"manual","blob":"https://example.com/blob/main/"},"package":null,"release":true}"#;
+
+#[test]
+fn runs_trug_manual() {
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = build_manual_module(&runtime);
+    let root = work_dir().join("manual");
+    write_manual(&root, 20);
+
+    let sandbox = Arc::new(manual_sandbox(&root));
+    let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
+    assert!(outcome.denied.is_empty(), "{:?}", outcome.denied);
+    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
+    assert_eq!(manual["prefix"], "#/manual/");
+    let pages = manual["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 21);
+    let reference = pages.iter().find(|p| p["route"] == "reference/").unwrap();
+    let html = reference["html"].as_str().unwrap();
+    assert!(
+        html.contains(r#"href="https://example.com/blob/main/src/lib.rs""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r##"href="#/manual/chapter-1#section-1""##),
+        "{html}"
+    );
+    assert_eq!(manual["navigation"][0]["title"], "Chapters");
+    assert_eq!(manual["navigation"][1]["items"][0]["route"], "reference/");
+
+    std::fs::write(
+        root.join("manual/chapter-3.md"),
+        "# Three\n\n[gone](gone.md)\n",
+    )
+    .unwrap();
+    let error = runtime
+        .run(&loaded, &Arc::new(manual_sandbox(&root)), MANUAL_INPUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "manual/chapter-3.md: broken link `gone.md`: there is no such page in the manual"
+        ),
+        "{error}"
+    );
+}
+
+/// Prints the fuel and read quota a 20-page manual uses; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_trug_manual() {
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = build_manual_module(&runtime);
+    let root = work_dir().join("measure");
+    let read = write_manual(&root, 20);
+
+    let runs = |fuel| {
+        let limits = Limits {
+            fuel,
+            ..Limits::default()
+        };
+        let sandbox = Arc::new(manual_sandbox(&root).with_limits(limits));
+        runtime.run(&loaded, &sandbox, MANUAL_INPUT).is_ok()
+    };
+    let (mut low, mut high) = (0u64, Limits::default().fuel);
+    assert!(runs(high));
+    while high - low > high / 1000 {
+        let mid = low + (high - low) / 2;
+        if runs(mid) { high = mid } else { low = mid }
+    }
+    let sandbox = Arc::new(manual_sandbox(&root));
+    let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
+    println!(
+        "21 pages: {read} bytes read, {} bytes written, fuel {high} of {}",
+        outcome.files["manual.json"].len(),
+        Limits::default().fuel
     );
 }

@@ -13,7 +13,7 @@ keywords = ["build", "sass", "trunk", "wasm"]
 categories = ["development-tools", "wasm"]
 
 [workspace]
-members = ["crates/trug-module"]
+members = ["crates/trug-manual", "crates/trug-module"]
 exclude = [".claude", "target", "tests/fixtures", "tests/modules"]
 
 [dependencies]

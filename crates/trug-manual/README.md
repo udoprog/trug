@@ -1,0 +1,75 @@
+# trug-manual
+
+[<img alt="github" src="https://img.shields.io/badge/github-udoprog/trug-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/trug)
+[<img alt="crates.io" src="https://img.shields.io/crates/v/trug-manual.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/trug-manual)
+[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-trug--manual-66c2a5?style=for-the-badge&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/trug-manual)
+[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/trug/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/trug/actions?query=branch%3Amain)
+
+Turn a directory of markdown into a site's manual.
+
+`trug-manual` is a [trug](https://crates.io/crates/trug) build module. It
+reads a manual written for GitHub, a `README.md` contents page and the
+chapters it links to, and writes one JSON file with every page rendered to
+HTML and the navigation built from the contents. A Yew app fetches that
+file at startup with the `client` feature and renders it however it likes.
+
+- **Reads as it does on GitHub.** Links between pages become site routes,
+  headings get GitHub's anchors, and links to the rest of the repository go
+  to its blob URL, so the same markdown works in both places.
+- **Checked.** A link to a page that doesn't exist, or to a heading a page
+  doesn't have, fails the build and names the page and the link.
+- **One schema.** The module and the app share the [`Manual`] types.
+
+<br>
+
+## The module
+
+In `Trug.toml`:
+
+```toml
+[[module]]
+package = "trug-manual"
+version = "0.1"
+read = ["manual/**/*.md"]
+config = { source = "manual", blob = "https://github.com/udoprog/trug/blob/main/" }
+```
+
+| key | default | |
+|---|---|---|
+| `source` | `"manual"` | the manual's directory, relative to the module's root |
+| `route` | `"#/manual/"` | the prefix of every page's route |
+| `blob` | none | the URL of the module's root; links leaving the manual are made relative to it, and fail the build without it |
+| `out` | `"manual.json"` | the file written to `dist` |
+| `more` | `"More pages"` | the title of the navigation group holding pages the contents don't reach |
+
+`source/README.md` is the contents page. Each of its second-level headings
+starts a navigation group of the pages it links to. A page another listed
+page links to goes under it, so a reference split into
+`reference/config.md` and `reference/config/*.md` nests by itself. Any
+page still unplaced goes into the `more` group. A `README.md` is its
+directory's page: `reference/README.md` has the route `reference/`.
+
+<br>
+
+## The client
+
+```toml
+trug-manual = { version = "0.1", default-features = false, features = ["client"] }
+```
+
+`trug_manual::fetch(url)` requests and decodes the file in the browser.
+Elsewhere, [`Manual::from_json`] decodes it:
+
+```rust
+let manual = trug_manual::Manual::from_json(json)?;
+
+if let Some(page) = manual.page("installing") {
+    assert_eq!(manual.href(&page.route), "#/manual/installing");
+}
+```
+
+The default `module` feature exports the module's wasm entry points, so a
+crate using the client turns default features off.
+
+[`Manual`]: https://docs.rs/trug-manual/latest/trug_manual/struct.Manual.html
+[`Manual::from_json`]: https://docs.rs/trug-manual/latest/trug_manual/struct.Manual.html#method.from_json
