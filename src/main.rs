@@ -279,15 +279,20 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             let start = Instant::now();
             // With watching, a failed first build is shown like any failed rebuild, and the
             // server waits for a fix; without it, nothing could ever fix it.
-            let (public_url, observed, failed) = match trug::build::build(&request) {
+            let (public_url, observed, metadata, failed) = match trug::build::build(&request) {
                 Ok(report) => {
                     term.finished(&report, release, start.elapsed(), true);
-                    (report.public_url, report.watch, None)
+                    (report.public_url, report.watch, report.metadata, None)
                 }
                 Err(error) if !no_watch => {
                     term.first_build_failed(&error.to_string());
                     let public_url = trug::build::public_url(&request);
-                    (public_url, error.watch().to_vec(), Some(error.detail()))
+                    (
+                        public_url,
+                        error.watch().to_vec(),
+                        None,
+                        Some(error.detail()),
+                    )
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -322,6 +327,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                     request,
                     ignore,
                     &observed,
+                    metadata,
                     site.clone(),
                     term.clone(),
                 )?)
@@ -475,6 +481,7 @@ fn start_watch(
     request: trug::build::BuildRequest,
     ignore: Vec<String>,
     observed: &[PathBuf],
+    metadata: Option<cargo_metadata::Metadata>,
     site: trug::serve::Site,
     term: Arc<Term>,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
@@ -489,7 +496,9 @@ fn start_watch(
         None => vec![root.clone()],
     };
     let mut ignored = vec![paths.dist.clone(), root.join("target"), root.join(".git")];
-    match request.query.metadata().and_then(|metadata| {
+    // The first build's metadata, or our own when it failed or had no Rust app.
+    let metadata = metadata.map_or_else(|| request.query.metadata(), Ok);
+    match metadata.and_then(|metadata| {
         let target = metadata.target_directory.clone().into_std_path_buf();
         trug::packages::style_packages(&metadata).map(|packages| (packages, target))
     }) {

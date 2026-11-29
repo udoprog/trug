@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{Config, Hook, Paths, Stage};
 use crate::dist::Staging;
 use crate::html::{self, Directive};
-use crate::packages::Query;
+use crate::packages::{Query, StylePackage};
 use crate::report::{Event, Reporter, command_line};
 
 pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
@@ -131,6 +131,8 @@ pub struct Report {
     /// Paths the modules observed or could read through their grants and the sources of
     /// `rel="copy-file"` links, for `trug serve` to watch.
     pub watch: Vec<PathBuf>,
+    /// The `cargo metadata` the build ran, if it was a Rust app.
+    pub metadata: Option<Metadata>,
 }
 
 /// A file or directory the build wrote to dist.
@@ -236,14 +238,31 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
     query.manifest_path = Some(plan.manifest.clone());
     query.target = Some(WASM_TARGET.to_owned());
 
+    // One `cargo metadata` per build. The styles step runs it when it needs packages, so its
+    // errors are reported there, as a failed stylesheet.
+    let mut metadata = None;
     let mut files = Vec::new();
     let links = if plan.styles.is_empty() {
         HashMap::new()
     } else {
         timer.step("styles", false, || {
+            let packages = match plan.styles.iter().find(|style| style.scss) {
+                Some(style) => {
+                    let css = |e: crate::packages::Error| {
+                        Error::Css(format!("{}: {e}", style.path.display()))
+                    };
+                    if plan.rust_app {
+                        let found = metadata.insert(query.metadata().map_err(css)?);
+                        crate::packages::style_packages(found).map_err(css)?
+                    } else {
+                        query.packages().map_err(css)?
+                    }
+                }
+                None => Vec::new(),
+            };
             stage_styles(
                 &plan.styles,
-                &query,
+                &packages,
                 staging.path(),
                 &public_url,
                 !request.release,
@@ -253,10 +272,9 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
         })?
     };
 
-    let metadata = if plan.rust_app {
-        Some(query.metadata()?)
-    } else {
-        None
+    let metadata = match metadata {
+        None if plan.rust_app => Some(query.metadata()?),
+        metadata => metadata,
     };
 
     if !request.config.modules.is_empty() {
@@ -342,6 +360,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
         staging.swap().map_err(|e| Error::Io(paths.dist.clone(), e))
     })?;
     report.files = files;
+    report.metadata = metadata;
     Ok(report)
 }
 
@@ -692,7 +711,7 @@ impl Plan {
 /// replacing each directive, by directive index.
 fn stage_styles(
     styles: &[Style],
-    query: &Query,
+    packages: &[StylePackage],
     staging: &Path,
     public_url: &str,
     source_map: bool,
@@ -702,12 +721,15 @@ fn stage_styles(
     let mut links = HashMap::new();
     for style in styles {
         let contents = if style.scss {
-            let mut css = crate::CssRequest::new(&style.path);
-            css.query = query.clone();
-            css.source_map = source_map;
-            css.reporter = reporter.clone();
-            crate::build_css(&css)
-                .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?
+            crate::compile(
+                &style.path,
+                packages.to_vec(),
+                Vec::new(),
+                crate::OutputStyle::Expanded,
+                source_map,
+                reporter,
+            )
+            .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?
         } else {
             std::fs::read_to_string(&style.path).map_err(|e| Error::Io(style.path.clone(), e))?
         };
@@ -1417,17 +1439,20 @@ mod tests {
         let paths = Config::default().paths(&root);
         let plan = Plan::new(&directives, &paths).unwrap();
         assert_eq!(plan.styles.len(), 2);
-        let query = Query {
-            manifest_path: Some(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app/Cargo.toml"),
-            ),
-            offline: true,
-            ..Query::default()
-        };
+        // Given packages, not ones found by `cargo metadata`: dep-a with `extra` enabled.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
+        let packages = [StylePackage {
+            name: "dep-a".into(),
+            version: "1.0.0".into(),
+            entry: dir.join("_index.scss"),
+            dir,
+            features: ["extra".to_owned()].into(),
+            gate: Default::default(),
+        }];
         let mut outputs = Vec::new();
         let links = stage_styles(
             &plan.styles,
-            &query,
+            &packages,
             &staging,
             "/pub/",
             false,
@@ -1460,6 +1485,10 @@ mod tests {
         }
         let main = std::fs::read_to_string(staging.join(&files[0])).unwrap();
         assert!(main.contains("a {"), "{main}");
+        assert!(
+            main.contains(".a-base") && main.contains(".a-extra-partial"),
+            "{main}"
+        );
         assert_eq!(
             std::fs::read_to_string(staging.join(&files[1])).unwrap(),
             "p { d: e }\n"
