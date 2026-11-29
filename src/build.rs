@@ -358,12 +358,10 @@ fn run_modules(
                 .find(|p| p.manifest_path.as_std_path() == manifest)
                 .or_else(|| m.root_package())
         })
-        .map_or(serde_json::Value::Null, |p| {
-            serde_json::json!({
-                "name": p.name.as_str(),
-                "version": p.version.to_string(),
-                "repository": p.repository,
-            })
+        .map(|p| crate::module::Package {
+            name: p.name.to_string(),
+            version: p.version.to_string(),
+            repository: p.repository.clone(),
         });
     let step = crate::modules::step::StepRequest {
         root: &request.root,

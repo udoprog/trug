@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [package.metadata.trug.module]
-abi = 1
+abi = 2

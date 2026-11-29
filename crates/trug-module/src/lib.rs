@@ -6,28 +6,49 @@
 //! to `dist` with [`Context::write`].
 //!
 //! ```no_run
+//! use trug_module::musli::Decode;
+//!
+//! #[derive(Decode)]
+//! #[musli(crate = trug_module::musli)]
+//! struct Config {
+//!     #[musli(default)]
+//!     out: Option<String>,
+//! }
+//!
 //! fn run(input: trug_module::Input, ctx: &mut trug_module::Context) -> Result<(), String> {
+//!     let config: Config = input.config()?;
 //!     let readme = ctx.read_to_string("README.md")?;
-//!     ctx.write("readme.txt", readme)?;
+//!     ctx.write(config.out.as_deref().unwrap_or("readme.txt"), readme)?;
 //!     Ok(())
 //! }
 //!
 //! trug_module::export!(run);
 //! ```
 //!
+//! Structured data crosses the ABI as JSON, encoded and decoded with
+//! [`musli::json`]. A module's own types derive [`musli::Decode`]; the
+//! re-exported [`musli`] needs `#[musli(crate = trug_module::musli)]`, or the
+//! module can depend on `musli` itself. Fields are matched by name, and an
+//! optional field needs `#[musli(default)]`.
+//!
 //! The module crate opts in with `crate-type = ["cdylib", "rlib"]` and:
 //!
 //! ```toml
 //! [package.metadata.trug.module]
-//! abi = 1
+//! abi = 2
 //! ```
 
 use std::fmt;
 
-use serde::Deserialize;
+use musli::alloc::Global;
+use musli::mode::Text;
+use musli::value::Value;
+use musli::{Decode, DecodeOwned};
+
+pub use musli;
 
 /// The host ABI version this crate implements.
-pub const ABI: i32 = 1;
+pub const ABI: i32 = 2;
 
 const DENIED: i64 = -1;
 const NOT_FOUND: i64 = -2;
@@ -35,42 +56,60 @@ const INVALID_PATH: i64 = -3;
 const QUOTA: i64 = -4;
 
 /// What trug passes to a module's run function.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Decode)]
 pub struct Input {
-    /// The `config` table of the module's `[[module]]` entry.
-    #[serde(default)]
-    pub config: serde_json::Value,
+    /// The `config` table of the module's `[[module]]` entry, kept undecoded
+    /// until [`Input::config`] gives it a type.
+    #[musli(default)]
+    config: Value,
     /// The app's root package, or `None` for a build without a Rust app.
-    #[serde(default)]
+    #[musli(default)]
     pub package: Option<Package>,
     /// Whether this is a `--release` build.
-    #[serde(default)]
+    #[musli(default)]
     pub release: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Input {
+    /// Decodes the `config` table of the module's `[[module]]` entry as `T`.
+    ///
+    /// An entry without `config` decodes as an empty table.
+    pub fn config<'de, T>(&'de self) -> Result<T, Error>
+    where
+        T: Decode<'de, Text, Global>,
+    {
+        let decoded = if self.config.is_empty() {
+            musli::json::from_slice(b"{}").map_err(|e| e.to_string())
+        } else {
+            musli::value::decode_text(&self.config).map_err(|e| e.to_string())
+        };
+        decoded.map_err(|e| Error::Other(format!("bad config: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, Decode)]
 pub struct Package {
     pub name: String,
     pub version: String,
-    #[serde(default)]
+    #[musli(default)]
     pub repository: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode)]
+#[musli(name_all = "snake_case")]
 pub enum Kind {
     File,
     Dir,
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Decode)]
 pub struct Entry {
     pub name: String,
     pub kind: Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode)]
 pub struct Stat {
     pub kind: Kind,
     pub len: u64,
@@ -126,13 +165,13 @@ impl Context {
 
     /// The entries of a directory that the grants cover, sorted by name; `""` is the root.
     pub fn list(&mut self, path: &str) -> Result<Vec<Entry>, Error> {
-        json(take(unsafe { sys::list(path.as_ptr(), path.len()) })?)
+        reply(take(unsafe { sys::list(path.as_ptr(), path.len()) })?)
     }
 
     /// `Ok(None)` when nothing is at `path`.
     pub fn stat(&mut self, path: &str) -> Result<Option<Stat>, Error> {
         match take(unsafe { sys::stat(path.as_ptr(), path.len()) }) {
-            Ok(bytes) => json(bytes).map(Some),
+            Ok(bytes) => reply(bytes).map(Some),
             Err(Error::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -168,8 +207,8 @@ impl Context {
     }
 }
 
-fn json<T: for<'de> Deserialize<'de>>(bytes: Vec<u8>) -> Result<T, Error> {
-    serde_json::from_slice(&bytes).map_err(|e| Error::Other(format!("bad host reply: {e}")))
+fn reply<T: DecodeOwned<Text, Global>>(bytes: Vec<u8>) -> Result<T, Error> {
+    musli::json::from_slice(&bytes).map_err(|e| Error::Other(format!("bad host reply: {e}")))
 }
 
 fn take(value: i64) -> Result<Vec<u8>, Error> {
@@ -222,7 +261,7 @@ pub mod __private {
             // SAFETY: the host passes the buffer it got from `trug_alloc(len)`.
             Ok(len) => unsafe { reclaim(ptr as usize as *mut u8, len) }.into_vec(),
         };
-        let result = match serde_json::from_slice::<Input>(&bytes) {
+        let result = match musli::json::from_slice::<Input>(&bytes) {
             Ok(input) => f(input, &mut Context { _private: () }).map_err(Into::into),
             Err(e) => Err(format!("bad module input: {e}")),
         };
@@ -296,5 +335,62 @@ mod sys {
     pub unsafe fn fail(_: *const u8, _: usize) {}
     pub unsafe fn last_error() -> i64 {
         super::NOT_FOUND
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Decode)]
+    struct Config<'a> {
+        greeting: &'a str,
+        #[musli(default)]
+        count: Option<u32>,
+    }
+
+    #[test]
+    fn decodes_input_and_typed_config() -> Result<(), Box<dyn std::error::Error>> {
+        let input: Input = musli::json::from_slice(
+            br#"{"config":{"greeting":"hi","extra":[1]},"package":{"name":"a","version":"1","repository":null},"release":true}"#,
+        )?;
+        assert_eq!(
+            input.config::<Config<'_>>()?,
+            Config {
+                greeting: "hi",
+                count: None
+            }
+        );
+        assert!(input.release);
+        assert_eq!(input.package.map(|p| p.name).as_deref(), Some("a"));
+
+        let input: Input = musli::json::from_slice(br#"{"package":null}"#)?;
+        assert!(input.package.is_none());
+        assert!(input.config::<Config<'_>>().is_err());
+        #[derive(Decode)]
+        struct Nothing {}
+        assert!(input.config::<Nothing>().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_replies() -> Result<(), Error> {
+        let entries: Vec<Entry> = reply(br#"[{"name":"a","kind":"dir"}]"#.to_vec())?;
+        assert_eq!(
+            entries,
+            [Entry {
+                name: "a".into(),
+                kind: Kind::Dir
+            }]
+        );
+        let stat: Stat = reply(br#"{"kind":"file","len":3}"#.to_vec())?;
+        assert_eq!(
+            stat,
+            Stat {
+                kind: Kind::File,
+                len: 3
+            }
+        );
+        Ok(())
     }
 }

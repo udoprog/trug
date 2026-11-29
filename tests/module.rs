@@ -65,8 +65,9 @@ fn runs_a_module_built_with_trug_module() {
             b"{}",
         )
         .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "module hello-module failed: config.greeting is missing"
+    let error = error.to_string();
+    assert!(
+        error.starts_with("module hello-module failed: bad config:") && error.contains("greeting"),
+        "{error}"
     );
 }

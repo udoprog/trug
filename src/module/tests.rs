@@ -72,7 +72,7 @@ impl Wat {
   (import "trug" "last_error" (func $last_error (result i64)))
   (memory (export "memory") 2)
   (global $heap (mut i32) (i32.const 65536))
-  (func (export "trug_abi") (result i32) (i32.const 1))
+  (func (export "trug_abi") (result i32) (i32.const 2))
   (func (export "trug_alloc") (param $len i32) (result i32)
     (local $p i32)
     (local.set $p (global.get $heap))
@@ -380,7 +380,7 @@ fn load(wat: &str) -> Result<Loaded, Error> {
 }
 
 const EXPORTS_OK: &str = r#"(memory (export "memory") 1)
-  (func (export "trug_abi") (result i32) (i32.const 1))
+  (func (export "trug_abi") (result i32) (i32.const 2))
   (func (export "trug_alloc") (param i32) (result i32) (i32.const 0))
   (func (export "trug_run") (param i32 i32) (result i32) (i32.const 0))"#;
 
@@ -436,13 +436,13 @@ fn checks_exports_and_abi() {
     let runtime = Runtime::new(None).unwrap();
     let wasm = wat::parse_str(format!(
         "(module {})",
-        EXPORTS_OK.replace("(i32.const 1))", "(i32.const 2))")
+        EXPORTS_OK.replace("(i32.const 2))", "(i32.const 3))")
     ))
     .unwrap();
     let loaded = runtime.load("m", &wasm).unwrap();
     let sandbox = Arc::new(sandbox(&temp("abi"), &[], &[]));
     let error = runtime.run(&loaded, &sandbox, b"{}").err().unwrap();
-    assert!(error.to_string().contains("ABI 2"), "{error}");
+    assert!(error.to_string().contains("ABI 3"), "{error}");
 }
 
 #[test]
@@ -457,4 +457,49 @@ fn caches_compiled_code() {
     let second = runtime.load("m", &wasm).unwrap();
     let sandbox = Arc::new(sandbox(&temp("cache-run"), &[], &[]));
     runtime.run(&second, &sandbox, b"{}").unwrap();
+}
+
+#[test]
+fn input_is_json_with_toml_config() {
+    let config: toml::Table = toml::from_str(
+        r#"
+        s = "x\"y"
+        n = -3
+        f = 1.5
+        nan = nan
+        b = true
+        d = 1979-05-27T07:32:00Z
+        list = [1, "two", [3]]
+        t = { k = "v" }
+        "#,
+    )
+    .unwrap();
+    let package = Package {
+        name: "app".into(),
+        version: "0.1.0".into(),
+        repository: None,
+    };
+    let input = Input {
+        config: ModuleConfig(&config),
+        package: Some(&package),
+        release: true,
+    };
+    assert_eq!(
+        String::from_utf8(input.to_vec()).unwrap(),
+        concat!(
+            r#"{"config":{"b":true,"d":"1979-05-27T07:32:00Z","f":1.5,"list":[1,"two",[3]],"#,
+            r#""n":-3,"nan":null,"s":"x\"y","t":{"k":"v"}},"#,
+            r#""package":{"name":"app","version":"0.1.0","repository":null},"release":true}"#
+        )
+    );
+    let empty = toml::Table::new();
+    let input = Input {
+        config: ModuleConfig(&empty),
+        package: None,
+        release: false,
+    };
+    assert_eq!(
+        input.to_vec(),
+        br#"{"config":{},"package":null,"release":false}"#
+    );
 }

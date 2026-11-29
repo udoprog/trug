@@ -24,8 +24,8 @@ pub struct StepRequest<'a> {
     /// Never readable by modules, beside the target dir and `Trug.lock`.
     pub forbidden: &'a [&'a Path],
     pub query: &'a Query,
-    /// The app's root package as module input; `null` without a Rust app.
-    pub package: serde_json::Value,
+    /// The app's root package as module input; `None` without a Rust app.
+    pub package: Option<module::Package>,
     pub release: bool,
     pub jobs: Option<u32>,
     pub quiet: bool,
@@ -181,13 +181,12 @@ fn limits(overrides: ModuleLimits) -> Limits {
 
 /// The input JSON of one `[[module]]` entry.
 fn input(module: &Module, request: &StepRequest<'_>) -> Vec<u8> {
-    let config = serde_json::to_value(&module.config).unwrap_or(serde_json::Value::Null);
-    let input = serde_json::json!({
-        "config": config,
-        "package": request.package,
-        "release": request.release,
-    });
-    serde_json::to_vec(&input).unwrap_or_default()
+    module::Input {
+        config: module::ModuleConfig(&module.config),
+        package: request.package.as_ref(),
+        release: request.release,
+    }
+    .to_vec()
 }
 
 /// `dir` of a `[[module]]` entry, checked to stay inside dist.

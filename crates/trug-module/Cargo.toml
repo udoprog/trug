@@ -12,8 +12,7 @@ keywords = ["build", "trug", "wasm"]
 categories = ["development-tools", "wasm"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+musli = { version = "0.2.1", features = ["json"] }
 
 [lints.clippy]
 unwrap_used = "deny"

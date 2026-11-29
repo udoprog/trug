@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use musli::en::{MapEncoder, SequenceEncoder};
+use musli::{Encode, Encoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::{
@@ -26,7 +28,7 @@ use wasmtime::{
 };
 
 /// The host ABI version.
-pub const ABI: i32 = 1;
+pub const ABI: i32 = 2;
 
 const DENIED: i64 = -1;
 const NOT_FOUND: i64 = -2;
@@ -120,18 +122,100 @@ pub struct Grants {
     pub env: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode)]
 #[serde(rename_all = "lowercase")]
+#[musli(name_all = "snake_case")]
 pub enum Kind {
     File,
     Dir,
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode)]
 pub struct Stat {
     pub kind: Kind,
     pub len: u64,
+}
+
+/// What `trug_run` gets, as JSON.
+#[derive(Encode)]
+pub struct Input<'a> {
+    pub config: ModuleConfig<'a>,
+    /// The app's root package, `null` for a build without a Rust app.
+    pub package: Option<&'a Package>,
+    pub release: bool,
+}
+
+impl Input<'_> {
+    pub fn to_vec(&self) -> Vec<u8> {
+        musli::json::to_vec(self).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode)]
+pub struct Package {
+    pub name: String,
+    pub version: String,
+    pub repository: Option<String>,
+}
+
+/// A `[[module]]` entry's `config` table, encoded as a JSON object;
+/// datetimes become strings and non-finite floats `null`.
+pub struct ModuleConfig<'a>(pub &'a toml::Table);
+
+impl<M> Encode<M> for ModuleConfig<'_> {
+    type Encode = Self;
+
+    fn encode<E>(&self, encoder: E) -> Result<(), E::Error>
+    where
+        E: Encoder<Mode = M>,
+    {
+        encode_table(self.0, encoder)
+    }
+
+    fn as_encode(&self) -> &Self::Encode {
+        self
+    }
+}
+
+struct TomlValue<'a>(&'a toml::Value);
+
+impl<M> Encode<M> for TomlValue<'_> {
+    type Encode = Self;
+
+    fn encode<E>(&self, encoder: E) -> Result<(), E::Error>
+    where
+        E: Encoder<Mode = M>,
+    {
+        match self.0 {
+            toml::Value::String(s) => encoder.encode_string(s),
+            toml::Value::Integer(n) => encoder.encode_i64(*n),
+            toml::Value::Float(f) if f.is_finite() => encoder.encode_f64(*f),
+            toml::Value::Float(_) => encoder.encode_none(),
+            toml::Value::Boolean(b) => encoder.encode_bool(*b),
+            toml::Value::Datetime(d) => encoder.encode_string(&d.to_string()),
+            toml::Value::Array(items) => {
+                let mut seq = encoder.encode_sequence(items.len())?;
+                for item in items {
+                    seq.push(TomlValue(item))?;
+                }
+                seq.finish_sequence()
+            }
+            toml::Value::Table(table) => encode_table(table, encoder),
+        }
+    }
+
+    fn as_encode(&self) -> &Self::Encode {
+        self
+    }
+}
+
+fn encode_table<E: Encoder>(table: &toml::Table, encoder: E) -> Result<(), E::Error> {
+    let mut map = encoder.encode_map(table.len())?;
+    for (key, value) in table {
+        map.insert_entry(key.as_str(), TomlValue(value))?;
+    }
+    map.finish_map()
 }
 
 /// The answer a context call got, as the output cache replays it.
@@ -776,7 +860,7 @@ fn read(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Encode)]
 struct ListEntry {
     name: String,
     kind: Kind,
@@ -818,7 +902,7 @@ fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, (i64, String)> {
         entries.push(ListEntry { name, kind });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    serde_json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
+    musli::json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
 }
 
 fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
@@ -865,7 +949,7 @@ fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     });
     match result {
         Ok(stat) => {
-            let bytes = serde_json::to_vec(&stat)?;
+            let bytes = musli::json::to_vec(&stat).map_err(wasmtime::Error::msg)?;
             give(caller, &bytes)
         }
         Err((code, message)) => Ok(state.error(code, message)),

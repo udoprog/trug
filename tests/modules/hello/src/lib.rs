@@ -1,7 +1,14 @@
+use trug_module::musli::Decode;
 use trug_module::{Context, Input};
 
+#[derive(Decode)]
+#[musli(crate = trug_module::musli)]
+struct Config {
+    greeting: String,
+}
+
 fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
-    let greeting = input.config["greeting"].as_str().ok_or("config.greeting is missing")?;
+    let Config { greeting } = input.config()?;
     let name = ctx.read_to_string("name.txt")?;
     let entries = ctx.list("")?;
     if let Err(error) = ctx.read("secret.txt") {

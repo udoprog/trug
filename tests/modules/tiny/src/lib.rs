@@ -7,7 +7,7 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn trug_abi() -> i32 {
-    1
+    2
 }
 
 #[unsafe(no_mangle)]

@@ -63,7 +63,7 @@ cargo build -p <module> --lib --target wasm32-unknown-unknown --release \
 
 ```toml
 [package.metadata.trug.module]
-abi = 1
+abi = 2
 wasm = "trug/module.wasm"   # relative to the crate root; must be in the package `include`
 ```
 
@@ -111,7 +111,7 @@ shows up once the crate is published.
 
 ```toml
 [package.metadata.trug.module]
-abi = 1                     # host ABI version, required
+abi = 2                     # host ABI version, required
 wasm = "trug/module.wasm"   # optional prebuilt (section 1)
 capabilities = ["read"]     # optional, advisory (section 3)
 ```
@@ -148,9 +148,23 @@ context*. Every call is checked against the grants for that module in
 | export | signature | |
 |---|---|---|
 | `memory` | memory | |
-| `trug_abi` | `() -> i32` | ABI version, `1` |
+| `trug_abi` | `() -> i32` | ABI version, `2` |
 | `trug_alloc` | `(len: i32) -> i32` | a guest buffer of `len` bytes; the host writes call results into it |
 | `trug_run` | `(ptr: i32, len: i32) -> i32` | runs with the input JSON at `ptr..ptr+len`; `0` is success, anything else is failure (the message comes from `fail`) |
+
+### Wire format
+
+Structured data crosses the boundary as JSON: the input of `trug_run` and
+the replies of `list` and `stat`. Both sides encode and decode it with
+[musli](https://docs.rs/musli)'s `json` format (`musli::json`, `Encode` and
+`Decode` derived in its `Text` mode, so fields go by name). JSON is a fixed
+wire format, so a prebuilt module and the host need not share a musli
+version, or use musli at all. File contents (`read`, `write`) and messages
+(`log`, `fail`, `last_error`) are raw bytes, not JSON.
+
+ABI 2 is the musli json ABI. ABI 1 carried the same JSON written with
+serde_json and is no longer accepted: a module built against it
+fails with an ABI mismatch, and is rebuilt against the current `trug-module`.
 
 Input JSON, unchanged from the first draft except that `inputs` is gone,
 because files are now read through the context:
@@ -164,7 +178,10 @@ because files are now read through the context:
 ```
 
 `package` is the app's root package when the build has a Rust app, and
-`null` when it does not (section 7).
+`null` when it does not (section 7). `config` is the `[[module]]` entry's
+`config` table, `{}` without one. TOML maps onto JSON as tables to objects,
+arrays to arrays, and strings, integers, floats and booleans to themselves;
+datetimes become strings and non-finite floats `null`.
 
 ### Imports (the context)
 
@@ -226,12 +243,21 @@ A prebuilt module runs nothing outside the sandbox.
 **`trug-module`** wraps the ABI. It holds the input types, safe wrappers
 (`ctx.read(path) -> Result<Vec<u8>, Error>`, `ctx.list`, `ctx.env`,
 `ctx.write`, `ctx.warn`), and an `export!(run)` macro that defines the
-exports:
+exports. It depends on musli, not serde. `input.config::<T>()` decodes the
+config table into the module's own type, any `T: musli::Decode`, so no
+value type is forced on the module:
 
 ```rust
+#[derive(trug_module::musli::Decode)]
+#[musli(crate = trug_module::musli)]
+struct Config {
+    platforms: Vec<String>,
+}
+
 fn run(input: trug_module::Input, ctx: &mut trug_module::Context) -> Result<(), String> {
+    let config: Config = input.config()?;
     let readme = ctx.read_to_string("README.md")?;
-    ctx.write("install.sh", render(&input.config, &readme)?)?;
+    ctx.write("install.sh", render(&config, &readme)?)?;
     Ok(())
 }
 trug_module::export!(run);
@@ -265,7 +291,7 @@ interpreter feature is a fallback if that becomes a problem.
 ### Network (reserved)
 
 The user's sandbox rule allows network access only when it is granted. No
-first module needs it, so ABI 1 has no network import. If it is added later:
+first module needs it, so ABI 2 has no network import. If it is added later:
 a `net = ["https://api.github.com/"]` grant (URL prefixes, GET only) and a
 `fetch` import. Any run that used `fetch` is never served from the output
 cache, because a response cannot be re-validated the way a file can. Within
