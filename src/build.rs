@@ -34,6 +34,7 @@ pub enum Error {
     },
     Bindgen(String),
     Css(String),
+    Modules(crate::modules::Error),
 }
 
 impl fmt::Display for Error {
@@ -46,6 +47,7 @@ impl fmt::Display for Error {
             | Error::Cargo { message: m, .. }
             | Error::Bindgen(m)
             | Error::Css(m) => m.fmt(f),
+            Error::Modules(error) => error.fmt(f),
         }
     }
 }
@@ -115,6 +117,10 @@ pub struct Report {
     pub wasm_opt: WasmOpt,
     /// The wasm's size before wasm-opt, when it ran.
     pub wasm_unoptimized: Option<u64>,
+    /// Each `[[module]]` entry's run, in order.
+    pub modules: Vec<crate::modules::step::ModuleRun>,
+    /// Paths the modules observed or could read through their grants, for `trug serve` to watch.
+    pub watch: Vec<PathBuf>,
 }
 
 /// A file or directory the build wrote to dist.
@@ -136,6 +142,8 @@ pub enum OutputKind {
     Icon,
     /// A copied directory with this many files.
     Assets(usize),
+    /// A file a module wrote.
+    Module,
 }
 
 /// Whether and why wasm-opt ran.
@@ -151,6 +159,8 @@ pub enum WasmOpt {
     Ran,
     /// This wasm was optimized by an earlier build.
     Cached,
+    /// The site has no Rust app, so there is no wasm.
+    NoApp,
 }
 
 struct Timer<'a> {
@@ -236,28 +246,60 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
         })?
     };
 
-    let wasm = timer.step("cargo", true, || cargo_build(&query, request))?;
-    let metadata = query.metadata()?;
-    let mut bindgen = timer.step("wasm-bindgen", false, || {
-        run_bindgen(&metadata, &wasm, reporter)
-    })?;
-    if !request.release {
-        timer.report.wasm_opt = WasmOpt::DevBuild;
-    } else if request.config.build.wasm_opt == Some(false) {
-        timer.report.wasm_opt = WasmOpt::Disabled;
+    let metadata = if plan.rust_app {
+        Some(query.metadata()?)
     } else {
-        let before = std::fs::metadata(bindgen.dir.join(&bindgen.wasm)).map(|m| m.len());
-        let ran = timer.step("wasm-opt", false, || {
-            bindgen.optimize(|| crate::tools::wasm_opt(reporter), reporter)
+        None
+    };
+
+    if !request.config.modules.is_empty() {
+        let runs = timer.step("modules", true, || {
+            run_modules(request, &paths, &query, metadata.as_ref(), staging.path())
         })?;
-        if matches!(ran, WasmOpt::Ran | WasmOpt::Cached) {
-            timer.report.wasm_unoptimized = before.ok();
+        for run in &runs {
+            files.extend(run.files.iter().map(|(path, size)| Output {
+                kind: OutputKind::Module,
+                path: path.clone(),
+                size: *size,
+            }));
+            timer.report.watch.extend(run.watch.iter().cloned());
         }
-        timer.report.wasm_opt = ran;
+        timer.report.watch.sort();
+        timer.report.watch.dedup();
+        timer.report.modules = runs;
+    }
+
+    let mut bindgen = None;
+    if let Some(metadata) = &metadata {
+        let wasm = timer.step("cargo", true, || cargo_build(&query, request))?;
+        let mut built = timer.step("wasm-bindgen", false, || {
+            run_bindgen(metadata, &wasm, reporter)
+        })?;
+        if !request.release {
+            timer.report.wasm_opt = WasmOpt::DevBuild;
+        } else if request.config.build.wasm_opt == Some(false) {
+            timer.report.wasm_opt = WasmOpt::Disabled;
+        } else {
+            let before = std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
+            let ran = timer.step("wasm-opt", false, || {
+                built.optimize(|| crate::tools::wasm_opt(reporter), reporter)
+            })?;
+            if matches!(ran, WasmOpt::Ran | WasmOpt::Cached) {
+                timer.report.wasm_unoptimized = before.ok();
+            }
+            timer.report.wasm_opt = ran;
+        }
+        bindgen = Some(built);
+    } else {
+        timer.report.wasm_opt = WasmOpt::NoApp;
     }
 
     timer.step("output", false, || {
-        let assets = bindgen.stage(staging.path(), &mut files)?;
+        let module_files = files.len();
+        let assets = match &bindgen {
+            Some(bindgen) => Some(bindgen.stage(staging.path(), &mut files)?),
+            None => None,
+        };
         let mut links = links;
         links.extend(plan.stage_statics(staging.path(), &public_url, &directives, &mut files)?);
         let mut extra = Vec::new();
@@ -274,7 +316,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
             &html,
             &directives,
             &plan,
-            &assets,
+            assets.as_ref(),
             &links,
             &public_url,
             extra,
@@ -285,6 +327,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
             path: "index.html".into(),
             size: out.len() as u64,
         });
+        check_module_outputs(&files, module_files)?;
         std::fs::write(&index, out).map_err(|e| Error::Io(index, e))
     })?;
 
@@ -293,6 +336,64 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
     })?;
     report.files = files;
     Ok(report)
+}
+
+/// Runs the `modules` step into staging; the app's dist, target dir and staging stay unreadable.
+fn run_modules(
+    request: &BuildRequest,
+    paths: &Paths,
+    query: &Query,
+    metadata: Option<&Metadata>,
+    staging: &Path,
+) -> Result<Vec<crate::modules::step::ModuleRun>, Error> {
+    let target = match metadata {
+        Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
+        None => request.root.join("target"),
+    };
+    let package = metadata
+        .and_then(|m| {
+            let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
+            m.packages
+                .iter()
+                .find(|p| p.manifest_path.as_std_path() == manifest)
+                .or_else(|| m.root_package())
+        })
+        .map_or(serde_json::Value::Null, |p| {
+            serde_json::json!({
+                "name": p.name.as_str(),
+                "version": p.version.to_string(),
+                "repository": p.repository,
+            })
+        });
+    let step = crate::modules::step::StepRequest {
+        root: &request.root,
+        target: &target,
+        forbidden: &[&paths.dist],
+        query: &request.query,
+        package,
+        release: request.release,
+        jobs: request.jobs,
+        quiet: request.quiet,
+        cache: Some(cache_dir().join("modules")),
+        reporter: &request.reporter,
+    };
+    crate::modules::step::run(&request.config.modules, &step, staging).map_err(Error::Modules)
+}
+
+/// Fails when a later step wrote over a module's file: `files[..modules]` holds the earlier
+/// steps' outputs and every module file, the rest are the output step's.
+fn check_module_outputs(files: &[Output], modules: usize) -> Result<(), Error> {
+    let (before, after) = files.split_at(modules.min(files.len()));
+    for module in before.iter().filter(|f| f.kind == OutputKind::Module) {
+        if let Some(other) = after.iter().find(|o| module.path.starts_with(&o.path)) {
+            return Err(Error::Modules(crate::modules::Error::Config(format!(
+                "a module writes {}, which the output step also writes as {}",
+                module.path.display(),
+                other.path.display()
+            ))));
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize_url(url: &str) -> String {
@@ -311,6 +412,9 @@ enum Static {
 /// What the document's directives ask for.
 struct Plan {
     manifest: PathBuf,
+    /// The document has a rust link or a Cargo.toml beside it; without one the cargo,
+    /// wasm-bindgen and wasm-opt steps are skipped and no loader is inserted.
+    rust_app: bool,
     /// The rust link's index in the directives, if the document has one.
     rust: Option<usize>,
     styles: Vec<Style>,
@@ -482,6 +586,7 @@ impl Plan {
             manifest.push("Cargo.toml");
         }
         Ok(Self {
+            rust_app: rust.is_some() || manifest.is_file(),
             manifest,
             rust,
             styles,
@@ -929,18 +1034,18 @@ fn render(
     html: &str,
     directives: &[Directive],
     plan: &Plan,
-    assets: &Assets,
+    assets: Option<&Assets>,
     links: &HashMap<usize, String>,
     public_url: &str,
     extra: Vec<(Range<usize>, String)>,
 ) -> String {
-    let loader = loader(assets, public_url);
+    let loader = assets.map(|assets| loader(assets, public_url));
     let mut edits: Vec<_> = directives
         .iter()
         .enumerate()
         .map(|(at, d)| {
             let text = if Some(at) == plan.rust {
-                loader.clone()
+                loader.clone().unwrap_or_default()
             } else {
                 links.get(&at).cloned().unwrap_or_default()
             };
@@ -948,7 +1053,9 @@ fn render(
         })
         .collect();
     edits.extend(extra);
-    if plan.rust.is_none() {
+    if plan.rust.is_none()
+        && let Some(loader) = loader
+    {
         let at = html::head_end(html);
         edits.push((at..at, loader));
     }
@@ -1021,7 +1128,7 @@ mod tests {
             html,
             &directives,
             &plan,
-            &assets(),
+            Some(&assets()),
             &HashMap::new(),
             "/",
             vec![],
@@ -1045,7 +1152,7 @@ mod tests {
             html,
             &directives,
             &plan,
-            &assets(),
+            Some(&assets()),
             &HashMap::new(),
             "/base/",
             vec![],
@@ -1126,7 +1233,15 @@ mod tests {
                 ("href", "/app/"),
             ),
         ));
-        let out = render(html, &directives, &plan, &assets(), &links, "/app/", extra);
+        let out = render(
+            html,
+            &directives,
+            &plan,
+            Some(&assets()),
+            &links,
+            "/app/",
+            extra,
+        );
         let name = hashed_name("fav", "png", b"png");
         assert!(out.starts_with("<head><base href=\"/app/\">"));
         assert!(out.contains(&format!(
@@ -1195,7 +1310,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outputs.len(), 2);
-        let out = render(html, &directives, &plan, &assets(), &links, "/pub/", vec![]);
+        let out = render(
+            html,
+            &directives,
+            &plan,
+            Some(&assets()),
+            &links,
+            "/pub/",
+            vec![],
+        );
         let mut files: Vec<_> = std::fs::read_dir(&staging)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -169,6 +169,11 @@
 //! [github.com/wasm-bindgen/wasm-bindgen]: https://github.com/wasm-bindgen/wasm-bindgen/releases
 //! [github.com/WebAssembly/binaryen]: https://github.com/WebAssembly/binaryen/releases
 //!
+//! A site without a Rust app also builds: when index.html has no `rel="rust"`
+//! link and there is no `Cargo.toml` beside it, the cargo, wasm-bindgen and
+//! wasm-opt steps are skipped and no loader is inserted. Its styles, static files
+//! and [modules](#modules) are built as for an app.
+//!
 //! <br>
 //!
 //! ### Moving from trunk
@@ -228,7 +233,51 @@
 //! backend = "http://127.0.0.1:3000/api"
 //! rewrite = "/api"        # optional; the prefix served by trug that the backend path replaces
 //! no_redirect = false     # hand backend redirects to the client
+//!
+//! [[module]]              # repeatable; see Modules
+//! package = "reinstallme-trug"
+//! version = "0.1"         # or: path = "../reinstallme/trug"
+//! build = "auto"          # default; or "source", "prebuilt"
+//! dir = "."               # default; the output directory inside dist
+//! read = ["Cargo.toml", "docs/**/*.md"]  # read grants; none by default
+//! env = []                # environment variables it may read; none by default
+//! limits = { fuel = 20000000000, memory = 268435456, read_bytes = 67108864, write_bytes = 67108864, write_files = 1000 }
+//! config = { platforms = ["x86_64-linux"] }  # passed to the module as JSON
 //! ```
+//!
+//! <br>
+//!
+//! ### Modules
+//!
+//! A module is a Rust crate that trug builds for `wasm32-unknown-unknown` and
+//! runs in a sandbox during the build to write files into `dist`; the first is
+//! `reinstallme-trug`, which writes an `install.sh`. Each `[[module]]` in
+//! Trug.toml names one by `package` and either a cargo `version` requirement
+//! (from crates.io) or a `path`. The same package may be listed more than once
+//! with another `config` or `dir`, but with the same `version` or `path`.
+//!
+//! - trug resolves the modules in a cargo workspace of its own under
+//!   `<target>/trug/modules` (the app's target dir, or `target` beside Trug.toml
+//!   without an app). Its lock file is copied to `Trug.lock` beside Trug.toml,
+//!   which is meant to be committed. `--locked` fails the build when `Trug.lock`
+//!   would change, and `trug modules update [PACKAGE]` updates it.
+//! - A module is built from source unless its crate ships a prebuilt wasm
+//!   (`[package.metadata.trug.module] wasm`) and comes from a registry or git;
+//!   `build = "source"` or `"prebuilt"` forces one. A `path` module always builds
+//!   from source unless `build = "prebuilt"`. The build report says which.
+//! - A module sees the project only through trug: it may read the files its
+//!   `read` globs match (relative to Trug.toml, never `dist`, the target dir or
+//!   `Trug.lock`) and the environment variables named in `env`. A denied call
+//!   fails that call, not the build, and is listed as a warning with the grant
+//!   that would allow it. `limits` raises the fuel, memory and quotas.
+//! - The files it writes go to `dist/<dir>` under the names it gives them. Two
+//!   modules, or a module and another step, writing the same file is an error.
+//! - Modules run in the `modules` step, after the styles. Each run is cached in
+//!   `$TRUG_CACHE_DIR/modules` with what the module read: a later build with the
+//!   same module, config and grants checks those files and variables again and,
+//!   when none changed, reuses the output without running the module. `trug
+//!   serve` also watches the files a module read and the directories its grants
+//!   name.
 //!
 //! <br>
 //!
@@ -238,11 +287,13 @@
 //! trug build [-c Trug.toml] [-d DIR] [--release] [-j N] [--public-url /app/]
 //! trug serve [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [build flags]
 //! trug clean [-c Trug.toml] [-d DIR] [--cargo [--manifest-path Cargo.toml]] [--tools]
+//! trug modules update [PACKAGE] [-c Trug.toml]
 //! trug update
 //! ```
 //!
 //! `trug build` takes the app's cargo flags (`--manifest-path`, `--target`, `-F`,
-//! `--all-features`, `--no-default-features`, `--locked`, `--offline`).
+//! `--all-features`, `--no-default-features`, `--locked`, `--offline`);
+//! `--locked` and `--offline` also apply to the modules' workspace.
 //! `--public-url` overrides the `<base data-trug-public-url>` href
 //! and defaults to `/`. `-d`/`--dist DIR` overrides `[build] dist` with a path
 //! relative to the current directory; it is still replaced only on success.
@@ -260,8 +311,9 @@
 //! step is named, with the command that failed. From Rust, nothing is printed
 //! unless `BuildRequest::reporter` (or `CssRequest::reporter`) is set.
 //!
-//! `trug clean` removes `dist` (found as `trug build` does) and the staging
-//! directories a build leaves beside it; a missing `dist` is not an error. `--cargo`
+//! `trug clean` removes `dist` (found as `trug build` does), the staging
+//! directories a build leaves beside it and the modules' workspace under
+//! `<target>/trug/modules`; a missing `dist` is not an error. `--cargo`
 //! also runs `cargo clean` and `--tools` also removes the cache of downloaded tools
 //! (`$TRUG_CACHE_DIR`, else `$XDG_CACHE_HOME/trug`, else `~/.cache/trug`). Nothing
 //! else is removed.

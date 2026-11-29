@@ -1,0 +1,196 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("trug-step-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Reads `a.txt` and writes it to `out.txt`, or `missing` when the read fails.
+fn copier() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "trug" "read" (func $read (param i32 i32) (result i64)))
+  (import "trug" "write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $heap (mut i32) (i32.const 65536))
+  (func (export "trug_abi") (result i32) (i32.const 1))
+  (func (export "trug_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $p))
+  (func (export "trug_run") (param i32 i32) (result i32)
+    (local $r i64)
+    (local.set $r (call $read (i32.const 0) (i32.const 5)))
+    (if (result i32) (i64.lt_s (local.get $r) (i64.const 0))
+      (then (call $write (i32.const 8) (i32.const 7) (i32.const 16) (i32.const 7)))
+      (else (call $write (i32.const 8) (i32.const 7)
+        (i32.wrap_i64 (i64.shr_u (local.get $r) (i64.const 32)))
+        (i32.wrap_i64 (local.get $r))))))
+  (data (i32.const 0) "a.txt")
+  (data (i32.const 8) "out.txt")
+  (data (i32.const 16) "missing"))"#,
+    )
+    .unwrap()
+}
+
+fn grants(read: &[&str]) -> Grants {
+    Grants {
+        read: read.iter().map(|s| s.to_string()).collect(),
+        env: Vec::new(),
+    }
+}
+
+/// Looks `wasm` up in `cache` and runs it on a miss, as the step does.
+fn run_cached(cache: &Cache, root: &Path, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
+    let sandbox = Arc::new(Sandbox::new(root, grants).unwrap());
+    let key = cache_key(wasm, b"{}", grants, &Limits::default());
+    if let Some(outcome) = cache.lookup(&key, &sandbox) {
+        return (outcome.files["out.txt"].clone(), true);
+    }
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = runtime.load("copier", wasm).unwrap();
+    let outcome = runtime.run(&loaded, &sandbox, b"{}").unwrap();
+    cache.store(&key, &outcome);
+    (outcome.files["out.txt"].clone(), false)
+}
+
+#[test]
+fn cache_hits_until_an_observed_file_or_a_grant_changes() {
+    let root = temp("cache");
+    let cache = Cache::new(root.join("cache"));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "one").unwrap();
+    std::fs::write(project.join("b.txt"), "unrelated").unwrap();
+    let wasm = copier();
+    let granted = grants(&["a.txt"]);
+
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"one".to_vec(), false)
+    );
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"one".to_vec(), true)
+    );
+
+    // A file the module never observed does not matter.
+    std::fs::write(project.join("b.txt"), "changed").unwrap();
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"one".to_vec(), true)
+    );
+
+    // The observed file changed: the trace no longer matches and the module runs again.
+    std::fs::write(project.join("a.txt"), "two").unwrap();
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"two".to_vec(), false)
+    );
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"two".to_vec(), true)
+    );
+
+    // Without the grant the read is denied: another key, so another run.
+    let none = grants(&[]);
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &none),
+        (b"missing".to_vec(), false)
+    );
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &none),
+        (b"missing".to_vec(), true)
+    );
+    // A denied read stays denied when the file changes, so the entry still holds.
+    std::fs::write(project.join("a.txt"), "three").unwrap();
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &none),
+        (b"missing".to_vec(), true)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_file_that_appears_misses_the_cache() {
+    let root = temp("appears");
+    let cache = Cache::new(root.join("cache"));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let wasm = copier();
+    let granted = grants(&["*.txt"]);
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"missing".to_vec(), false)
+    );
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"missing".to_vec(), true)
+    );
+    std::fs::write(project.join("a.txt"), "new").unwrap();
+    assert_eq!(
+        run_cached(&cache, &project, &wasm, &granted),
+        (b"new".to_vec(), false)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn keys_cover_the_input_grants_and_limits() {
+    let wasm = copier();
+    let g = grants(&["a.txt"]);
+    let base = cache_key(&wasm, b"{}", &g, &Limits::default());
+    assert_ne!(base, cache_key(&wasm, b"{\"a\":1}", &g, &Limits::default()));
+    assert_ne!(
+        base,
+        cache_key(&wasm, b"{}", &grants(&["b.txt"]), &Limits::default())
+    );
+    let limits = Limits {
+        write_files: 1,
+        ..Limits::default()
+    };
+    assert_ne!(base, cache_key(&wasm, b"{}", &g, &limits));
+    assert_eq!(base, cache_key(&wasm, b"{}", &g, &Limits::default()));
+}
+
+#[test]
+fn watch_paths_are_observations_and_grant_prefixes() {
+    let root = Path::new("/p");
+    let trace = vec![
+        Observation::Read {
+            path: "a.txt".into(),
+            answer: module::Answer::Error(-2),
+        },
+        Observation::Env {
+            name: "X".into(),
+            answer: module::Answer::Error(-1),
+        },
+    ];
+    let watch = watch_paths(&trace, &grants(&["docs/**/*.md", "a.txt", "*.toml"]), root);
+    assert_eq!(
+        watch,
+        [
+            PathBuf::from("/p"),
+            PathBuf::from("/p/a.txt"),
+            PathBuf::from("/p/docs")
+        ]
+    );
+}
+
+#[test]
+fn output_dirs_stay_inside_dist() {
+    let mut module: Module = toml::from_str("package = \"m\"\npath = \"m\"").unwrap();
+    assert_eq!(output_dir(&module).unwrap(), PathBuf::new());
+    module.dir = Some("./a/b".into());
+    assert_eq!(output_dir(&module).unwrap(), PathBuf::from("a/b"));
+    module.dir = Some("../a".into());
+    assert!(output_dir(&module).is_err());
+    module.dir = Some("/a".into());
+    assert!(output_dir(&module).is_err());
+}

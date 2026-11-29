@@ -303,7 +303,13 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             let watcher = if no_watch {
                 None
             } else {
-                Some(start_watch(request, ignore, site.clone(), term.clone())?)
+                Some(start_watch(
+                    request,
+                    ignore,
+                    &report.watch,
+                    site.clone(),
+                    term.clone(),
+                )?)
             };
             let mut watching = watcher.as_ref().map_or_else(Vec::new, |(_, paths)| {
                 paths
@@ -449,6 +455,7 @@ fn shown_path(root: &std::path::Path, path: &std::path::Path) -> String {
 fn start_watch(
     request: trug::build::BuildRequest,
     ignore: Vec<String>,
+    observed: &[PathBuf],
     site: trug::serve::Site,
     term: Arc<Term>,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
@@ -479,21 +486,25 @@ fn start_watch(
         trug::watch::DEFAULT_DEBOUNCE,
         std::time::Duration::from_millis,
     );
+    let handle = trug::watch::WatchHandle::default();
     let watcher = trug::watch::Watcher::start(
         trug::watch::WatchRequest {
             paths: watch.clone(),
             ignore,
             debounce,
             reporter: term.reporter(),
+            handle: handle.clone(),
         },
         {
             let term = term.clone();
             let site = site.clone();
+            let handle = handle.clone();
             move || {
                 let start = Instant::now();
                 match trug::build::build(&request) {
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
+                        handle.add(&report.watch);
                         Ok(())
                     }
                     Err(error) => {
@@ -505,6 +516,10 @@ fn start_watch(
         },
         move || term.reloaded(site.notify_reload()),
     )?;
+    // Trug.lock pins the modules; the rest is what they observed or may read.
+    let mut extra = vec![root.join(trug::modules::LOCK_FILE)];
+    extra.extend(observed.iter().cloned());
+    watch.extend(handle.add(&extra));
     Ok((watcher, watch))
 }
 

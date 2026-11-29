@@ -44,6 +44,8 @@ pub enum Error {
     },
     /// A cargo command that failed.
     Command(String),
+    /// A module that could not be loaded or whose run failed.
+    Run(crate::module::Error),
 }
 
 impl fmt::Display for Error {
@@ -57,6 +59,7 @@ impl fmt::Display for Error {
                 "{package}: [package.metadata.{METADATA_KEY}.{MODULE_KEY}]: {message}"
             ),
             Error::Command(message) => f.write_str(message),
+            Error::Run(error) => error.fmt(f),
         }
     }
 }
@@ -557,6 +560,8 @@ pub fn ships_styles(table: &serde_json::Value) -> bool {
         .any(|key| table.get(key).is_some())
         || table.get(MODULE_KEY).is_none()
 }
+
+pub mod step;
 
 #[cfg(test)]
 mod tests;

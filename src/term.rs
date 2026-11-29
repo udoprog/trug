@@ -230,6 +230,10 @@ impl Term {
                 }
             }
             Event::Warning(text) => self.warning(strip_prefix(text, "WARNING: ")),
+            Event::Info(text) if !quiet => {
+                let line = format!("{} {text}", self.paint(Style::Cyan, "info:"));
+                self.write(&line);
+            }
             Event::Debug(text) if !quiet => {
                 let line = format!("{} {text}", self.paint(Style::Cyan, "debug:"));
                 self.write(&line);
@@ -377,7 +381,21 @@ impl Term {
             (WasmOpt::DevBuild, ..) => "skipped: dev build".to_owned(),
             (WasmOpt::Disabled, ..) => "skipped: [build] wasm_opt = false".to_owned(),
             (WasmOpt::Missing, ..) => "skipped: no wasm-opt found".to_owned(),
+            (WasmOpt::NoApp, ..) => "skipped: no Rust app".to_owned(),
         };
+        for module in &report.modules {
+            let cached = if module.cached { ", output cached" } else { "" };
+            let denied = match module.denied.len() {
+                0 => String::new(),
+                1 => ", 1 call denied".to_owned(),
+                n => format!(", {n} calls denied"),
+            };
+            let _ = writeln!(
+                out,
+                "{:>12} {} ({}{cached}{denied})",
+                "module", module.name, module.obtained
+            );
+        }
         let _ = write!(out, "{:>12} {opt}", "wasm-opt");
         out
     }
@@ -444,6 +462,7 @@ fn words(step: &str) -> (&'static str, &'static str) {
         "cargo" => ("Building", "wasm"),
         "wasm-bindgen" => ("Generating", "bindings"),
         "wasm-opt" => ("Optimizing", "wasm"),
+        "modules" => ("Running", "modules"),
         "output" => ("Writing", "output"),
         "swap" => ("Replacing", "dist"),
         _ => ("Running", "step"),
@@ -458,6 +477,7 @@ fn kind(kind: OutputKind) -> &'static str {
         OutputKind::Style => "css",
         OutputKind::Icon => "icon",
         OutputKind::Assets(_) => "assets",
+        OutputKind::Module => "module",
     }
 }
 

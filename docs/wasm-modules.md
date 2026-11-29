@@ -1,6 +1,6 @@
 # Wasm modules
 
-Status: design, phase 1 of card df7511eb. Nothing here is implemented yet.
+Status: design of card df7511eb; phases 1 and 2 (sections 1 to 7) are implemented.
 The four decisions the user made on card 3477607b (2026-11-29) are marked
 **(user)**. The rest are design calls made here, each with its alternatives.
 

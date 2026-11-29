@@ -6,6 +6,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -170,7 +171,7 @@ pub fn rebuild_loop<E: fmt::Display>(
 
 /// Watches paths and runs a rebuild loop on its own thread; dropping it stops both.
 pub struct Watcher {
-    watcher: Option<RecommendedWatcher>,
+    handle: WatchHandle,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -180,6 +181,61 @@ pub struct WatchRequest {
     pub debounce: Duration,
     /// Gets watch errors and failed builds; silent by default.
     pub reporter: Reporter,
+    /// Adds paths to the running watcher, such as what a build's modules observed.
+    pub handle: WatchHandle,
+}
+
+/// Adds paths to a [`Watcher`] while it runs; clones share it.
+#[derive(Clone, Default)]
+pub struct WatchHandle(Arc<Mutex<Watched>>);
+
+#[derive(Default)]
+struct Watched {
+    watcher: Option<RecommendedWatcher>,
+    /// Directories watched recursively.
+    dirs: Vec<PathBuf>,
+    /// Files watched through their directory, which is watched non-recursively.
+    files: Vec<PathBuf>,
+}
+
+impl WatchHandle {
+    /// Watches each existing path not already covered; a file is watched through its directory
+    /// so editors that replace it are seen. Returns the paths that were added.
+    pub fn add(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let Ok(mut watched) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut added = Vec::new();
+        for path in paths {
+            let covered = watched.dirs.iter().any(|d| path.starts_with(d))
+                || watched.files.iter().any(|f| f == path);
+            if covered || !path.exists() {
+                continue;
+            }
+            let (target, mode) = if path.is_dir() {
+                (path.as_path(), RecursiveMode::Recursive)
+            } else {
+                match path.parent() {
+                    Some(parent) => (parent, RecursiveMode::NonRecursive),
+                    None => continue,
+                }
+            };
+            let ok = match &mut watched.watcher {
+                Some(watcher) => watcher.watch(target, mode).is_ok(),
+                None => true,
+            };
+            if !ok {
+                continue;
+            }
+            if path.is_dir() {
+                watched.dirs.push(path.clone());
+            } else {
+                watched.files.push(path.clone());
+            }
+            added.push(path.clone());
+        }
+        added
+    }
 }
 
 impl Watcher {
@@ -196,7 +252,7 @@ impl Watcher {
         for path in &request.paths {
             contents.scan(path, &ignore);
         }
-        let mut watcher =
+        let watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
                 Ok(event) => {
                     if event.kind.is_access() {
@@ -217,14 +273,24 @@ impl Watcher {
                     watch_reporter.emit(&Event::Warning(&format!("watch error: {error}")))
                 }
             })?;
-        for path in &request.paths {
-            watcher.watch(path, RecursiveMode::Recursive)?;
+        let handle = request.handle;
+        {
+            let mut watched = handle
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut watcher = watcher;
+            for path in &request.paths {
+                watcher.watch(path, RecursiveMode::Recursive)?;
+                watched.dirs.push(path.clone());
+            }
+            watched.watcher = Some(watcher);
         }
         let debounce = request.debounce;
         let thread =
             std::thread::spawn(move || rebuild_loop(rx, debounce, &reporter, build, on_built));
         Ok(Self {
-            watcher: Some(watcher),
+            handle,
             thread: Some(thread),
         })
     }
@@ -232,7 +298,9 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.watcher.take();
+        if let Ok(mut watched) = self.handle.0.lock() {
+            watched.watcher.take();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -376,6 +444,7 @@ mod tests {
                 ignore: Ignore::new(&dir, &[], vec![], None).unwrap(),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
+                handle: WatchHandle::default(),
             },
             {
                 let counter = counter.clone();
@@ -417,6 +486,7 @@ mod tests {
                 ignore: Ignore::new(&dir, &["*.skip".into()], vec![], None).unwrap(),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
+                handle: WatchHandle::default(),
             },
             || Ok::<_, String>(()),
             move || {

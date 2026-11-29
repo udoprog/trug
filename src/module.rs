@@ -152,7 +152,8 @@ pub enum Observation {
     Env { name: String, answer: Answer },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Info,
     Warning,
@@ -248,6 +249,58 @@ impl Sandbox {
     ) -> Self {
         self.lookup = Box::new(lookup);
         self
+    }
+
+    /// The directory of `Trug.toml`, canonical.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The literal leading path of each read grant, relative to the root
+    /// (`docs` for `docs/**/*.md`), for watching where new matches appear.
+    pub fn grant_prefixes(&self) -> impl Iterator<Item = &str> {
+        self.grants.iter().map(|g| g.prefix.as_str())
+    }
+
+    /// Repeats each observation of a run against the file system and
+    /// environment as the context would answer it now; true when every
+    /// answer is the same.
+    pub fn replay(&self, trace: &[Observation]) -> bool {
+        let mut read_bytes = 0u64;
+        trace.iter().all(|observation| match observation {
+            Observation::Read { path, answer } => {
+                let left = self.limits.read_bytes.saturating_sub(read_bytes);
+                let now = match read_file(self, path, left) {
+                    Ok(bytes) => {
+                        read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+                        Answer::Sha256(sha256(&bytes))
+                    }
+                    Err((code, _)) => Answer::Error(code),
+                };
+                now == *answer
+            }
+            Observation::List { path, answer } => {
+                let now = match list_dir(self, path) {
+                    Ok(bytes) => Answer::Sha256(sha256(&bytes)),
+                    Err((code, _)) => Answer::Error(code),
+                };
+                now == *answer
+            }
+            Observation::Stat { path, answer } => {
+                let now = match stat_path(self, path) {
+                    Ok(stat) => Answer::Stat(stat),
+                    Err((code, _)) => Answer::Error(code),
+                };
+                now == *answer
+            }
+            Observation::Env { name, answer } => {
+                let now = match env_var(self, name) {
+                    Ok(value) => Answer::Sha256(sha256(value.as_bytes())),
+                    Err((code, _)) => Answer::Error(code),
+                };
+                now == *answer
+            }
+        })
     }
 
     fn file_granted(&self, rel: &str) -> bool {
@@ -682,23 +735,27 @@ fn kind(meta: &std::fs::Metadata) -> Kind {
     }
 }
 
+/// The bytes of a granted file, if no more than `left` bytes of read quota remain.
+fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, (i64, String)> {
+    let (_, path) = sandbox.resolve(raw, Want::File)?;
+    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if len > left {
+        return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| (NOT_FOUND, format!("reading {raw:?}: {e}")))?;
+    if bytes.len() as u64 > left {
+        return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+    }
+    Ok(bytes)
+}
+
 fn read(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     let sandbox = caller.data().sandbox.clone();
-    let result = sandbox.resolve(raw, Want::File).and_then(|(_, path)| {
-        let state = caller.data();
-        let left = sandbox.limits.read_bytes.saturating_sub(state.read_bytes);
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if len > left {
-            return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
-        }
-        let bytes =
-            std::fs::read(&path).map_err(|e| (NOT_FOUND, format!("reading {raw:?}: {e}")))?;
-        let len = bytes.len() as u64;
-        if len > left {
-            return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
-        }
-        Ok(bytes)
-    });
+    let left = sandbox
+        .limits
+        .read_bytes
+        .saturating_sub(caller.data().read_bytes);
+    let result = read_file(&sandbox, raw, left);
     let state = caller.data_mut();
     match result {
         Ok(bytes) => {
@@ -725,44 +782,48 @@ struct ListEntry {
     kind: Kind,
 }
 
+/// The JSON entry list of a granted directory.
+fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, (i64, String)> {
+    let (rel, path) = sandbox.resolve(raw, Want::Dir)?;
+    let io = |e: io::Error| (NOT_FOUND, format!("listing {raw:?}: {e}"));
+    if !path.is_dir() {
+        return Err((INVALID_PATH, format!("{raw:?} is not a directory")));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&path).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let full = path.join(&name);
+        if sandbox.forbidden.iter().any(|f| full.starts_with(f)) {
+            continue;
+        }
+        let kind = std::fs::metadata(&full)
+            .map(|m| kind(&m))
+            .unwrap_or(Kind::Other);
+        let want = if kind == Kind::Dir {
+            Want::Dir
+        } else {
+            Want::File
+        };
+        if !sandbox.granted(&child, want) {
+            continue;
+        }
+        entries.push(ListEntry { name, kind });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    serde_json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
+}
+
 fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     let sandbox = caller.data().sandbox.clone();
-    let result = sandbox.resolve(raw, Want::Dir).and_then(|(rel, path)| {
-        let io = |e: io::Error| (NOT_FOUND, format!("listing {raw:?}: {e}"));
-        if !path.is_dir() {
-            return Err((INVALID_PATH, format!("{raw:?} is not a directory")));
-        }
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&path).map_err(io)? {
-            let entry = entry.map_err(io)?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            let full = path.join(&name);
-            if sandbox.forbidden.iter().any(|f| full.starts_with(f)) {
-                continue;
-            }
-            let kind = std::fs::metadata(&full)
-                .map(|m| kind(&m))
-                .unwrap_or(Kind::Other);
-            let want = if kind == Kind::Dir {
-                Want::Dir
-            } else {
-                Want::File
-            };
-            if !sandbox.granted(&child, want) {
-                continue;
-            }
-            entries.push(ListEntry { name, kind });
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        serde_json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
-    });
+    let result = list_dir(&sandbox, raw);
     let state = caller.data_mut();
     let answer = match &result {
         Ok(bytes) => Answer::Sha256(sha256(bytes)),
@@ -778,20 +839,22 @@ fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     }
 }
 
+fn stat_path(sandbox: &Sandbox, raw: &str) -> Result<Stat, (i64, String)> {
+    let (rel, path) = sandbox.resolve(raw, Want::Any)?;
+    let meta = std::fs::metadata(&path).map_err(|e| (NOT_FOUND, format!("stat {raw:?}: {e}")))?;
+    let want = if meta.is_dir() { Want::Dir } else { Want::File };
+    if !sandbox.granted(&rel, want) {
+        return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
+    }
+    Ok(Stat {
+        kind: kind(&meta),
+        len: meta.len(),
+    })
+}
+
 fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     let sandbox = caller.data().sandbox.clone();
-    let result = sandbox.resolve(raw, Want::Any).and_then(|(rel, path)| {
-        let meta =
-            std::fs::metadata(&path).map_err(|e| (NOT_FOUND, format!("stat {raw:?}: {e}")))?;
-        let want = if meta.is_dir() { Want::Dir } else { Want::File };
-        if !sandbox.granted(&rel, want) {
-            return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
-        }
-        Ok(Stat {
-            kind: kind(&meta),
-            len: meta.len(),
-        })
-    });
+    let result = stat_path(&sandbox, raw);
     let state = caller.data_mut();
     state.outcome.trace.push(Observation::Stat {
         path: raw.to_owned(),
@@ -809,13 +872,16 @@ fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     }
 }
 
+fn env_var(sandbox: &Sandbox, name: &str) -> Result<String, (i64, String)> {
+    if !sandbox.env.iter().any(|n| n == name) {
+        return Err((DENIED, format!("${name} is not covered by an env grant")));
+    }
+    (sandbox.lookup)(name).ok_or_else(|| (NOT_FOUND, format!("${name} is not set")))
+}
+
 fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
     let sandbox = caller.data().sandbox.clone();
-    let result = if !sandbox.env.iter().any(|n| n == name) {
-        Err((DENIED, format!("${name} is not covered by an env grant")))
-    } else {
-        (sandbox.lookup)(name).ok_or_else(|| (NOT_FOUND, format!("${name} is not set")))
-    };
+    let result = env_var(&sandbox, name);
     let state = caller.data_mut();
     state.outcome.trace.push(Observation::Env {
         name: name.to_owned(),

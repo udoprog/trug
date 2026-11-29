@@ -40,6 +40,8 @@ pub enum Event<'a> {
     Installing { name: &'a str, version: &'a str },
     /// A warning: Sass `@warn` and deprecations, a missing tool, a watch error.
     Warning(&'a str),
+    /// An informational line, such as a module's info log.
+    Info(&'a str),
     /// A Sass `@debug`.
     Debug(&'a str),
     /// A rebuild under watch failed with this error.
