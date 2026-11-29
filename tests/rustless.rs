@@ -1,7 +1,11 @@
 //! A static page without a Rust app, built with the tiny path module; needs no network.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
+
+use common::Serve;
 
 fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests/rustless")
@@ -87,6 +91,38 @@ fn a_page_without_rust_or_modules_is_copied() {
     assert_eq!(
         std::fs::read_to_string(site.join("dist/index.html")).unwrap(),
         html
+    );
+}
+
+#[test]
+fn a_page_without_cargo_toml_compiles_sass_without_packages() {
+    let site = work_dir().join("scss");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head><link data-trug rel=\"scss\" href=\"a.scss\"></head></html>",
+    )
+    .unwrap();
+    std::fs::write(site.join("a.scss"), "@use \"p\";\n.a { b: c }\n").unwrap();
+    std::fs::write(site.join("_p.scss"), ".p { q: r }\n").unwrap();
+    build(&site);
+    let dist = site.join("dist");
+    let sheet = std::fs::read_dir(&dist)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "css"))
+        .unwrap();
+    let css = std::fs::read_to_string(sheet).unwrap();
+    assert!(css.contains(".p") && css.contains(".a"), "{css}");
+
+    std::fs::write(site.join("a.scss"), "@use \"pkg:dep-a\";\n").unwrap();
+    let output = run(&site);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pkg:dep-a: there is no Cargo.toml, so pkg: URLs are unavailable"),
+        "{stderr}"
     );
 }
 
@@ -199,65 +235,15 @@ fn a_module_reads_above_trug_toml_through_root() {
     );
 }
 
-/// `trug serve` on `site`, its stderr read line by line on a thread; killed on drop.
-struct Serve {
-    child: std::process::Child,
-    lines: std::sync::mpsc::Receiver<String>,
-    seen: String,
-}
-
-impl Serve {
-    fn start(site: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_trug"))
-            .current_dir(site)
-            .env("TRUG_CACHE_DIR", site.join("cache"))
-            .env_remove("HELLO_USER")
-            .args(["serve", "--offline", "--port", "0"])
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let (tx, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            child,
-            lines,
-            seen: String::new(),
-        }
-    }
-
-    /// Waits for a stderr line containing `text` and returns it.
-    fn wait_for(&mut self, text: &str) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    self.seen.push_str(&line);
-                    self.seen.push('\n');
-                    if line.contains(text) {
-                        return line;
-                    }
-                }
-                Err(_) => panic!("no {text:?} in:\n{}", self.seen),
-            }
-        }
-    }
-}
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+/// `trug serve` on `site`.
+fn serve(site: &std::path::Path) -> Serve {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(site)
+        .env("TRUG_CACHE_DIR", site.join("cache"))
+        .env_remove("HELLO_USER")
+        .args(["serve", "--offline", "--port", "0"]);
+    Serve::spawn(command)
 }
 
 fn get(addr: &str, path: &str) -> String {
@@ -297,7 +283,7 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
     )
     .unwrap();
 
-    let mut serve = Serve::start(&site);
+    let mut serve = serve(&site);
     serve.wait_for("hello-module");
     serve.wait_for("for a change to rebuild");
     let line = serve.wait_for("Serving");

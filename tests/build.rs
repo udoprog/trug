@@ -165,3 +165,52 @@ fn build_swap_and_failures() {
     assert_ne!(second, first);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Generating bindings"));
 }
+
+// `dep-a` sits beside the app, outside every `[watch]` root; its partials are watched because
+// the styles step read them, and its sources because cargo's `.d` lists them.
+#[test]
+#[ignore]
+fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
+    let root = work_dir().join("serve-inputs");
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(&fixture("dep-a"), &root.join("dep-a"));
+    let app = root.join("app");
+    copy_dir(&fixture("full-app"), &app);
+    let toml = std::fs::read_to_string(app.join("Trug.toml")).unwrap();
+    std::fs::write(
+        app.join("Trug.toml"),
+        format!("{toml}\n[watch]\nwatch = [\"src\"]\n"),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", work_dir().join("target"))
+        .env("TRUG_CACHE_DIR", work_dir().join("cache"))
+        .args(["serve", "--port", "0"]);
+    let mut serve = common::Serve::spawn(command);
+    serve.wait_for("Serving");
+    serve.wait_for("Watching");
+
+    let base = root.join("dep-a/style/_base.scss");
+    let partial = std::fs::read_to_string(&base).unwrap();
+    std::fs::write(&base, format!("{partial}.a-edited {{ color: teal; }}\n")).unwrap();
+    serve.wait_for("Reloaded");
+    let dist = app.join("dist");
+    let sheet = listing(&dist)
+        .into_iter()
+        .find(|n| n.starts_with("main-") && n.ends_with(".css"))
+        .unwrap();
+    let sheet = std::fs::read_to_string(dist.join(sheet)).unwrap();
+    assert!(sheet.contains(".a-edited"), "{sheet}");
+
+    let lib = root.join("dep-a/src/lib.rs");
+    let source = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, format!("{source}\npub fn edited() {{}}\n")).unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("lib.rs"), "{line}");
+    serve.wait_for("Reloaded");
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -407,6 +407,8 @@ impl Term {
 
 /// Files changed under watch are named, up to this many.
 const CHANGED_SHOWN: usize = 3;
+/// Watched paths listed in the serve banner.
+const WATCHING_SHOWN: usize = 8;
 
 /// What `trug serve` shows around builds.
 impl Term {
@@ -419,8 +421,15 @@ impl Term {
         for (mount, backend) in proxies {
             self.status("Proxying", &format!("{mount} -> {backend}"));
         }
-        for (i, path) in watching.iter().enumerate() {
+        for (i, path) in watching.iter().take(WATCHING_SHOWN).enumerate() {
             self.status(if i == 0 { "Watching" } else { "" }, path);
+        }
+        if let Some(more) = watching
+            .len()
+            .checked_sub(WATCHING_SHOWN)
+            .filter(|n| *n > 0)
+        {
+            self.status("", &format!("and {more} more"));
         }
     }
 

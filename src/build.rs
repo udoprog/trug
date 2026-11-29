@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{Config, Hook, Paths, Stage};
 use crate::dist::Staging;
 use crate::html::{self, Directive};
+use crate::inputs::{Inputs, absolute};
 use crate::packages::{Query, StylePackage};
 use crate::report::{Event, Reporter, command_line};
 
@@ -35,6 +36,11 @@ pub enum Error {
     Bindgen(String),
     Css(String),
     Modules(crate::modules::Error),
+    /// The build failed with `error` after reading `inputs`.
+    Failed {
+        error: Box<Error>,
+        inputs: Inputs,
+    },
 }
 
 impl fmt::Display for Error {
@@ -48,23 +54,27 @@ impl fmt::Display for Error {
             | Error::Bindgen(m)
             | Error::Css(m) => m.fmt(f),
             Error::Modules(error) => error.fmt(f),
+            Error::Failed { error, .. } => error.fmt(f),
         }
     }
 }
 
+static NO_INPUTS: Inputs = Inputs::new();
+
 impl Error {
-    /// What `trug serve` should watch for this failure to be fixed: what the modules had
-    /// observed and may read when one of them failed; empty for other failures.
-    pub fn watch(&self) -> &[PathBuf] {
+    /// What the build had read when it failed, the failed step's reads included: what
+    /// `trug serve` should watch for this failure to be fixed.
+    pub fn inputs(&self) -> &Inputs {
         match self {
-            Error::Modules(crate::modules::Error::Failed { watch, .. }) => watch,
-            _ => &[],
+            Error::Failed { inputs, .. } => inputs,
+            _ => &NO_INPUTS,
         }
     }
 
     /// The error with what the terminal already showed of cargo, without ANSI codes: for a page.
     pub fn detail(&self) -> String {
         match self {
+            Error::Failed { error, .. } => error.detail(),
             Error::Cargo { message, output } if !output.is_empty() => {
                 format!("{message}\n\n{}", strip_ansi(output).trim_end())
             }
@@ -128,9 +138,8 @@ pub struct Report {
     pub wasm_unoptimized: Option<u64>,
     /// Each `[[module]]` entry's run, in order.
     pub modules: Vec<crate::modules::step::ModuleRun>,
-    /// Paths the modules observed or could read through their grants and the sources of
-    /// `rel="copy-file"` links, for `trug serve` to watch.
-    pub watch: Vec<PathBuf>,
+    /// What the build's steps read, for `trug serve` to watch.
+    pub inputs: Inputs,
     /// The `cargo metadata` the build ran, if it was a Rust app.
     pub metadata: Option<Metadata>,
 }
@@ -204,6 +213,26 @@ impl Timer<'_> {
 }
 
 pub fn build(request: &BuildRequest) -> Result<Report, Error> {
+    let mut inputs = Inputs::new();
+    match run(request, &mut inputs) {
+        Ok(mut report) => {
+            report.inputs = inputs;
+            Ok(report)
+        }
+        Err(error) => {
+            if let Error::Modules(crate::modules::Error::Failed { watch, .. }) = &error {
+                inputs.trees.extend(watch.iter().cloned());
+            }
+            Err(Error::Failed {
+                error: Box::new(error),
+                inputs,
+            })
+        }
+    }
+}
+
+/// Builds, adding to `inputs` what each step reads as it goes.
+fn run(request: &BuildRequest, inputs: &mut Inputs) -> Result<Report, Error> {
     let paths = request.config.paths(&request.root);
     let mut report = Report {
         dist: paths.dist.clone(),
@@ -221,7 +250,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
     let public_url = public_url_of(request, base.as_ref());
     timer.report.public_url = public_url.clone();
     let plan = Plan::new(&directives, &paths)?;
-    timer.report.watch.extend(plan.copied_files());
+    plan.sources(inputs);
 
     let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
 
@@ -253,21 +282,27 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
                     };
                     if plan.rust_app {
                         let found = metadata.insert(query.metadata().map_err(css)?);
-                        crate::packages::style_packages(found).map_err(css)?
+                        Some(crate::packages::style_packages(found).map_err(css)?)
+                    } else if let Some(manifest) = &request.query.manifest_path {
+                        // No Rust app, but `--manifest-path` names the packages to style with.
+                        let mut query = query.clone();
+                        query.manifest_path = Some(manifest.clone());
+                        Some(query.packages().map_err(css)?)
                     } else {
-                        query.packages().map_err(css)?
+                        None
                     }
                 }
-                None => Vec::new(),
+                None => Some(Vec::new()),
             };
             stage_styles(
                 &plan.styles,
-                &packages,
+                packages.as_deref(),
                 staging.path(),
                 &public_url,
                 !request.release,
                 reporter,
                 &mut files,
+                inputs,
             )
         })?
     };
@@ -287,16 +322,18 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
                 path: path.clone(),
                 size: *size,
             }));
-            timer.report.watch.extend(run.watch.iter().cloned());
+            inputs.trees.extend(run.watch.iter().cloned());
         }
         timer.report.modules = runs;
     }
-    timer.report.watch.sort();
-    timer.report.watch.dedup();
 
     let mut bindgen = None;
     if let Some(metadata) = &metadata {
-        let wasm = timer.step("cargo", true, || cargo_build(&query, request))?;
+        let wasm = timer.step("cargo", true, || {
+            let wasm = cargo_build(&query, request);
+            inputs.extend(cargo_inputs(metadata, wasm.as_ref().ok()));
+            wasm
+        })?;
         let mut built = timer.step("wasm-bindgen", false, || {
             run_bindgen(metadata, &wasm, reporter)
         })?;
@@ -473,12 +510,18 @@ struct Style {
 }
 
 impl Plan {
-    /// The sources of the copy-file links.
-    fn copied_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.statics.iter().filter_map(|(_, item)| match item {
-            Static::CopyFile { from, .. } => Some(from.clone()),
-            _ => None,
-        })
+    /// Adds the sources of the copy-file, copy-dir and icon links.
+    fn sources(&self, inputs: &mut Inputs) {
+        for (_, item) in &self.statics {
+            match item {
+                Static::CopyFile { from, .. } | Static::Icon { from } => {
+                    inputs.files.insert(absolute(from));
+                }
+                Static::CopyDir { from, .. } => {
+                    inputs.trees.insert(absolute(from));
+                }
+            }
+        }
     }
 
     /// Copies the static files into staging; returns the replacement for each icon link.
@@ -708,29 +751,35 @@ impl Plan {
 }
 
 /// Compiles or copies each style into the staging dir under a hashed name; returns the link
-/// replacing each directive, by directive index.
+/// replacing each directive, by directive index. Without `packages` (no Cargo project),
+/// `pkg:` URLs fail.
+// Phase 3 of the pipeline redesign returns the files and inputs as the step's outputs.
+#[allow(clippy::too_many_arguments)]
 fn stage_styles(
     styles: &[Style],
-    packages: &[StylePackage],
+    packages: Option<&[StylePackage]>,
     staging: &Path,
     public_url: &str,
     source_map: bool,
     reporter: &Reporter,
     files: &mut Vec<Output>,
+    inputs: &mut Inputs,
 ) -> Result<HashMap<usize, String>, Error> {
     let mut links = HashMap::new();
     for style in styles {
         let contents = if style.scss {
-            crate::compile(
+            crate::compile_with_inputs(
                 &style.path,
-                packages.to_vec(),
+                packages.map(<[_]>::to_vec),
                 Vec::new(),
                 crate::OutputStyle::Expanded,
                 source_map,
                 reporter,
+                inputs,
             )
             .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?
         } else {
+            inputs.files.insert(absolute(&style.path));
             std::fs::read_to_string(&style.path).map_err(|e| Error::Io(style.path.clone(), e))?
         };
         let stem = style
@@ -882,6 +931,48 @@ fn cargo_build(query: &Query, request: &BuildRequest) -> Result<PathBuf, Error> 
             manifest.display()
         ))
     })
+}
+
+/// What cargo read for `wasm`: the dep-info file beside it, less what is under the target dir and
+/// `$CARGO_HOME`, and every path package with a build script as a tree, since a build script
+/// that prints no `rerun-if-changed` reruns on any change in its package. Without a dep-info
+/// file (cargo failed, or wrote none), every path package as a tree.
+fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> Inputs {
+    let mut inputs = Inputs::new();
+    let target = metadata.target_directory.as_std_path();
+    let cargo_home = cargo_home();
+    let mut dropped = vec![target];
+    dropped.extend(cargo_home.as_deref());
+    let deps = wasm.and_then(|wasm| {
+        crate::depinfo::read(wasm, metadata.workspace_root.as_std_path(), &dropped)
+    });
+    let path_packages = metadata.packages.iter().filter(|p| p.source.is_none());
+    let found = deps.is_some();
+    for path in deps.into_iter().flatten() {
+        let path = crate::inputs::normalize(&path);
+        if path.is_dir() {
+            inputs.trees.insert(path);
+        } else {
+            inputs.files.insert(path);
+        }
+    }
+    for package in path_packages {
+        let build_script = package.targets.iter().any(|t| t.is_custom_build());
+        if (build_script || !found)
+            && let Some(dir) = package.manifest_path.parent()
+        {
+            inputs.trees.insert(dir.as_std_path().to_owned());
+        }
+    }
+    inputs
+}
+
+/// `$CARGO_HOME`, else `~/.cargo`.
+fn cargo_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CARGO_HOME") {
+        return Some(dir.into());
+    }
+    std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo"))
 }
 
 fn cargo_error(message: String) -> Error {
@@ -1450,17 +1541,32 @@ mod tests {
             gate: Default::default(),
         }];
         let mut outputs = Vec::new();
+        let mut inputs = Inputs::new();
         let links = stage_styles(
             &plan.styles,
-            &packages,
+            Some(&packages),
             &staging,
             "/pub/",
             false,
             &Reporter::default(),
             &mut outputs,
+            &mut inputs,
         )
         .unwrap();
         assert_eq!(outputs.len(), 2);
+        // The entry, which the compiler reads itself, every file loaded, and the directories
+        // the URLs were resolved in.
+        let dir = &packages[0].dir;
+        let read = [
+            root.join("main.scss"),
+            root.join("plain.css"),
+            dir.join("_index.scss"),
+            dir.join("_base.scss"),
+            dir.join("_extra.scss"),
+        ];
+        assert_eq!(inputs.files, read.into_iter().collect(), "{inputs:?}");
+        assert_eq!(inputs.dirs, [dir.clone()].into(), "{inputs:?}");
+        assert!(inputs.trees.is_empty());
         let out = render(
             html,
             &directives,

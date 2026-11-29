@@ -149,9 +149,11 @@
 
 pub mod build;
 pub mod config;
+mod depinfo;
 pub mod dist;
 pub mod html;
 pub mod importer;
+pub mod inputs;
 pub mod module;
 pub mod modules;
 pub mod packages;
@@ -169,6 +171,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 
 pub use importer::PackageImporter;
+pub use inputs::Inputs;
 pub use packages::{Query, StylePackage};
 pub use report::{Event, Reporter};
 pub use sasso::OutputStyle;
@@ -252,12 +255,52 @@ pub fn compile(
     source_map: bool,
     reporter: &Reporter,
 ) -> Result<String, Error> {
+    let mut inputs = Inputs::new();
+    compile_with_inputs(
+        entry,
+        Some(packages),
+        load_paths,
+        style,
+        source_map,
+        reporter,
+        &mut inputs,
+    )
+}
+
+/// [`compile`], adding to `inputs` what the compile read, the entry included, and the
+/// directories it resolved URLs in. A failed compile still adds what it read before failing.
+/// `packages` is `None` without a Cargo project, where `pkg:` URLs fail.
+pub fn compile_with_inputs(
+    entry: &Path,
+    packages: Option<Vec<StylePackage>>,
+    load_paths: Vec<PathBuf>,
+    style: OutputStyle,
+    source_map: bool,
+    reporter: &Reporter,
+    inputs: &mut Inputs,
+) -> Result<String, Error> {
     let entry = std::path::absolute(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
-    let source = std::fs::read_to_string(&entry).map_err(|e| Error::Io(entry.clone(), e))?;
-    let importer = PackageImporter::new(packages, load_paths);
+    inputs.files.insert(inputs::normalize(&entry));
+    let importer = match packages {
+        Some(packages) => PackageImporter::new(packages, load_paths),
+        None => PackageImporter::without_cargo(load_paths),
+    };
+    let result = compile_entry(&entry, &importer, style, source_map, reporter);
+    inputs.extend(importer.inputs());
+    result
+}
+
+fn compile_entry(
+    entry: &Path,
+    importer: &PackageImporter,
+    style: OutputStyle,
+    source_map: bool,
+    reporter: &Reporter,
+) -> Result<String, Error> {
+    let source = std::fs::read_to_string(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
     let url = entry.to_string_lossy();
     let options = sasso::Options::new()
-        .with_importer(&importer)
+        .with_importer(importer)
         .with_url(&url)
         .with_style(style)
         .with_warn_handler(warn_handler(reporter.clone()));

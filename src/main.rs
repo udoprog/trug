@@ -282,14 +282,14 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             let (public_url, observed, metadata, failed) = match trug::build::build(&request) {
                 Ok(report) => {
                     term.finished(&report, release, start.elapsed(), true);
-                    (report.public_url, report.watch, report.metadata, None)
+                    (report.public_url, report.inputs, report.metadata, None)
                 }
                 Err(error) if !no_watch => {
                     term.first_build_failed(&error.to_string());
                     let public_url = trug::build::public_url(&request);
                     (
                         public_url,
-                        error.watch().to_vec(),
+                        error.inputs().clone(),
                         None,
                         Some(error.detail()),
                     )
@@ -338,7 +338,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                     .map(|p| shown_path(&root, p))
                     .collect::<Vec<_>>()
             });
-            // The app's own paths first, then the crates' style dirs.
+            // The app's own paths first, then those outside it.
             watching.sort_by_key(|p| std::path::Path::new(p).is_absolute());
             tokio::runtime::Runtime::new()?.block_on(async {
                 let listeners = trug::serve::bind(&addresses, port).await?;
@@ -480,7 +480,7 @@ fn shown_path(root: &std::path::Path, path: &std::path::Path) -> String {
 fn start_watch(
     request: trug::build::BuildRequest,
     ignore: Vec<String>,
-    observed: &[PathBuf],
+    observed: &trug::Inputs,
     metadata: Option<cargo_metadata::Metadata>,
     site: trug::serve::Site,
     term: Arc<Term>,
@@ -497,16 +497,8 @@ fn start_watch(
     };
     let mut ignored = vec![paths.dist.clone(), root.join("target"), root.join(".git")];
     // The first build's metadata, or our own when it failed or had no Rust app.
-    let metadata = metadata.map_or_else(|| request.query.metadata(), Ok);
-    match metadata.and_then(|metadata| {
-        let target = metadata.target_directory.clone().into_std_path_buf();
-        trug::packages::style_packages(&metadata).map(|packages| (packages, target))
-    }) {
-        Ok((packages, target)) => {
-            watch.extend(packages.into_iter().map(|p| p.dir));
-            ignored.push(target);
-        }
-        Err(error) => term.warning(&format!("not watching package styles: {error}")),
+    if let Ok(metadata) = metadata.map_or_else(|| request.query.metadata(), Ok) {
+        ignored.push(metadata.target_directory.into_std_path_buf());
     }
     watch.retain(|path| path.exists());
     watch.sort();
@@ -538,11 +530,11 @@ fn start_watch(
                 match trug::build::build(&request) {
                     Ok(report) => {
                         term.finished(&report, request.release, start.elapsed(), false);
-                        handle.add(&report.watch);
+                        handle.add_inputs(&report.inputs);
                         Ok(())
                     }
                     Err(error) => {
-                        handle.add(error.watch());
+                        handle.add_inputs(error.inputs());
                         site.notify_error(&error.detail());
                         Err(error)
                     }
@@ -551,11 +543,12 @@ fn start_watch(
         },
         move || term.reloaded(site.notify_reload()),
     )?;
-    // Trug.lock pins the modules; the rest is what they may read or observed.
+    // Trug.lock pins the modules, which may read what they are granted; the rest is what the
+    // first build's steps read.
     let mut extra = vec![root.join(trug::modules::LOCK_FILE)];
     extra.extend(granted);
-    extra.extend(observed.iter().cloned());
     watch.extend(handle.add(&extra));
+    watch.extend(handle.add_inputs(observed));
     Ok((watcher, watch))
 }
 

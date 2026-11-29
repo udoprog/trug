@@ -42,16 +42,26 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 ## Watching and rebuilding
 
 - **What is watched:** each `[watch] watch` path (the project root by
-  default), the style directories of crates that ship Sass, `Trug.lock`, the
-  sources of `copy-file` directives, and for each module the files it read and
-  the leading literal path of each `read` grant (`docs` for `docs/**/*.md`),
-  under its `root`. Grants are watched from the start, even outside the
-  `[watch]` paths and before the module has run, and what a module read is
-  watched after a failed run too. A module that fails on the first build
-  therefore rebuilds once you fix its input. Files are watched through their
-  directory, so editors that replace a file are seen. A path that does not
-  exist yet is watched through its nearest existing directory, so creating it
-  rebuilds.
+  default), `Trug.lock`, and what each build step read:
+  - styles: each stylesheet, every file it loaded, `pkg:` ones included, and
+    the directories its URLs were resolved in, so a new file that would
+    change what a URL resolves to rebuilds;
+  - cargo: what its `.d` file lists for the app's wasm (the sources of path
+    packages, `include_str!` files and build scripts' `rerun-if-changed`
+    paths), less what is under the target directory and `$CARGO_HOME`, and
+    the whole directory of every path package with a build script;
+  - the sources of `copy-file`, `copy-dir` and `icon` directives;
+  - for each module, the files it read and the leading literal path of each
+    `read` grant (`docs` for `docs/**/*.md`), under its `root`.
+
+  These are watched even outside the `[watch]` paths. A failed build still
+  watches what it read before failing: the files a stylesheet loaded before
+  its error, what a failed module read, and every path package's directory
+  when cargo fails. Grants are watched from the start, before the module has
+  run, so a module that fails on the first build rebuilds once you fix its
+  input. Files are watched through their directory, so editors that replace
+  a file are seen. A path that does not exist yet is watched through its
+  nearest existing directory, so creating it rebuilds.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
   in the project root, the app's cargo target directory, and paths matching
   `[watch] ignore` or `--ignore`.

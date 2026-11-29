@@ -260,3 +260,49 @@ fn warnings_go_to_the_reporter() {
     assert!(events[0].starts_with("warning ") && events[0].contains("careful"));
     assert!(events[1].starts_with("debug ") && events[1].contains("look"));
 }
+
+#[test]
+fn a_failed_build_reports_the_styles_it_read_before_the_error() {
+    let dir = std::env::temp_dir().join(format!("trug-test-{}-failed-inputs", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = fixture("app").join("Cargo.toml");
+    std::fs::write(
+        dir.join("index.html"),
+        format!(
+            "<head><link data-trug rel=\"rust\" href={manifest:?}>\
+             <link data-trug rel=\"scss\" href=\"app.scss\"></head>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.scss"),
+        "@use \"pkg:dep-a/helper\";\n@use \"local\";\n",
+    )
+    .unwrap();
+    let request = trug::build::BuildRequest {
+        config: trug::config::Config::default(),
+        root: dir.clone(),
+        query: query("app"),
+        release: false,
+        jobs: None,
+        public_url: None,
+        quiet: true,
+        color: false,
+        reporter: trug::Reporter::default(),
+    };
+    let error = trug::build::build(&request).unwrap_err();
+    assert!(error.to_string().contains("local"), "{error}");
+    let inputs = error.inputs();
+    let style = fixture("dep-a/style");
+    for read in [
+        dir.join("app.scss"),
+        style.join("_helper.scss"),
+        style.join("sub/_inner.scss"),
+    ] {
+        assert!(inputs.files.contains(&read), "{read:?} in {inputs:?}");
+    }
+    // Creating `local.scss` beside the entry would fix it.
+    assert!(inputs.dirs.contains(&dir), "{inputs:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

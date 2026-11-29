@@ -57,7 +57,9 @@ Compiles a Sass stylesheet with [`pkg:` URLs](sass.md) and the app's cargo
 flags. Dev builds embed a source map with the sources in it; `--release` builds
 have none. The output style is expanded in both. Written as
 `<stem>-<hash>.css` and linked as `<link rel="stylesheet" href="...">`; the
-directive's other attributes are not carried over.
+directive's other attributes are not carried over. A page without a Rust app
+compiles plain Sass; `pkg:` URLs there need `--manifest-path` to name the
+crates.
 
 ## css
 

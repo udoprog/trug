@@ -13,6 +13,7 @@ use std::time::Duration;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use crate::inputs::Inputs;
 use crate::report::{Event, Reporter};
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -196,6 +197,8 @@ struct Watched {
     dirs: Vec<PathBuf>,
     /// Files watched through their directory, which is watched non-recursively.
     files: Vec<PathBuf>,
+    /// Directories watched non-recursively, for their entries.
+    listed: Vec<PathBuf>,
     /// Paths that do not exist yet, with the nearest existing ancestor they are watched
     /// through, non-recursively; added properly once they appear.
     missing: Vec<(PathBuf, PathBuf)>,
@@ -206,13 +209,26 @@ impl WatchHandle {
     /// editors that replace it are seen, and a missing path through its nearest existing
     /// ancestor so its creation is seen. Returns the paths that were added.
     pub fn add(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        self.add_all(paths.iter().map(|path| (path, true)))
+    }
+
+    /// Watches what `inputs` names as [`WatchHandle::add`] does, except that a listed
+    /// directory is watched for its own entries only.
+    pub fn add_inputs(&self, inputs: &Inputs) -> Vec<PathBuf> {
+        let deep = inputs.files.iter().chain(&inputs.trees).map(|p| (p, true));
+        self.add_all(deep.chain(inputs.dirs.iter().map(|p| (p, false))))
+    }
+
+    /// Each path with whether a directory is watched recursively.
+    fn add_all<'a>(&self, paths: impl Iterator<Item = (&'a PathBuf, bool)>) -> Vec<PathBuf> {
         let Ok(mut watched) = self.0.lock() else {
             return Vec::new();
         };
         let mut added = Vec::new();
-        for path in paths {
+        for (path, recursive) in paths {
             let covered = watched.dirs.iter().any(|d| path.starts_with(d))
-                || watched.files.iter().any(|f| f == path);
+                || watched.files.iter().any(|f| f == path)
+                || (!recursive && watched.listed.iter().any(|d| d == path));
             if covered {
                 continue;
             }
@@ -242,7 +258,12 @@ impl WatchHandle {
             }
             watched.missing.retain(|(m, _)| m != path);
             let (target, mode) = if path.is_dir() {
-                (path.as_path(), RecursiveMode::Recursive)
+                let mode = if recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                (path.as_path(), mode)
             } else {
                 match path.parent() {
                     Some(parent) => (parent, RecursiveMode::NonRecursive),
@@ -256,8 +277,10 @@ impl WatchHandle {
             if !ok {
                 continue;
             }
-            if path.is_dir() {
+            if path.is_dir() && recursive {
                 watched.dirs.push(path.clone());
+            } else if path.is_dir() {
+                watched.listed.push(path.clone());
             } else {
                 watched.files.push(path.clone());
             }
