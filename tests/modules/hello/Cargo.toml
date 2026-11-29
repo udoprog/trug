@@ -1,0 +1,16 @@
+[package]
+name = "hello-module"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+trug-module = { path = "../../../crates/trug-module" }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"

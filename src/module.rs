@@ -1,0 +1,956 @@
+//! Runs build modules: core wasm modules that see the project only through
+//! the `trug` runtime context, which checks every call against the module's
+//! grants and records what it observed. See `docs/wasm-modules.md` §3.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wasmtime::{
+    Caller, Config, Engine, ExternType, FuncType, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Trap, ValType,
+};
+
+/// The host ABI version.
+pub const ABI: i32 = 1;
+
+const DENIED: i64 = -1;
+const NOT_FOUND: i64 = -2;
+const INVALID_PATH: i64 = -3;
+const QUOTA: i64 = -4;
+
+const MEMORY: usize = 256 * 1024 * 1024;
+const QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The context imports, with their signatures as `params->results` (`i` i32, `I` i64).
+const IMPORTS: &[(&str, &str)] = &[
+    ("read", "ii->I"),
+    ("list", "ii->I"),
+    ("stat", "ii->I"),
+    ("env", "ii->I"),
+    ("write", "iiii->i"),
+    ("log", "iii->"),
+    ("fail", "ii->"),
+    ("last_error", "->I"),
+];
+
+const EXPORTS: &[(&str, &str)] = &[
+    ("trug_abi", "->i"),
+    ("trug_alloc", "i->i"),
+    ("trug_run", "ii->i"),
+];
+
+#[derive(Debug)]
+pub enum Error {
+    Engine(String),
+    Io(PathBuf, io::Error),
+    Grant(String),
+    /// The module could not be loaded or does not have the shape trug runs.
+    Load {
+        module: String,
+        message: String,
+    },
+    /// The run trapped, ran out of fuel or memory, or broke a context rule.
+    Trap {
+        module: String,
+        message: String,
+    },
+    /// `trug_run` returned non-zero, with the message from `fail`.
+    Failed {
+        module: String,
+        message: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Engine(message) => write!(f, "wasm engine: {message}"),
+            Error::Io(path, error) => write!(f, "{}: {error}", path.display()),
+            Error::Grant(message) => f.write_str(message),
+            Error::Load { module, message } => write!(f, "module {module}: {message}"),
+            Error::Trap { module, message } => write!(f, "module {module} trapped: {message}"),
+            Error::Failed { module, message } => write!(f, "module {module} failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Per-run limits; quotas are on the context, not on wasm itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub fuel: u64,
+    pub memory: usize,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub write_files: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            fuel: 20_000_000_000,
+            memory: MEMORY,
+            read_bytes: QUOTA_BYTES,
+            write_bytes: QUOTA_BYTES,
+            write_files: 1000,
+        }
+    }
+}
+
+/// What a module may observe: read globs relative to the root and environment variable names.
+#[derive(Debug, Clone, Default)]
+pub struct Grants {
+    pub read: Vec<String>,
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    File,
+    Dir,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stat {
+    pub kind: Kind,
+    pub len: u64,
+}
+
+/// The answer a context call got, as the output cache replays it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    Sha256(String),
+    Stat(Stat),
+    Error(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "call", rename_all = "lowercase")]
+pub enum Observation {
+    Read { path: String, answer: Answer },
+    List { path: String, answer: Answer },
+    Stat { path: String, answer: Answer },
+    Env { name: String, answer: Answer },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+}
+
+/// Everything a successful run produced.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub trace: Vec<Observation>,
+    pub logs: Vec<(Level, String)>,
+    /// Paths and variable names that were denied, in call order, for the build report.
+    pub denied: Vec<String>,
+}
+
+type EnvLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+struct ReadGrant {
+    /// The literal leading components, `/`-joined.
+    prefix: String,
+    depth: usize,
+    wild: bool,
+    recursive: bool,
+}
+
+/// The project a module runs against: its root, grants, forbidden paths and limits.
+pub struct Sandbox {
+    root: PathBuf,
+    read: GlobSet,
+    grants: Vec<ReadGrant>,
+    env: Vec<String>,
+    forbidden: Vec<PathBuf>,
+    limits: Limits,
+    lookup: Box<EnvLookup>,
+}
+
+impl Sandbox {
+    /// `root` is the directory of `Trug.toml`; its `Trug.lock` is never readable.
+    pub fn new(root: &Path, grants: &Grants) -> Result<Self, Error> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| Error::Io(root.to_owned(), e))?;
+        let mut set = GlobSetBuilder::new();
+        let mut read = Vec::new();
+        for pattern in &grants.read {
+            if parse_path(pattern).is_none() {
+                return Err(Error::Grant(format!(
+                    "read grant {pattern:?} must be a relative `/`-separated glob without `..`"
+                )));
+            }
+            let glob = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| Error::Grant(format!("read grant {pattern:?}: {e}")))?;
+            set.add(glob);
+            read.push(read_grant(pattern));
+        }
+        let set = set
+            .build()
+            .map_err(|e| Error::Grant(format!("read grants: {e}")))?;
+        let mut sandbox = Self {
+            forbidden: Vec::new(),
+            root,
+            read: set,
+            grants: read,
+            env: grants.env.clone(),
+            limits: Limits::default(),
+            lookup: Box::new(|name| std::env::var(name).ok()),
+        };
+        let lock = sandbox.root.join("Trug.lock");
+        sandbox.forbid(&lock);
+        Ok(sandbox)
+    }
+
+    /// Makes `path` and everything under it unreadable, whatever the grants say.
+    pub fn forbid(&mut self, path: &Path) {
+        let path = path
+            .canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_owned());
+        self.forbidden.push(path);
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Replaces how granted environment variables are looked up (the process environment).
+    pub fn with_env_lookup(
+        mut self,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.lookup = Box::new(lookup);
+        self
+    }
+
+    fn file_granted(&self, rel: &str) -> bool {
+        !rel.is_empty() && self.read.is_match(rel)
+    }
+
+    /// A directory is granted when some read grant could match a path under it.
+    fn dir_granted(&self, rel: &str) -> bool {
+        if rel.is_empty() {
+            return !self.grants.is_empty();
+        }
+        let depth = rel.split('/').count();
+        self.grants.iter().any(|g| {
+            let ancestor = g
+                .prefix
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/') || (rest.is_empty() && g.wild));
+            let under = g.wild
+                && (g.prefix.is_empty()
+                    || rel
+                        .strip_prefix(g.prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+                && (g.recursive || depth < g.depth);
+            ancestor || under
+        })
+    }
+
+    fn granted(&self, rel: &str, want: Want) -> bool {
+        match want {
+            Want::File => self.file_granted(rel),
+            Want::Dir => self.dir_granted(rel),
+            Want::Any => self.file_granted(rel) || self.dir_granted(rel),
+        }
+    }
+
+    /// Resolves a guest path for a read-like call, or the error code and message.
+    fn resolve(&self, raw: &str, want: Want) -> Result<(String, PathBuf), (i64, String)> {
+        let Some(rel) = parse_path(raw) else {
+            return Err((
+                INVALID_PATH,
+                format!("invalid path {raw:?}: must be relative and `/`-separated, without `..`"),
+            ));
+        };
+        let denied = || (DENIED, format!("{raw:?} is not covered by a read grant"));
+        if !self.granted(&rel, want) {
+            return Err(denied());
+        }
+        let path = self.root.join(&rel);
+        let canonical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err((NOT_FOUND, format!("{raw:?} does not exist")));
+            }
+            Err(e) => return Err((NOT_FOUND, format!("{raw:?}: {e}"))),
+        };
+        let Ok(inside) = canonical.strip_prefix(&self.root) else {
+            return Err((DENIED, format!("{raw:?} leads outside the project root")));
+        };
+        if self.forbidden.iter().any(|f| canonical.starts_with(f)) {
+            return Err((DENIED, format!("{raw:?} is never readable by modules")));
+        }
+        let Some(inside) = relative_string(inside) else {
+            return Err((
+                INVALID_PATH,
+                format!("{raw:?} resolves to a non-UTF-8 path"),
+            ));
+        };
+        if inside != rel && !self.granted(&inside, want) {
+            return Err((
+                DENIED,
+                format!("{raw:?} links to {inside:?}, which no read grant covers"),
+            ));
+        }
+        Ok((rel, canonical))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Want {
+    File,
+    Dir,
+    Any,
+}
+
+fn read_grant(pattern: &str) -> ReadGrant {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let literal = parts
+        .iter()
+        .take_while(|p| !p.contains(['*', '?', '[', '{', '\\']))
+        .copied()
+        .collect::<Vec<_>>();
+    ReadGrant {
+        wild: literal.len() < parts.len(),
+        prefix: literal.join("/"),
+        depth: parts.len(),
+        recursive: parts.contains(&"**"),
+    }
+}
+
+/// A guest path as a normalized relative path, `""` for the root.
+fn parse_path(path: &str) -> Option<String> {
+    if path.is_empty() || path == "." {
+        return Some(String::new());
+    }
+    if path.starts_with('/') || path.contains(['\\', '\0', ':']) {
+        return None;
+    }
+    if path
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn relative_string(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        parts.push(component.as_os_str().to_str()?);
+    }
+    Some(parts.join("/"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// A compiled module that passed the shape checks.
+pub struct Loaded {
+    name: String,
+    module: Module,
+    sha256: String,
+}
+
+impl Loaded {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The sha256 of the wasm, hex.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+/// The wasm engine and the `trug` context linker, shared by every run.
+pub struct Runtime {
+    engine: Engine,
+    linker: Linker<State>,
+    cache: Option<PathBuf>,
+}
+
+impl Runtime {
+    /// Compiled code is cached in `cache` (`$TRUG_CACHE_DIR/modules/compiled`) when given.
+    pub fn new(cache: Option<PathBuf>) -> Result<Self, Error> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|e| Error::Engine(e.to_string()))?;
+        let linker = linker(&engine).map_err(|e| Error::Engine(e.to_string()))?;
+        Ok(Self {
+            engine,
+            linker,
+            cache,
+        })
+    }
+
+    /// Compiles `wasm` (or takes it from the cache) and checks its shape.
+    pub fn load(&self, name: &str, wasm: &[u8]) -> Result<Loaded, Error> {
+        let load = |message: String| Error::Load {
+            module: name.to_owned(),
+            message,
+        };
+        match wasm.get(..8) {
+            Some(b"\0asm\x01\0\0\0") => {}
+            Some([0, b'a', b's', b'm', ..]) => {
+                return Err(load(
+                    "is a wasm component; trug runs core modules only".into(),
+                ));
+            }
+            _ => return Err(load("is not a wasm module".into())),
+        }
+        let sha256 = sha256(wasm);
+        let module = match self.cached(&sha256) {
+            Some(module) => module,
+            None => {
+                let module = Module::new(&self.engine, wasm).map_err(|e| load(format!("{e:#}")))?;
+                self.store_cached(&sha256, &module);
+                module
+            }
+        };
+        check_shape(&module).map_err(load)?;
+        Ok(Loaded {
+            name: name.to_owned(),
+            module,
+            sha256,
+        })
+    }
+
+    fn cache_path(&self, sha256: &str) -> Option<PathBuf> {
+        Some(self.cache.as_ref()?.join(format!("{sha256}.cwasm")))
+    }
+
+    fn cached(&self, sha256: &str) -> Option<Module> {
+        let path = self.cache_path(sha256)?;
+        if !path.is_file() {
+            return None;
+        }
+        // SAFETY: the file is one `store_cached` wrote with `Module::serialize`
+        // into trug's own cache; wasmtime rejects one from another engine or version.
+        unsafe { Module::deserialize_file(&self.engine, &path) }.ok()
+    }
+
+    /// Best effort: a cache that cannot be written only costs a recompile.
+    fn store_cached(&self, sha256: &str, module: &Module) {
+        let (Some(path), Ok(bytes)) = (self.cache_path(sha256), module.serialize()) else {
+            return;
+        };
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!("{sha256}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Runs the module with `input` (the input JSON) against `sandbox`.
+    pub fn run(
+        &self,
+        loaded: &Loaded,
+        sandbox: &Arc<Sandbox>,
+        input: &[u8],
+    ) -> Result<Outcome, Error> {
+        let limits = sandbox.limits;
+        let state = State {
+            sandbox: sandbox.clone(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(limits.memory)
+                .instances(1)
+                .trap_on_grow_failure(true)
+                .build(),
+            outcome: Outcome::default(),
+            read_bytes: 0,
+            write_bytes: 0,
+            last_error: None,
+            failure: None,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|state| &mut state.limits);
+        let trap = |e: wasmtime::Error| Error::Trap {
+            module: loaded.name.clone(),
+            message: trap_message(&e),
+        };
+        store.set_fuel(limits.fuel).map_err(trap)?;
+        let instance = self
+            .linker
+            .instantiate(&mut store, &loaded.module)
+            .map_err(trap)?;
+        let abi = instance
+            .get_typed_func::<(), i32>(&mut store, "trug_abi")
+            .and_then(|f| f.call(&mut store, ()))
+            .map_err(trap)?;
+        if abi != ABI {
+            return Err(Error::Load {
+                module: loaded.name.clone(),
+                message: format!("speaks module ABI {abi}, but this trug speaks ABI {ABI}"),
+            });
+        }
+        let len = i32::try_from(input.len()).map_err(|_| Error::Trap {
+            module: loaded.name.clone(),
+            message: "input too large".into(),
+        })?;
+        let ptr = instance
+            .get_typed_func::<i32, i32>(&mut store, "trug_alloc")
+            .and_then(|f| f.call(&mut store, len))
+            .map_err(trap)?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| wasmtime::Error::msg("no memory export"))
+            .map_err(trap)?;
+        memory
+            .write(&mut store, ptr as u32 as usize, input)
+            .map_err(|e| trap(e.into()))?;
+        let code = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "trug_run")
+            .and_then(|f| f.call(&mut store, (ptr, len)))
+            .map_err(trap)?;
+        let state = store.into_data();
+        if code != 0 {
+            return Err(Error::Failed {
+                module: loaded.name.clone(),
+                message: state
+                    .failure
+                    .unwrap_or_else(|| format!("returned {code} without a message")),
+            });
+        }
+        Ok(state.outcome)
+    }
+}
+
+fn trap_message(error: &wasmtime::Error) -> String {
+    match error.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => "out of fuel: the run took too long".into(),
+        _ => format!("{error:#}"),
+    }
+}
+
+fn signature(ty: &FuncType) -> String {
+    let letter = |t: ValType| match t {
+        ValType::I32 => 'i',
+        ValType::I64 => 'I',
+        _ => '?',
+    };
+    let mut out: String = ty.params().map(letter).collect();
+    out.push_str("->");
+    out.extend(ty.results().map(letter));
+    out
+}
+
+fn check_shape(module: &Module) -> Result<(), String> {
+    for import in module.imports() {
+        let name = format!("{}::{}", import.module(), import.name());
+        let known = IMPORTS
+            .iter()
+            .find(|(n, _)| import.module() == "trug" && *n == import.name());
+        let Some((_, want)) = known else {
+            return Err(format!("imports unknown function `{name}`"));
+        };
+        match import.ty() {
+            ExternType::Func(ty) if signature(&ty) == *want => {}
+            _ => return Err(format!("imports `{name}` with the wrong type")),
+        }
+    }
+    match module.get_export("memory") {
+        Some(ExternType::Memory(_)) => {}
+        _ => return Err("does not export `memory`".into()),
+    }
+    for (name, want) in EXPORTS {
+        match module.get_export(name) {
+            Some(ExternType::Func(ty)) if signature(&ty) == *want => {}
+            Some(_) => return Err(format!("exports `{name}` with the wrong type")),
+            None => return Err(format!("does not export `{name}`")),
+        }
+    }
+    Ok(())
+}
+
+struct State {
+    sandbox: Arc<Sandbox>,
+    limits: StoreLimits,
+    outcome: Outcome,
+    read_bytes: u64,
+    write_bytes: u64,
+    last_error: Option<String>,
+    failure: Option<String>,
+}
+
+impl State {
+    fn error(&mut self, code: i64, message: String) -> i64 {
+        if code == DENIED {
+            self.outcome.denied.push(message.clone());
+        }
+        self.last_error = Some(message);
+        code
+    }
+}
+
+fn memory(caller: &mut Caller<'_, State>) -> wasmtime::Result<Memory> {
+    caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("no memory export"))
+}
+
+fn guest_bytes(caller: &mut Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<Vec<u8>> {
+    let memory = memory(caller)?;
+    let start = ptr as u32 as usize;
+    let end = start
+        .checked_add(len as u32 as usize)
+        .ok_or_else(|| wasmtime::Error::msg("guest buffer out of bounds"))?;
+    memory
+        .data(&*caller)
+        .get(start..end)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| wasmtime::Error::msg("guest buffer out of bounds"))
+}
+
+fn guest_str(caller: &mut Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<String> {
+    let bytes = guest_bytes(caller, ptr, len)?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into()))
+}
+
+/// Copies `data` into a buffer from `trug_alloc` and returns `ptr << 32 | len`.
+fn give(caller: &mut Caller<'_, State>, data: &[u8]) -> wasmtime::Result<i64> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let Ok(len) = i32::try_from(data.len()) else {
+        let state = caller.data_mut();
+        return Ok(state.error(QUOTA, "reply too large".into()));
+    };
+    let alloc = caller
+        .get_export("trug_alloc")
+        .and_then(|e| e.into_func())
+        .ok_or_else(|| wasmtime::Error::msg("no trug_alloc export"))?
+        .typed::<i32, i32>(&*caller)?;
+    let ptr = alloc.call(&mut *caller, len)?;
+    if ptr < 0 {
+        return Err(wasmtime::Error::msg(
+            "trug_alloc returned a pointer above 2 GiB",
+        ));
+    }
+    memory(caller)?.write(&mut *caller, ptr as usize, data)?;
+    Ok((i64::from(ptr) << 32) | i64::from(len))
+}
+
+fn kind(meta: &std::fs::Metadata) -> Kind {
+    if meta.is_file() {
+        Kind::File
+    } else if meta.is_dir() {
+        Kind::Dir
+    } else {
+        Kind::Other
+    }
+}
+
+fn read(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
+    let sandbox = caller.data().sandbox.clone();
+    let result = sandbox.resolve(raw, Want::File).and_then(|(_, path)| {
+        let state = caller.data();
+        let left = sandbox.limits.read_bytes.saturating_sub(state.read_bytes);
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len > left {
+            return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|e| (NOT_FOUND, format!("reading {raw:?}: {e}")))?;
+        let len = bytes.len() as u64;
+        if len > left {
+            return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+        }
+        Ok(bytes)
+    });
+    let state = caller.data_mut();
+    match result {
+        Ok(bytes) => {
+            state.read_bytes = state.read_bytes.saturating_add(bytes.len() as u64);
+            state.outcome.trace.push(Observation::Read {
+                path: raw.to_owned(),
+                answer: Answer::Sha256(sha256(&bytes)),
+            });
+            give(caller, &bytes)
+        }
+        Err((code, message)) => {
+            state.outcome.trace.push(Observation::Read {
+                path: raw.to_owned(),
+                answer: Answer::Error(code),
+            });
+            Ok(state.error(code, message))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListEntry {
+    name: String,
+    kind: Kind,
+}
+
+fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
+    let sandbox = caller.data().sandbox.clone();
+    let result = sandbox.resolve(raw, Want::Dir).and_then(|(rel, path)| {
+        let io = |e: io::Error| (NOT_FOUND, format!("listing {raw:?}: {e}"));
+        if !path.is_dir() {
+            return Err((INVALID_PATH, format!("{raw:?} is not a directory")));
+        }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&path).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let child = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let full = path.join(&name);
+            if sandbox.forbidden.iter().any(|f| full.starts_with(f)) {
+                continue;
+            }
+            let kind = std::fs::metadata(&full)
+                .map(|m| kind(&m))
+                .unwrap_or(Kind::Other);
+            let want = if kind == Kind::Dir {
+                Want::Dir
+            } else {
+                Want::File
+            };
+            if !sandbox.granted(&child, want) {
+                continue;
+            }
+            entries.push(ListEntry { name, kind });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        serde_json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
+    });
+    let state = caller.data_mut();
+    let answer = match &result {
+        Ok(bytes) => Answer::Sha256(sha256(bytes)),
+        Err((code, _)) => Answer::Error(*code),
+    };
+    state.outcome.trace.push(Observation::List {
+        path: raw.to_owned(),
+        answer,
+    });
+    match result {
+        Ok(bytes) => give(caller, &bytes),
+        Err((code, message)) => Ok(state.error(code, message)),
+    }
+}
+
+fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
+    let sandbox = caller.data().sandbox.clone();
+    let result = sandbox.resolve(raw, Want::Any).and_then(|(rel, path)| {
+        let meta =
+            std::fs::metadata(&path).map_err(|e| (NOT_FOUND, format!("stat {raw:?}: {e}")))?;
+        let want = if meta.is_dir() { Want::Dir } else { Want::File };
+        if !sandbox.granted(&rel, want) {
+            return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
+        }
+        Ok(Stat {
+            kind: kind(&meta),
+            len: meta.len(),
+        })
+    });
+    let state = caller.data_mut();
+    state.outcome.trace.push(Observation::Stat {
+        path: raw.to_owned(),
+        answer: match &result {
+            Ok(stat) => Answer::Stat(*stat),
+            Err((code, _)) => Answer::Error(*code),
+        },
+    });
+    match result {
+        Ok(stat) => {
+            let bytes = serde_json::to_vec(&stat)?;
+            give(caller, &bytes)
+        }
+        Err((code, message)) => Ok(state.error(code, message)),
+    }
+}
+
+fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
+    let sandbox = caller.data().sandbox.clone();
+    let result = if !sandbox.env.iter().any(|n| n == name) {
+        Err((DENIED, format!("${name} is not covered by an env grant")))
+    } else {
+        (sandbox.lookup)(name).ok_or_else(|| (NOT_FOUND, format!("${name} is not set")))
+    };
+    let state = caller.data_mut();
+    state.outcome.trace.push(Observation::Env {
+        name: name.to_owned(),
+        answer: match &result {
+            Ok(value) => Answer::Sha256(sha256(value.as_bytes())),
+            Err((code, _)) => Answer::Error(*code),
+        },
+    });
+    match result {
+        Ok(value) => give(caller, value.as_bytes()),
+        Err((code, message)) => Ok(state.error(code, message)),
+    }
+}
+
+fn write(caller: &mut Caller<'_, State>, raw: &str, data: Vec<u8>) -> wasmtime::Result<i32> {
+    let state = caller.data_mut();
+    let limits = state.sandbox.limits;
+    let fail = |state: &mut State, code: i64, message: String| -> i32 {
+        state.error(code, message);
+        code as i32
+    };
+    let Some(rel) = parse_path(raw).filter(|p| !p.is_empty()) else {
+        return Ok(fail(
+            state,
+            INVALID_PATH,
+            format!("invalid output path {raw:?}: must be a relative path inside dist"),
+        ));
+    };
+    if state.outcome.files.contains_key(&rel) {
+        return Err(wasmtime::Error::msg(format!("wrote {rel:?} twice")));
+    }
+    if state.outcome.files.len() >= limits.write_files {
+        return Ok(fail(
+            state,
+            QUOTA,
+            format!(
+                "writing {raw:?} exceeds the quota of {} files",
+                limits.write_files
+            ),
+        ));
+    }
+    let total = state.write_bytes.saturating_add(data.len() as u64);
+    if total > limits.write_bytes {
+        return Ok(fail(
+            state,
+            QUOTA,
+            format!("writing {raw:?} exceeds the write quota"),
+        ));
+    }
+    state.write_bytes = total;
+    state.outcome.files.insert(rel, data);
+    Ok(0)
+}
+
+fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
+    let mut linker = Linker::new(engine);
+    linker.func_wrap(
+        "trug",
+        "read",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let path = guest_str(&mut caller, ptr, len)?;
+            read(&mut caller, &path)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "list",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let path = guest_str(&mut caller, ptr, len)?;
+            list(&mut caller, &path)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "stat",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let path = guest_str(&mut caller, ptr, len)?;
+            stat(&mut caller, &path)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "env",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let name = guest_str(&mut caller, ptr, len)?;
+            env(&mut caller, &name)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "write",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32, data: i32, data_len: i32| {
+            let path = guest_str(&mut caller, ptr, len)?;
+            let data = guest_bytes(&mut caller, data, data_len)?;
+            write(&mut caller, &path, data)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "log",
+        |mut caller: Caller<'_, State>, level: i32, ptr: i32, len: i32| {
+            let message = guest_str(&mut caller, ptr, len)?;
+            let level = if level == 0 {
+                Level::Info
+            } else {
+                Level::Warning
+            };
+            caller.data_mut().outcome.logs.push((level, message));
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "fail",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let message = guest_str(&mut caller, ptr, len)?;
+            caller.data_mut().failure = Some(message);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "last_error",
+        |mut caller: Caller<'_, State>| match caller.data().last_error.clone() {
+            Some(message) => give(&mut caller, message.as_bytes()),
+            None => Ok(NOT_FOUND),
+        },
+    )?;
+    Ok(linker)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+mod tests;

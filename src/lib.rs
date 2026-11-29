@@ -353,6 +353,7 @@ pub mod config;
 pub mod dist;
 pub mod html;
 pub mod importer;
+pub mod module;
 pub mod packages;
 pub mod proxy;
 pub mod report;

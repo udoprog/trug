@@ -1,0 +1,460 @@
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("trug-module-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn file(root: &Path, rel: &str, contents: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+/// A test module: every call's result is logged, data at info level and
+/// errors (from `last_error`) as warnings.
+#[derive(Default)]
+struct Wat {
+    data: Vec<u8>,
+    body: String,
+}
+
+impl Wat {
+    fn str(&mut self, s: &str) -> (usize, usize) {
+        let at = self.data.len();
+        self.data.extend_from_slice(s.as_bytes());
+        (at, s.len())
+    }
+
+    fn call(mut self, func: &str, arg: &str) -> Self {
+        let (p, l) = self.str(arg);
+        writeln!(
+            self.body,
+            "(call $echo (call ${func} (i32.const {p}) (i32.const {l})))"
+        )
+        .unwrap();
+        self
+    }
+
+    fn write(mut self, path: &str, data: &str) -> Self {
+        let (p, l) = self.str(path);
+        let (d, dl) = self.str(data);
+        writeln!(
+            self.body,
+            "(call $code (call $write (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl})))"
+        )
+        .unwrap();
+        self
+    }
+
+    fn raw(mut self, body: &str) -> Self {
+        self.body.push_str(body);
+        self
+    }
+
+    fn build(self) -> Vec<u8> {
+        let data: String = self.data.iter().map(|b| format!("\\{b:02x}")).collect();
+        let wat = format!(
+            r#"(module
+  (import "trug" "read" (func $read (param i32 i32) (result i64)))
+  (import "trug" "list" (func $list (param i32 i32) (result i64)))
+  (import "trug" "stat" (func $stat (param i32 i32) (result i64)))
+  (import "trug" "env" (func $env (param i32 i32) (result i64)))
+  (import "trug" "write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "trug" "log" (func $log (param i32 i32 i32)))
+  (import "trug" "fail" (func $fail (param i32 i32)))
+  (import "trug" "last_error" (func $last_error (result i64)))
+  (memory (export "memory") 2)
+  (global $heap (mut i32) (i32.const 65536))
+  (func (export "trug_abi") (result i32) (i32.const 1))
+  (func (export "trug_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (if (i32.gt_u (global.get $heap) (i32.mul (memory.size) (i32.const 65536)))
+      (then (drop (memory.grow (i32.add (i32.shr_u (local.get $len) (i32.const 16)) (i32.const 1))))))
+    (local.get $p))
+  (func $show (param $r i64) (param $level i32)
+    (call $log (local.get $level)
+      (i32.wrap_i64 (i64.shr_u (local.get $r) (i64.const 32)))
+      (i32.wrap_i64 (local.get $r))))
+  (func $echo (param $r i64)
+    (if (i64.lt_s (local.get $r) (i64.const 0))
+      (then (call $show (call $last_error) (i32.const 1)))
+      (else (call $show (local.get $r) (i32.const 0)))))
+  (func $code (param $c i32)
+    (if (i32.ne (local.get $c) (i32.const 0))
+      (then (call $show (call $last_error) (i32.const 1)))))
+  (func (export "trug_run") (param i32 i32) (result i32)
+    {body}
+    (i32.const 0))
+  (data (i32.const 0) "{data}"))"#,
+            body = self.body,
+        );
+        wat::parse_str(&wat).unwrap()
+    }
+}
+
+fn sandbox(root: &Path, read: &[&str], env: &[&str]) -> Sandbox {
+    let grants = Grants {
+        read: read.iter().map(|s| s.to_string()).collect(),
+        env: env.iter().map(|s| s.to_string()).collect(),
+    };
+    Sandbox::new(root, &grants).unwrap()
+}
+
+fn run(sandbox: Sandbox, wat: Wat) -> Result<Outcome, Error> {
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = runtime.load("test", &wat.build())?;
+    runtime.run(&loaded, &Arc::new(sandbox), b"{}")
+}
+
+fn logs(outcome: &Outcome) -> Vec<(Level, &str)> {
+    outcome.logs.iter().map(|(l, m)| (*l, m.as_str())).collect()
+}
+
+fn info(m: &str) -> (Level, &str) {
+    (Level::Info, m)
+}
+
+fn warn(outcome: &Outcome, index: usize, contains: &str) {
+    let (level, message) = &outcome.logs[index];
+    assert_eq!(*level, Level::Warning, "{message}");
+    assert!(message.contains(contains), "{message:?} lacks {contains:?}");
+}
+
+fn answers(outcome: &Outcome) -> Vec<Answer> {
+    outcome
+        .trace
+        .iter()
+        .map(|o| match o {
+            Observation::Read { answer, .. }
+            | Observation::List { answer, .. }
+            | Observation::Stat { answer, .. }
+            | Observation::Env { answer, .. } => answer.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn reads_granted_files() {
+    let root = temp("read");
+    file(&root, "a.txt", "hello");
+    file(&root, "docs/x.md", "doc");
+    let wat = Wat::default()
+        .call("read", "a.txt")
+        .call("read", "docs/x.md");
+    let out = run(sandbox(&root, &["a.txt", "docs/*.md"], &[]), wat).unwrap();
+    assert_eq!(logs(&out), [info("hello"), info("doc")]);
+    assert_eq!(
+        out.trace[0],
+        Observation::Read {
+            path: "a.txt".into(),
+            answer: Answer::Sha256(sha256(b"hello")),
+        }
+    );
+    assert!(out.denied.is_empty());
+}
+
+#[test]
+fn denies_ungranted_and_missing() {
+    let root = temp("deny");
+    file(&root, "a.txt", "hello");
+    file(&root, "secret.txt", "no");
+    let wat = Wat::default()
+        .call("read", "secret.txt")
+        .call("read", "missing.txt");
+    let out = run(sandbox(&root, &["a.txt", "missing.txt"], &[]), wat).unwrap();
+    warn(&out, 0, "not covered by a read grant");
+    warn(&out, 1, "does not exist");
+    assert_eq!(
+        answers(&out),
+        [Answer::Error(DENIED), Answer::Error(NOT_FOUND)]
+    );
+    assert_eq!(out.denied.len(), 1);
+}
+
+#[test]
+fn rejects_escaping_paths() {
+    let root = temp("escape");
+    let wat = Wat::default()
+        .call("read", "../x")
+        .call("read", "/etc/passwd")
+        .call("read", "a/./b")
+        .call("read", "a\\b");
+    let out = run(sandbox(&root, &["**"], &[]), wat).unwrap();
+    assert_eq!(answers(&out), vec![Answer::Error(INVALID_PATH); 4]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_checked_where_they_lead() {
+    let base = temp("symlink");
+    let root = base.join("root");
+    file(&base, "outside.txt", "outside");
+    file(&root, "secret.txt", "secret");
+    file(&root, "ok.txt", "ok");
+    std::os::unix::fs::symlink(base.join("outside.txt"), root.join("out")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret.txt"), root.join("in")).unwrap();
+    std::os::unix::fs::symlink(root.join("ok.txt"), root.join("good")).unwrap();
+    let wat = Wat::default()
+        .call("read", "out")
+        .call("read", "in")
+        .call("read", "good");
+    let out = run(sandbox(&root, &["out", "in", "good", "ok.txt"], &[]), wat).unwrap();
+    warn(&out, 0, "outside the project root");
+    warn(&out, 1, "no read grant covers");
+    assert_eq!(out.logs[2], (Level::Info, "ok".into()));
+}
+
+#[test]
+fn forbidden_paths_stay_unreadable() {
+    let root = temp("forbid");
+    file(&root, "Trug.lock", "lock");
+    file(&root, "dist/index.html", "dist");
+    file(&root, "a.txt", "a");
+    let mut sandbox = sandbox(&root, &["**"], &[]);
+    sandbox.forbid(&root.join("dist"));
+    let wat = Wat::default()
+        .call("read", "Trug.lock")
+        .call("read", "dist/index.html")
+        .call("list", "");
+    let out = run(sandbox, wat).unwrap();
+    warn(&out, 0, "never readable");
+    warn(&out, 1, "never readable");
+    assert_eq!(
+        out.logs[2],
+        (Level::Info, r#"[{"name":"a.txt","kind":"file"}]"#.into())
+    );
+}
+
+#[test]
+fn lists_and_stats_what_grants_lead_to() {
+    let root = temp("list");
+    file(&root, "docs/a.md", "a");
+    file(&root, "docs/b.txt", "b");
+    file(&root, "docs/sub/c.md", "c");
+    file(&root, "other.txt", "o");
+    let wat = Wat::default()
+        .call("list", "")
+        .call("list", "docs")
+        .call("stat", "docs/sub/c.md")
+        .call("stat", "docs")
+        .call("stat", "docs/b.txt")
+        .call("list", "docs/a.md");
+    let out = run(sandbox(&root, &["docs/**/*.md"], &[]), wat).unwrap();
+    assert_eq!(out.logs[0].1, r#"[{"name":"docs","kind":"dir"}]"#);
+    assert_eq!(
+        out.logs[1].1,
+        r#"[{"name":"a.md","kind":"file"},{"name":"sub","kind":"dir"}]"#
+    );
+    assert_eq!(out.logs[2].1, r#"{"kind":"file","len":1}"#);
+    assert!(out.logs[3].1.starts_with(r#"{"kind":"dir""#));
+    warn(&out, 4, "not covered");
+    warn(&out, 5, "not a directory");
+}
+
+#[test]
+fn env_needs_a_grant() {
+    let root = temp("env");
+    let sandbox = sandbox(&root, &[], &["SET", "UNSET"])
+        .with_env_lookup(|name| (name == "SET" || name == "OTHER").then(|| "value".to_string()));
+    let wat = Wat::default()
+        .call("env", "SET")
+        .call("env", "UNSET")
+        .call("env", "OTHER");
+    let out = run(sandbox, wat).unwrap();
+    assert_eq!(out.logs[0], (Level::Info, "value".into()));
+    warn(&out, 1, "is not set");
+    warn(&out, 2, "not covered by an env grant");
+    assert_eq!(
+        answers(&out),
+        [
+            Answer::Sha256(sha256(b"value")),
+            Answer::Error(NOT_FOUND),
+            Answer::Error(DENIED)
+        ]
+    );
+}
+
+#[test]
+fn writes_collect_outputs() {
+    let root = temp("write");
+    let wat = Wat::default()
+        .write("install.sh", "#!/bin/sh")
+        .write("a/b.txt", "b")
+        .write("../x", "x")
+        .write("", "x");
+    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    assert_eq!(out.files.len(), 2);
+    assert_eq!(out.files["install.sh"], b"#!/bin/sh");
+    assert_eq!(out.files["a/b.txt"], b"b");
+    warn(&out, 0, "invalid output path");
+    warn(&out, 1, "invalid output path");
+}
+
+#[test]
+fn writing_a_path_twice_fails_the_run() {
+    let root = temp("twice");
+    let wat = Wat::default().write("a.txt", "1").write("a.txt", "2");
+    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    assert!(
+        matches!(&error, Error::Trap { message, .. } if message.contains("twice")),
+        "{error}"
+    );
+}
+
+#[test]
+fn quotas() {
+    let root = temp("quota");
+    file(&root, "big.txt", "0123456789");
+    file(&root, "small.txt", "01234");
+    let limits = Limits {
+        read_bytes: 12,
+        write_bytes: 4,
+        write_files: 2,
+        ..Limits::default()
+    };
+    let wat = Wat::default()
+        .call("read", "big.txt")
+        .call("read", "small.txt")
+        .write("a", "12")
+        .write("b", "123")
+        .write("c", "1")
+        .write("d", "1");
+    let out = run(sandbox(&root, &["*.txt"], &[]).with_limits(limits), wat).unwrap();
+    assert_eq!(out.logs[0], (Level::Info, "0123456789".into()));
+    warn(&out, 1, "read quota");
+    warn(&out, 2, "write quota");
+    warn(&out, 3, "quota of 2 files");
+    assert_eq!(answers(&out)[1], Answer::Error(QUOTA));
+    assert_eq!(out.files.len(), 2);
+}
+
+#[test]
+fn runs_out_of_fuel() {
+    let root = temp("fuel");
+    let limits = Limits {
+        fuel: 10_000,
+        ..Limits::default()
+    };
+    let wat = Wat::default().raw("(loop $l (br $l))");
+    let error = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap_err();
+    assert!(error.to_string().contains("out of fuel"), "{error}");
+}
+
+#[test]
+fn memory_is_limited() {
+    let root = temp("memory");
+    let limits = Limits {
+        memory: 4 * 65536,
+        ..Limits::default()
+    };
+    let wat = Wat::default().raw("(drop (memory.grow (i32.const 16)))");
+    let error = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap_err();
+    assert!(matches!(error, Error::Trap { .. }), "{error}");
+}
+
+#[test]
+fn reports_failure_message() {
+    let root = temp("fail");
+    let mut wat = Wat::default();
+    let (p, l) = wat.str("no config");
+    let wat = wat.raw(&format!(
+        "(call $fail (i32.const {p}) (i32.const {l})) (return (i32.const 1))"
+    ));
+    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    assert_eq!(error.to_string(), "module test failed: no config");
+}
+
+fn load(wat: &str) -> Result<Loaded, Error> {
+    Runtime::new(None)
+        .unwrap()
+        .load("m", &wat::parse_str(wat).unwrap())
+}
+
+const EXPORTS_OK: &str = r#"(memory (export "memory") 1)
+  (func (export "trug_abi") (result i32) (i32.const 1))
+  (func (export "trug_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "trug_run") (param i32 i32) (result i32) (i32.const 0))"#;
+
+#[test]
+fn rejects_unknown_imports() {
+    let error = load(&format!(
+        r#"(module (import "trug" "spawn" (func (param i32))) {EXPORTS_OK})"#
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "module m: imports unknown function `trug::spawn`"
+    );
+    let error = load(&format!(
+        r#"(module (import "wasi_snapshot_preview1" "fd_write" (func)) {EXPORTS_OK})"#
+    ))
+    .err()
+    .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("wasi_snapshot_preview1::fd_write")
+    );
+    let error = load(&format!(
+        r#"(module (import "trug" "read" (func (param i32) (result i64))) {EXPORTS_OK})"#
+    ))
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("wrong type"), "{error}");
+}
+
+#[test]
+fn checks_exports_and_abi() {
+    assert!(load(&format!("(module {EXPORTS_OK})")).is_ok());
+    let error = load(r#"(module (memory (export "memory") 1))"#)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("does not export `trug_abi`"));
+    let error = Runtime::new(None)
+        .unwrap()
+        .load("m", b"\0asm\x0d\0\x01\0")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("component"));
+    let error = Runtime::new(None)
+        .unwrap()
+        .load("m", b"nope")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("not a wasm module"));
+
+    let runtime = Runtime::new(None).unwrap();
+    let wasm = wat::parse_str(format!(
+        "(module {})",
+        EXPORTS_OK.replace("(i32.const 1))", "(i32.const 2))")
+    ))
+    .unwrap();
+    let loaded = runtime.load("m", &wasm).unwrap();
+    let sandbox = Arc::new(sandbox(&temp("abi"), &[], &[]));
+    let error = runtime.run(&loaded, &sandbox, b"{}").err().unwrap();
+    assert!(error.to_string().contains("ABI 2"), "{error}");
+}
+
+#[test]
+fn caches_compiled_code() {
+    let cache = temp("cache");
+    let wasm = wat::parse_str(format!("(module {EXPORTS_OK})")).unwrap();
+    let runtime = Runtime::new(Some(cache.clone())).unwrap();
+    let first = runtime.load("m", &wasm).unwrap();
+    let cached = cache.join(format!("{}.cwasm", first.sha256()));
+    assert!(cached.is_file());
+    let runtime = Runtime::new(Some(cache.clone())).unwrap();
+    let second = runtime.load("m", &wasm).unwrap();
+    let sandbox = Arc::new(sandbox(&temp("cache-run"), &[], &[]));
+    runtime.run(&second, &sandbox, b"{}").unwrap();
+}
