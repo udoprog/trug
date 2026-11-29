@@ -119,7 +119,8 @@ pub struct Report {
     pub wasm_unoptimized: Option<u64>,
     /// Each `[[module]]` entry's run, in order.
     pub modules: Vec<crate::modules::step::ModuleRun>,
-    /// Paths the modules observed or could read through their grants, for `trug serve` to watch.
+    /// Paths the modules observed or could read through their grants and the sources of
+    /// `rel="copy-file"` links, for `trug serve` to watch.
     pub watch: Vec<PathBuf>,
 }
 
@@ -142,6 +143,8 @@ pub enum OutputKind {
     Icon,
     /// A copied directory with this many files.
     Assets(usize),
+    /// A file copied unchanged by a `rel="copy-file"` link.
+    File,
     /// A file a module wrote.
     Module,
 }
@@ -213,6 +216,7 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
     );
     timer.report.public_url = public_url.clone();
     let plan = Plan::new(&directives, &paths)?;
+    timer.report.watch.extend(plan.copied_files());
 
     let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
 
@@ -264,10 +268,10 @@ pub fn build(request: &BuildRequest) -> Result<Report, Error> {
             }));
             timer.report.watch.extend(run.watch.iter().cloned());
         }
-        timer.report.watch.sort();
-        timer.report.watch.dedup();
         timer.report.modules = runs;
     }
+    timer.report.watch.sort();
+    timer.report.watch.dedup();
 
     let mut bindgen = None;
     if let Some(metadata) = &metadata {
@@ -404,6 +408,7 @@ pub fn normalize_url(url: &str) -> String {
 
 enum Static {
     CopyDir { from: PathBuf, to: PathBuf },
+    CopyFile { from: PathBuf, to: PathBuf },
     Icon { from: PathBuf },
 }
 
@@ -416,7 +421,7 @@ struct Plan {
     /// The rust link's index in the directives, if the document has one.
     rust: Option<usize>,
     styles: Vec<Style>,
-    /// Directive index and what to do for each copy-dir and icon link.
+    /// Directive index and what to do for each copy-dir, copy-file and icon link.
     statics: Vec<(usize, Static)>,
 }
 
@@ -428,6 +433,14 @@ struct Style {
 }
 
 impl Plan {
+    /// The sources of the copy-file links.
+    fn copied_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.statics.iter().filter_map(|(_, item)| match item {
+            Static::CopyFile { from, .. } => Some(from.clone()),
+            _ => None,
+        })
+    }
+
     /// Copies the static files into staging; returns the replacement for each icon link.
     fn stage_statics(
         &self,
@@ -443,6 +456,26 @@ impl Plan {
                     let (count, size) = copy_dir(from, &staging.join(to))?;
                     files.push(Output {
                         kind: OutputKind::Assets(count),
+                        path: to.clone(),
+                        size,
+                    });
+                }
+                Static::CopyFile { from, to } => {
+                    if !from.is_file() {
+                        return Err(Error::Html(format!(
+                            "rel=\"copy-file\" source {} is not a file",
+                            from.display()
+                        )));
+                    }
+                    let target = staging.join(to);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| Error::Io(parent.to_owned(), e))?;
+                    }
+                    let size =
+                        std::fs::copy(from, &target).map_err(|e| Error::Io(from.clone(), e))?;
+                    files.push(Output {
+                        kind: OutputKind::File,
                         path: to.clone(),
                         size,
                     });
@@ -500,6 +533,26 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
     Ok((count, size))
 }
 
+/// A copy-file link's default target: its href, which must stay inside the page's directory.
+fn copy_file_target(href: &str) -> Result<PathBuf, Error> {
+    let mut to = PathBuf::new();
+    for c in Path::new(href).components() {
+        match c {
+            std::path::Component::Normal(part) => to.push(part),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(Error::Html(format!(
+                    "rel=\"copy-file\" href {href:?} leaves the page's directory; set data-target-path"
+                )));
+            }
+        }
+    }
+    if to.as_os_str().is_empty() {
+        return Err(Error::Html(format!("bad copy-file href {href:?}")));
+    }
+    Ok(to)
+}
+
 fn relative_target(path: &str) -> Result<PathBuf, Error> {
     let path = Path::new(path);
     let ok = path
@@ -552,6 +605,27 @@ impl Plan {
                     statics.push((
                         at,
                         Static::CopyDir {
+                            from: dir.join(href),
+                            to,
+                        },
+                    ));
+                }
+                Some("copy-file") => {
+                    let href = directive
+                        .attr("href")
+                        .ok_or_else(|| Error::Html("rel=\"copy-file\" link without href".into()))?;
+                    let to = match directive.attr("data-target-path") {
+                        Some(path) => relative_target(path)?,
+                        None => copy_file_target(href)?,
+                    };
+                    if to == Path::new("index.html") {
+                        return Err(Error::Html(format!(
+                            "rel=\"copy-file\" {href:?} would replace dist/index.html"
+                        )));
+                    }
+                    statics.push((
+                        at,
+                        Static::CopyFile {
                             from: dir.join(href),
                             to,
                         },
@@ -1252,6 +1326,39 @@ mod tests {
             b"b"
         );
         assert!(tmp.join("out/icons/a.txt").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn copy_file_targets() {
+        let tmp = std::env::temp_dir().join(format!("trug-copy-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = Config::default().paths(&tmp);
+        let plan = |html: &str| Plan::new(&html::directives(html), &paths);
+        let to = |html: &str| match plan(html).unwrap().statics.pop() {
+            Some((_, Static::CopyFile { to, .. })) => to,
+            _ => panic!("no copy-file in {html}"),
+        };
+        assert_eq!(
+            to("<link data-trug rel=\"copy-file\" href=\"./docs/a.html\">"),
+            Path::new("docs/a.html")
+        );
+        assert_eq!(
+            to(
+                "<link data-trug rel=\"copy-file\" href=\"../a.html\" data-target-path=\"b/a.html\">"
+            ),
+            Path::new("b/a.html")
+        );
+        for bad in [
+            "<link data-trug rel=\"copy-file\">",
+            "<link data-trug rel=\"copy-file\" href=\"../a.html\">",
+            "<link data-trug rel=\"copy-file\" href=\"/a.html\">",
+            "<link data-trug rel=\"copy-file\" href=\"a\" data-target-path=\"../a\">",
+            "<link data-trug rel=\"copy-file\" href=\"index.html\">",
+        ] {
+            assert!(plan(bad).is_err(), "{bad}");
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

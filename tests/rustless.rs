@@ -7,13 +7,17 @@ fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests/rustless")
 }
 
-fn build(site: &std::path::Path) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+fn run(site: &std::path::Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_trug"))
         .current_dir(site)
         .env("TRUG_CACHE_DIR", site.join("cache"))
         .args(["build", "--offline"])
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn build(site: &std::path::Path) -> Output {
+    let output = run(site);
     assert!(
         output.status.success(),
         "{}",
@@ -84,4 +88,59 @@ fn a_page_without_rust_or_modules_is_copied() {
         std::fs::read_to_string(site.join("dist/index.html")).unwrap(),
         html
     );
+}
+
+#[test]
+fn copy_file_links_copy_files_unchanged() {
+    let site = work_dir().join("copy-file");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(site.join("docs")).unwrap();
+    let manual = "<html><body>manual</body></html>\n";
+    let css = "body { margin: 0 }\n";
+    std::fs::write(site.join("manual.html"), manual).unwrap();
+    std::fs::write(site.join("docs/style.css"), css).unwrap();
+    let html = "<html><head>\
+        <link data-trug rel=\"copy-file\" href=\"manual.html\">\
+        <link data-trug rel=\"copy-file\" href=\"docs/style.css\">\
+        <link data-trug rel=\"copy-file\" href=\"docs/style.css\" data-target-path=\"static/main.css\">\
+        </head><body></body></html>";
+    std::fs::write(site.join("index.html"), html).unwrap();
+    let output = build(&site);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("manual.html"), "{stderr}");
+
+    let dist = site.join("dist");
+    assert_eq!(
+        std::fs::read_to_string(dist.join("index.html")).unwrap(),
+        "<html><head></head><body></body></html>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dist.join("manual.html")).unwrap(),
+        manual
+    );
+    assert_eq!(
+        std::fs::read_to_string(dist.join("docs/style.css")).unwrap(),
+        css
+    );
+    assert_eq!(
+        std::fs::read_to_string(dist.join("static/main.css")).unwrap(),
+        css
+    );
+}
+
+#[test]
+fn a_missing_copy_file_is_an_error_naming_it() {
+    let site = work_dir().join("copy-file-missing");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head><link data-trug rel=\"copy-file\" href=\"gone.html\"></head></html>",
+    )
+    .unwrap();
+    let output = run(&site);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("gone.html"), "{stderr}");
+    assert!(!site.join("dist").exists());
 }

@@ -477,6 +477,7 @@ fn kind(kind: OutputKind) -> &'static str {
         OutputKind::Style => "css",
         OutputKind::Icon => "icon",
         OutputKind::Assets(_) => "assets",
+        OutputKind::File => "file",
         OutputKind::Module => "module",
     }
 }

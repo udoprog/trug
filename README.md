@@ -191,11 +191,16 @@ Three renames, and only these; trug does not read the `data-trunk` forms:
 
 The `rel` values trug supports are `rust` (at most one; `href` is the crate
 directory or Cargo.toml, default `Cargo.toml`), `scss`, `css`, `copy-dir`
-(`data-target-path` is optional and defaults to the directory's own name) and
-`icon`. Any other `rel` is an error. Styles and icons are written under
-content-hashed names. Sass `rel="scss"` links resolve `pkg:` URLs
+(`data-target-path` is optional and defaults to the directory's own name),
+`copy-file` and `icon`. Any other `rel` is an error. Styles and icons are
+written under content-hashed names. Sass `rel="scss"` links resolve `pkg:` URLs
 like `trug css` does and, like trunk, embed a source map with the sources in dev
 builds and none with `--release`.
+
+`<link data-trug rel="copy-file" href="manual.html">` copies one file into
+dist unchanged, at its own relative path (`data-target-path` puts it elsewhere),
+and `trug serve` rebuilds when it changes. Other files beside `index.html` are
+not copied, so a plain file the page links to needs `copy-file`.
 
 trug's output differs from trunk's:
 
