@@ -1,0 +1,101 @@
+# The dev server
+
+`trug serve` builds once, then serves `dist` over HTTP/1 and, unless
+`--no-watch`, rebuilds on changes and reloads open pages. It listens on every
+address of `[serve] addresses` (or `--address`) at `[serve] port` (or
+`--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
+
+On start it prints the URLs it serves, each proxy's prefix and backend, and
+the paths it watches.
+
+## Routing
+
+Each request is answered by the first of these that applies:
+
+1. **`/_trug/`** paths are trug's own. `/_trug/reload` is the reload stream
+   (without `--no-watch`); any other `/_trug/` path is a 404.
+2. **Proxies**, in the order of the `[[proxy]]` entries: the first whose
+   prefix matches the path forwards the request. A prefix matches the path
+   itself and anything below it (`/api` matches `/api` and `/api/users`, not
+   `/apis`).
+3. **Files** in `dist`, for `GET` and `HEAD`; other methods get 405. When the
+   page has a public URL other than `/`, a path under it is served as if the
+   prefix were not there, and other paths are served from the `dist` root as
+   usual. A directory serves its `index.html`.
+4. **The SPA fallback**: a path with no file and no extension gets
+   `dist/index.html`.
+5. Otherwise 404.
+
+`dist` is looked up on every request, so each swapped-in build is served from
+the next request on. `[serve] headers` are added to every response trug
+answers itself, but not to proxied ones. The content type comes from the file extension (`html`, `css`, `js`,
+`mjs`, `json`, `map`, `wasm`, `svg`, `png`, `jpg`, `jpeg`, `gif`, `webp`,
+`ico`, `woff`, `woff2`, `ttf`, `txt`, `xml`; anything else is
+`application/octet-stream`). Responses carry no caching headers of their own.
+
+## Watching and rebuilding
+
+- **What is watched:** each `[watch] watch` path (the project root by
+  default), the style directories of crates that ship Sass, `Trug.lock`, the
+  sources of `copy-file` directives, and for each module the files it read and
+  the directories its `read` grants name. Files are watched through their
+  directory, so editors that replace a file are seen.
+- **What is ignored:** `dist`, its staging directories, `target` and `.git`
+  in the project root, the app's cargo target directory, and paths matching
+  `[watch] ignore` or `--ignore`.
+- **What counts as a change:** a file whose content differs from what was last
+  seen. Rewriting a file with the same bytes is not a change.
+- **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.
+  One build runs at a time; changes during a build queue one more build,
+  however many there were.
+- `Trug.toml` itself is read once, at start. Restart `trug serve` to apply
+  changes to it.
+
+## Reload and the error overlay
+
+Every HTML response gets a script, inserted before the last `</body>` (or at
+the end), that opens an `EventSource` on `/_trug/reload`:
+
+- after a build succeeds and is swapped in, the server sends a reload and the
+  page reloads;
+- after a build fails, it sends a `build-error` event with the error, cargo's
+  diagnostics included, and the page shows it in a full-page overlay. A click
+  dismisses it. Pages that connect while the last build is failed get the
+  overlay at once; the next good build clears it.
+
+`--no-watch` turns all of this off: no watching, no script, no
+`/_trug/reload`.
+
+## Proxies
+
+Each `[[proxy]]` ([keys](trug-toml.md#proxy)) mounts a backend under a prefix:
+the `rewrite` if given, else the backend URL's path, without a trailing `/`. A
+request's path below the prefix, and its query, are appended to the backend's
+path.
+
+| `backend` | `rewrite` | Request | Forwarded to |
+| --- | --- | --- | --- |
+| `http://127.0.0.1:3000/api` | | `/api/users?id=1` | `http://127.0.0.1:3000/api/users?id=1` |
+| `http://127.0.0.1:3000/v2/` | `/api` | `/api/users` | `http://127.0.0.1:3000/v2/users` |
+| `ws://127.0.0.1:3000/events` | `/ws` | `/ws` | `ws://127.0.0.1:3000/events` |
+
+**HTTP** proxies forward the method, body and headers, minus hop-by-hop
+headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade` and the
+like). `Host` is set to the backend's, and the client's goes in
+`X-Forwarded-Host` with `X-Forwarded-Proto: http`. The response is streamed
+back with its status and headers. Redirects are followed (up to 10) unless
+`no_redirect`. Only `http://` backends are supported, and system proxy
+settings are not used.
+
+**WebSocket** proxies (`ws = true`) connect to the `ws://` backend with the
+client's headers (cookies, `Origin`, ...) and, once it accepts, upgrade the
+client and pipe text, binary, ping, pong and close frames both ways. A backend
+that refuses the upgrade has its response passed to the client. Subprotocol
+negotiation (`Sec-WebSocket-Protocol`) is not forwarded, and there is no TLS
+(`wss://`).
+
+With `change_origin`, a request's `Origin` header is replaced by the backend's
+origin (`ws://` backends as `http://`).
+
+A backend that cannot be reached gives `502 Bad Gateway`, and the error is
+printed as a warning.

@@ -1,0 +1,164 @@
+# Trug.toml
+
+`Trug.toml` configures a build. It is optional: without one, trug builds
+`index.html` in the current directory into `dist` beside it.
+
+- trug reads `Trug.toml` from the current directory, or the file `-c` names.
+  Its directory is the *project root*.
+- Every key is optional. Unknown keys and tables are errors, so a typo or a
+  trunk-only key is reported rather than ignored.
+- Paths are relative to the project root.
+
+A complete example:
+
+```toml
+[build]
+target = "web/index.html"
+dist = "web/dist"
+wasm_opt = true
+
+[[hooks]]
+stage = "pre_build"
+command = "cargo"
+command_arguments = ["run", "-p", "codegen"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+headers = { "Cross-Origin-Opener-Policy" = "same-origin" }
+
+[watch]
+watch = [".", "../shared/style"]
+ignore = ["generated/**"]
+debounce_ms = 200
+
+[[proxy]]
+backend = "http://127.0.0.1:3000/api"
+
+[[module]]
+package = "reinstallme-trug"
+version = "0.1"
+config = { name = "app", repo = "me/app", platforms = ["x86_64-linux"] }
+```
+
+## build
+
+`[build]`: what to build and where it goes.
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `target` | path | `"index.html"` | The page to build. Its directives' `href`s are relative to it. |
+| `dist` | path | `dist` beside `target` | The output directory. `-d` on the command line overrides it. |
+| `wasm_opt` | bool | `true` | Run `wasm-opt -Oz` on `--release` builds. `false` stages the wasm as wasm-bindgen wrote it. Dev builds never run wasm-opt. |
+
+## hooks
+
+`[[hooks]]`: commands run before the build, in order. Repeatable.
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `stage` | string | required | When to run. `"pre_build"` is the only stage: before styles, modules and cargo. |
+| `command` | string | required | The program to run, found on `PATH`. It is not run through a shell. |
+| `command_arguments` | array of strings | `[]` | Its arguments. |
+
+A hook runs in the project root, with stdin closed and `TRUG_STAGING_DIR` set
+to the staging directory that becomes `dist`. A hook that cannot start or exits
+unsuccessfully fails the build.
+
+```toml
+[[hooks]]
+stage = "pre_build"
+command = "sh"
+command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
+```
+
+## serve
+
+`[serve]`: the dev server of `trug serve`. See [The dev server](serve.md).
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on. `--address` replaces the list. |
+| `port` | integer | `8080` | The port. `--port` overrides it. |
+| `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the SPA fallback, 404s); not to proxied responses. An invalid name or value is an error at startup. |
+
+## watch
+
+`[watch]`: what `trug serve` watches.
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `watch` | array of paths | `["."]` (the project root) | Paths to watch, recursively. Paths that do not exist are skipped. The style directories of crates that ship Sass are always watched too. |
+| `ignore` | array of globs | `[]` | Paths whose changes are ignored, relative to the project root. A path is ignored when it or any directory above it matches. `--ignore` adds to the list. |
+| `debounce_ms` | integer | `200` | Milliseconds of quiet after a change before a rebuild starts. |
+
+Globs follow the usual syntax (`*`, `?`, `**`, `[abc]`, `{a,b}`); `*` also
+matches across `/`. `dist`, its staging directories, `target`, `.git` and the
+app's cargo target directory are always ignored.
+
+## proxy
+
+`[[proxy]]`: forwards requests under a path prefix to a backend. Repeatable;
+the first entry whose prefix matches a request wins. See
+[The dev server](serve.md#proxies).
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `backend` | URL | required | The backend: `http://` (no `https`), or `ws://` with `ws = true`. Its path is the prefix trug serves, unless `rewrite` is set. |
+| `rewrite` | string | the backend's path | The prefix trug serves, starting with `/`. A request's path under it is appended to the backend's path. |
+| `ws` | bool | `false` | Proxy WebSocket connections. `backend` must then be a `ws://` URL. |
+| `no_redirect` | bool | `false` | Hand backend redirects to the client. By default trug follows up to 10 itself. |
+| `change_origin` | bool | `false` | Replace the request's `Origin` header, when it has one, with the backend's origin. |
+
+The prefix must not be empty: a backend without a path needs a `rewrite`.
+
+```toml
+[[proxy]]
+rewrite = "/api"
+backend = "http://127.0.0.1:3000/v2"   # /api/users -> http://127.0.0.1:3000/v2/users
+```
+
+## module
+
+`[[module]]`: a [wasm module](../modules.md) whose files go into `dist`.
+Repeatable. See [Modules: sandbox, ABI and cache](modules.md).
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `package` | string | required | The module crate's package name. `-` and `_` match alike. |
+| `version` | string | | A cargo version requirement, resolved against crates.io. |
+| `path` | path | | The module crate's directory. |
+| `build` | `"auto"`, `"source"` or `"prebuilt"` | `"auto"` | Where its wasm comes from. `auto` uses the crate's prebuilt wasm when it is a registry or git package that ships one, else builds from source; `source` always builds; `prebuilt` requires the prebuilt wasm. |
+| `dir` | path | `"."` | The directory inside `dist` its files are written to. Must stay inside `dist`. |
+| `read` | array of globs | `[]` | Read grants: the files the module may read, relative to the project root. |
+| `env` | array of strings | `[]` | Environment variables the module may read. |
+| `limits` | table | see below | Overrides of the run's limits. |
+| `config` | table | `{}` | Passed to the module as JSON; trug does not read it. |
+
+Exactly one of `version` and `path` is required. The same package may be
+listed more than once, with other `config`, `dir` or grants, but each listing
+must give the same `version` or `path` and spell the name the same way.
+
+In `read` globs `*` and `?` stay within one path segment and `**` crosses
+them. A glob must be relative and contain no `..`.
+
+`limits` keys, each optional:
+
+| Key | Type | Default | Limits |
+| --- | --- | --- | --- |
+| `fuel` | integer | `20000000000` | wasmtime fuel, roughly the instructions a run may execute. |
+| `memory` | integer (bytes) | `268435456` (256 MiB) | The module's linear memory. |
+| `read_bytes` | integer (bytes) | `67108864` (64 MiB) | Bytes read through the context in total. |
+| `write_bytes` | integer (bytes) | `67108864` (64 MiB) | Bytes written in total. |
+| `write_files` | integer | `1000` | Files written. |
+
+```toml
+[[module]]
+package = "my-sitemap"
+path = "../sitemap"
+dir = "meta"
+read = ["pages/**/*.md", "Cargo.toml"]
+env = ["SITE_URL"]
+limits = { fuel = 50000000000 }
+config = { base = "https://example.com/" }
+```

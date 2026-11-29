@@ -1,0 +1,167 @@
+# Modules: sandbox, ABI and cache
+
+How trug obtains, runs and caches the [`[[module]]`](trug-toml.md#module)
+entries of `Trug.toml`. The guide chapter is [Wasm modules](../modules.md);
+the design and its alternatives are in
+[docs/wasm-modules.md](../../docs/wasm-modules.md).
+
+## Resolving
+
+trug turns the `[[module]]` list into a cargo package of its own, the
+*modules' workspace*, at `<target>/trug/modules/Cargo.toml` (`<target>` is
+the app's cargo target directory, or `target` beside `Trug.toml` without an
+app). Each module is a dependency, by `version` or by absolute `path`. The
+package is its own workspace root, so it never joins the app's workspace, and
+it builds into its own `<target>/trug/modules/target`. Its release profile is
+`opt-level = "s"`, `lto = true`, `codegen-units = 1`.
+
+trug resolves it with `cargo metadata --filter-platform wasm32-unknown-unknown`
+(plus `--locked` and `--offline` when given), against [Trug.lock](trug-lock.md).
+The app's own `Cargo.toml` and `Cargo.lock` are not touched, so a module's
+dependencies may resolve to other versions than the app's.
+
+A resolved package must have
+[`[package.metadata.trug.module]`](crate-metadata.md#module) with an `abi`
+this trug speaks.
+
+## Obtaining the wasm
+
+| `build` | registry or git package | path package |
+| --- | --- | --- |
+| `"auto"` | the prebuilt `wasm` if the crate has one, else built | built |
+| `"source"` | built | built |
+| `"prebuilt"` | the prebuilt `wasm`; an error without one | the prebuilt `wasm`; an error without one |
+
+*Built* is
+
+```sh
+cargo build -p <module>@<version> --lib --release --target wasm32-unknown-unknown \
+    --manifest-path <target>/trug/modules/Cargo.toml --target-dir <target>/trug/modules/target
+```
+
+with `--jobs`, `--locked`, `--offline` and `--quiet` passed on. The crate must
+be `crate-type = ["cdylib", "rlib"]`. A prebuilt file's integrity comes from
+cargo (the registry checksum in `Trug.lock`, or the git commit); nothing proves
+it was built from the source beside it. The build report says `prebuilt` or
+`built` for each module.
+
+## Shape checks
+
+Before it runs, a module must be a core wasm module (not a component) that:
+
+- exports `memory`, and `trug_abi`, `trug_alloc` and `trug_run` with the
+  signatures below;
+- imports only the functions below, from the `trug` namespace, with their
+  signatures;
+- returns from `trug_abi` the same version as its metadata's `abi`.
+
+Anything else is refused with the module's name and what is wrong.
+
+## ABI versions
+
+The ABI version is `major.minor`; this trug speaks `1.0`. A trug speaking
+`H.h` loads a module built for `M.m` when `M == H` and `m <= h`. Otherwise the
+error says which side is newer: an older module needs rebuilding against the
+current `trug-module`, a newer one needs a newer trug.
+
+A minor bump is additive (a new optional import or input field); a major bump
+is anything an existing module would misread. A module declares the oldest
+minor that has everything it uses, so older trugs of the same major still load
+it: `trug_module::export!(run, abi = (1, 0))`.
+
+## Guest exports
+
+| Export | Signature | |
+| --- | --- | --- |
+| `memory` | memory | |
+| `trug_abi` | `() -> i32` | The ABI version, `(major << 16) \| minor`: `0x10000` for `1.0`. |
+| `trug_alloc` | `(len: i32) -> i32` | A guest buffer of `len` bytes, for the host to write call results into. |
+| `trug_run` | `(ptr: i32, len: i32) -> i32` | Runs with the input JSON at `ptr..ptr+len`. `0` is success; anything else fails the build with the message given to `fail`. |
+
+## Input
+
+`trug_run` gets a JSON object:
+
+```json
+{
+  "config": { "platforms": ["x86_64-linux"] },
+  "package": { "name": "app", "version": "0.1.0", "repository": "https://github.com/me/app" },
+  "release": true
+}
+```
+
+| Field | Value |
+| --- | --- |
+| `config` | The entry's `config` table, `{}` without one. TOML tables become objects, arrays arrays; strings, integers, floats and booleans stay as they are; datetimes become strings and non-finite floats `null`. |
+| `package` | The app's package (`name`, `version`, `repository` or `null`), or `null` for a build without a Rust app. |
+| `release` | Whether this is a `--release` build. |
+
+## The context (imports)
+
+Pointers and lengths refer to guest memory. A call that returns data has the
+host call `trug_alloc`, copy the data in and return `ptr << 32 | len`. A
+negative result is an error code, and `last_error` returns its message.
+
+| Import | Signature | Does |
+| --- | --- | --- |
+| `read` | `(path_ptr, path_len) -> i64` | The bytes of a file. |
+| `list` | `(path_ptr, path_len) -> i64` | A directory's entries as a JSON array of `{"name", "kind"}`, sorted by name. Only entries the grants cover are listed. `""` is the project root. |
+| `stat` | `(path_ptr, path_len) -> i64` | `{"kind", "len"}` as JSON; `kind` is `"file"`, `"dir"` or `"other"`. |
+| `env` | `(name_ptr, name_len) -> i64` | The value of a granted environment variable; `-2` when it is unset. |
+| `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | Adds a file to the module's output. `0` on success. |
+| `log` | `(level: i32, ptr, len)` | A line in the build output: level `0` info, `1` warning. |
+| `fail` | `(ptr, len)` | Sets the message the build fails with when `trug_run` returns non-zero. |
+| `last_error` | `() -> i64` | The message of the last error code. |
+
+| Code | Meaning |
+| --- | --- |
+| `-1` | Denied: no grant covers it, or it is never readable. |
+| `-2` | Not found. |
+| `-3` | Invalid path. |
+| `-4` | A quota is used up. |
+
+There is no clock, randomness, network or process spawning, and no way to read
+`dist` or the module's own output.
+
+## The sandbox
+
+- **Paths** are relative and `/`-separated, resolved against the project root
+  (the directory of `Trug.toml`). An absolute path, an empty segment, `.`,
+  `..`, `\` or `:` is invalid (`-3`).
+- **Reads** (`read`, `list`, `stat`) need a `read` grant. A glob grants the
+  files it matches, and `list` and `stat` on every directory leading to a
+  match. Symlinks are followed: a target outside the root is denied, and so is
+  one inside it that no grant covers.
+- **Never readable**, whatever the grants: `dist`, the app's cargo target
+  directory, the staging directory and `Trug.lock`.
+- **Environment:** `env` succeeds only for names listed in the entry's `env`.
+- **Writes** go to `dist/<dir>/<path>` through staging. A path must be
+  relative and inside `dist`; writing the same path twice fails the run. Two
+  modules, or a module and another build step, writing the same file fails the
+  build.
+- **Denied calls** fail the call, not the build. Each is also printed as a
+  warning naming the grant that would allow it.
+- **Limits:** fuel (a run that uses it up fails with "out of fuel"), memory,
+  and quotas on bytes read, bytes written and files written. Defaults and keys
+  are in [Trug.toml](trug-toml.md#module).
+
+A module built from source also runs its build scripts and proc macros when
+cargo builds it, outside the sandbox, like any Rust dependency. A prebuilt
+module runs nothing outside it.
+
+## Caching
+
+- **Compiled code** is cached under `$TRUG_CACHE_DIR/modules/compiled/`,
+  keyed by the wasm's sha256.
+- **Outputs** are cached under `$TRUG_CACHE_DIR/modules/out/<key>/`. The key
+  is the sha256 of the ABI version, the wasm, the input JSON, the grants and
+  the limits. While a module runs, every `read`, `list`, `stat` and `env` call
+  is recorded with a hash of its answer. On a later build with the same key,
+  trug repeats those calls against the file system and environment without
+  running wasm; when every answer matches, the stored files are used. On the
+  first mismatch the module runs again and the entry is replaced.
+- **Watching:** `trug serve` watches the files each module observed and the
+  literal leading directory of each `read` glob (`docs` for `docs/**/*.md`),
+  so a new matching file also rebuilds.
+
+The cache directory is described in [Build tools and the cache](tools.md).

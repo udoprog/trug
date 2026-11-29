@@ -1,0 +1,146 @@
+# Command line
+
+```text
+trug [OUTPUT FLAGS] <COMMAND>
+
+trug build    [-c FILE] [-d DIR] [--release] [-j N] [--public-url URL] [CARGO FLAGS]
+trug serve    [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [BUILD FLAGS]
+trug clean    [-c FILE] [-d DIR] [--cargo [--manifest-path FILE]] [--tools]
+trug css      ENTRY [-o FILE] [-I DIR]... [--style STYLE] [--embed-source-map] [CARGO FLAGS]
+trug packages [CARGO FLAGS]
+trug modules update [PACKAGE] [-c FILE] [--manifest-path FILE] [--offline]
+trug update
+```
+
+`trug --help` and `trug <COMMAND> --help` print the same, and `trug --version`
+the version.
+
+## Output flags
+
+Every command takes these, before or after the command name.
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours when stderr is a terminal and `NO_COLOR` is unset or empty. Also decides whether cargo's diagnostics are coloured. |
+| `-q`, `--quiet` | off | Print only warnings and errors. cargo runs with `--quiet`. Conflicts with `--verbose`. |
+| `-v`, `--verbose` | off | Also print every command trug runs and the path of each tool it uses. |
+
+trug writes its progress and diagnostics to stderr. Only `trug css` (without
+`-o`), `trug packages` and `trug update` write to stdout.
+
+## Cargo flags
+
+`build`, `serve`, `css` and `packages` take the flags the app is built with,
+so the Sass sees the same features as the wasm.
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `--manifest-path FILE` | cargo's own lookup from the current directory | The app's `Cargo.toml`. For `build` and `serve`, the `rel="rust"` link (or the `Cargo.toml` beside `index.html`) takes its place. |
+| `--target TRIPLE` | `wasm32-unknown-unknown` | The platform `cargo metadata` filters dependencies for, which decides the crates whose styles are found. `build` and `serve` always build the app for `wasm32-unknown-unknown`. |
+| `-F`, `--features A,B` | none | Features to enable; comma-separated, repeatable. |
+| `--all-features` | off | As in cargo. |
+| `--no-default-features` | off | As in cargo. |
+| `--locked` | off | As in cargo. For `build` and `serve` it also fails when `Trug.lock` would change. |
+| `--offline` | off | As in cargo, for the app and the modules' workspace. |
+
+## trug build
+
+Runs the hooks, compiles the styles, runs the modules, builds the crate, runs
+wasm-bindgen (and wasm-opt for `--release`), writes `index.html`, and swaps the
+result in for `dist`. A failure at any step leaves `dist` as it was. See
+[The build and dist](dist.md).
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` to build with. Without the file, the defaults are used, with the current directory as the project root. |
+| `-d`, `--dist DIR` | `[build] dist` | The output directory, relative to the current directory. Overrides `[build] dist`. |
+| `--release` | off | cargo's release profile, wasm-opt, and no Sass source maps. |
+| `-j`, `--jobs N` | cargo's | Passed to cargo as `--jobs`, for the app and for modules built from source. |
+| `--public-url URL` | the page's `<base data-trug-public-url>`, else `/` | The prefix of every URL trug writes into `index.html`. A missing trailing `/` is added. |
+
+Plus the [cargo flags](#cargo-flags).
+
+## trug serve
+
+Builds as `trug build` does, then serves `dist` and rebuilds on changes. The
+first build must succeed. See [The dev server](serve.md).
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `--no-watch` | off | Serve the first build only: no watching, no reload script, no `/_trug/reload`. |
+| `--ignore GLOB` | none | Repeatable. Paths whose changes are ignored, relative to `Trug.toml`; adds to `[watch] ignore` for this run. |
+| `--address ADDR` | `[serve] addresses`, else `127.0.0.1` | Repeatable. An IP address to listen on (not a host name). |
+| `--port N` | `[serve] port`, else `8080` | The port to listen on. |
+
+Plus every `trug build` flag and the [cargo flags](#cargo-flags).
+
+```sh
+trug serve --ignore 'src/shaders/**' --address 127.0.0.1 --address ::1
+```
+
+## trug clean
+
+Removes `dist` (found as `trug build` finds it), the staging directories
+builds leave beside it, and the modules' workspace (`<target>/trug/modules`).
+A missing `dist` is not an error. It refuses to remove a `dist` that contains
+the project or the current directory. Nothing else is removed unless asked.
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `-c`, `--config FILE` | `Trug.toml` | As for `build`. |
+| `-d`, `--dist DIR` | `[build] dist` | As for `build`. |
+| `--cargo` | off | Also run `cargo clean`. |
+| `--manifest-path FILE` | `Cargo.toml` | Needs `--cargo`. The app's `Cargo.toml`, for `cargo clean` and to find the target directory holding the modules' workspace. |
+| `--tools` | off | Also remove trug's cache: downloaded tools and the module caches. See [Build tools and the cache](tools.md). |
+
+## trug css
+
+Compiles one stylesheet with [`pkg:` URLs](sass.md) for every crate in the
+app's dependency graph that ships styles.
+
+| Argument or flag | Default | Does |
+| --- | --- | --- |
+| `ENTRY` | required | The stylesheet to compile. |
+| `-o`, `--out FILE` | stdout | Where to write the CSS. Written through a temporary file and renamed, so a failed build leaves the old file. |
+| `-I`, `--load-path DIR` | none | Repeatable. Directories that plain (non-`pkg:`) URLs also resolve against. |
+| `--style expanded\|compressed` | `expanded` | The output style. |
+| `--embed-source-map` | off | Append an inline source map with the sources embedded. |
+
+Plus the [cargo flags](#cargo-flags).
+
+```sh
+trug css style/app.scss -o dist/app.css -I vendor --style compressed -F table
+```
+
+## trug packages
+
+Lists the crates in the app's dependency graph that ship styles, one per line:
+name, version, style directory and enabled features.
+
+```text
+$ trug packages
+widgets 0.3.0 /home/me/.cargo/registry/src/.../widgets-0.3.0/style [default, table]
+```
+
+Takes the [cargo flags](#cargo-flags).
+
+## trug modules update
+
+Updates the `[[module]]` crates to the newest versions `Trug.toml` allows, and
+writes `Trug.lock`. See [Trug.lock](trug-lock.md).
+
+| Argument or flag | Default | Does |
+| --- | --- | --- |
+| `PACKAGE` | all modules | Update only this module package (`cargo update --package`). |
+| `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` whose modules to update. |
+| `--manifest-path FILE` | `Cargo.toml` beside `Trug.toml` | The app's `Cargo.toml`, whose target directory holds the modules' workspace. |
+| `--offline` | off | Passed to `cargo update`. |
+
+It fails when `Trug.toml` has no modules.
+
+## trug update
+
+Replaces the running binary with the latest GitHub release of trug for this
+platform, or prints that it is up to date. It refuses when the binary is under
+`/usr` (but not `/usr/local`), or under `Program Files` on Windows, since a
+package manager owns it there.

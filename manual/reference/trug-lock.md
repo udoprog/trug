@@ -1,0 +1,36 @@
+# Trug.lock
+
+`Trug.lock` pins the exact versions of the [`[[module]]`](trug-toml.md#module)
+crates, and their dependencies, that a project's build runs. It sits beside
+`Trug.toml`, is in cargo's `Cargo.lock` format, and **is meant to be
+committed**, for the same reason an application commits its `Cargo.lock`: it
+fixes the programs that generate files you publish.
+
+A project without `[[module]]` entries has no `Trug.lock`.
+
+## How it is kept
+
+cargo only reads a lock file beside its workspace root, so trug copies it in
+and out of the [modules' workspace](modules.md#resolving):
+
+1. It writes the workspace's manifest from `Trug.toml`.
+2. It copies `Trug.lock`, when there is one, to
+   `<target>/trug/modules/Cargo.lock`.
+3. It runs `cargo metadata` there, which resolves the modules and updates the
+   working lock if `Trug.toml` asks for something it does not have.
+4. It copies the working lock back to `Trug.lock` if it differs. An unchanged
+   lock is not rewritten.
+
+So adding a module or changing its `version` updates `Trug.lock` on the next
+build; nothing else moves it.
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `trug build --locked`, `trug serve --locked` | Fail when `Trug.lock` would change (and pass `--locked` to the app's cargo too). For CI. |
+| `trug modules update` | `cargo update` every module to the newest version `Trug.toml` allows, and write `Trug.lock`. |
+| `trug modules update <package>` | The same for one module (`cargo update --package <package>`). |
+
+`trug serve` watches `Trug.lock`, so checking out another version of it
+rebuilds. Modules can never read it.

@@ -1,0 +1,46 @@
+# Moving from trunk
+
+If you have a trunk project, moving to trug is three renames:
+
+| trunk | trug |
+| --- | --- |
+| `Trunk.toml` | `Trug.toml` |
+| `<link data-trunk rel="...">` | `<link data-trug rel="...">` |
+| `<base data-trunk-public-url>` | `<base data-trug-public-url>` |
+
+trug does not read the `data-trunk` forms, so rename them all.
+
+## What carries over
+
+`Trug.toml` keeps trunk's shape for what trug supports: `[build]` with
+`target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
+`command_arguments`, `[serve]` with `addresses`, `port` and `headers`,
+`[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend`,
+`rewrite`, `ws` and `no_redirect`. Any other key is an error, so trug tells you
+what it does not support instead of ignoring it. All keys are in
+[Trug.toml](reference/trug-toml.md).
+
+The directives trug supports are `rust`, `scss`, `css`, `copy-dir`,
+`copy-file` and `icon`; any other `rel` is an error. See
+[index.html directives](reference/directives.md).
+
+## What differs
+
+- **The output.** `index.html` has no SRI `integrity` attributes, no
+  `window.wasmBindings` and no `TrunkApplicationStarted` event. The wasm is
+  named `<name>_bg-<hash>.wasm`, where trunk writes `<name>-<hash>_bg.wasm`.
+  There is no `.trunk-lock`.
+- **A failed build never touches `dist`.** trug builds into a staging
+  directory and swaps it in only when the build succeeded, and `trug serve`
+  reloads the page only after such a swap.
+- **Sass needs no dart-sass.** trug compiles it in-process, and resolves
+  `pkg:<crate>` URLs to the Sass your dependencies ship. See
+  [Sass from crates](sass-from-crates.md).
+- **Tools are pinned.** wasm-bindgen is always the version in your
+  `Cargo.lock`, fetched and cached by trug.
+- **Plain files are not copied.** Only what a directive names reaches `dist`;
+  a file the page links to by a plain `<link>` or `<a>` needs a
+  `rel="copy-file"` or `rel="copy-dir"` directive.
+
+That is the end of the guide. The [reference](README.md#reference) has
+every command, key and directive.

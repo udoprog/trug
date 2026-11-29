@@ -1,0 +1,80 @@
+# Crate metadata
+
+A crate tells trug what it ships in its `Cargo.toml`, under
+`[package.metadata.trug]`: Sass for apps that depend on it, a wasm module, or
+both.
+
+## Styles
+
+```toml
+[package.metadata.trug]
+dir = "style"
+entry = "_index.scss"
+```
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `dir` | string | `"style"` | The style directory, relative to the crate root. `pkg:<crate>/<path>` resolves inside it. |
+| `entry` | string | `"_index.scss"` | The stylesheet `pkg:<crate>` loads, relative to `dir`. |
+
+A crate ships styles when its `trug` table has `dir`, `entry` or `gate`, or
+has no `module` key. So an empty `[package.metadata.trug]` ships `style/` with
+the defaults, and a module crate that also ships styles in the default place
+says `dir = "style"`.
+
+- The style directory and the entry must exist, or every app depending on the
+  crate fails to build. Keep the directory in the package's `include`.
+- `pkg:` names match with `-` and `_` alike.
+- Two versions of the same crate in one dependency graph that both ship styles
+  are an error, since `pkg:<crate>` would be ambiguous.
+
+### Which crates are found
+
+trug runs `cargo metadata --filter-platform <target>` with the app's cargo
+flags. Starting from the app's package (or every member of a virtual
+workspace), it follows normal dependencies (not dev- or build-dependencies)
+and collects each package with a style opt-in, the app itself included.
+`trug packages` lists them.
+
+## gate
+
+`[package.metadata.trug.gate]` ties stylesheets to the Cargo features that own
+them.
+
+```toml
+[package.metadata.trug.gate]
+table = "table"
+"forms/inputs" = "forms"
+```
+
+| Key | Value | Does |
+| --- | --- | --- |
+| a stylesheet path inside `dir`, as `pkg:<crate>/<key>` would name it | a feature of this crate | When the feature is off in the app's build, the stylesheet loads as empty. |
+
+- The key resolves as Sass resolves a file: `table` is `_table.scss`,
+  `table.scss`, `table/_index.scss` and so on.
+- The empty stylesheet applies however the file is reached: through `pkg:`, or
+  relatively from another file in the crate.
+- A gated file should only emit CSS. When it is off, its variables, mixins and
+  functions do not exist.
+- An unknown feature, a key that names no stylesheet, or a key that is
+  absolute or contains `..` is an error.
+
+## module
+
+`[package.metadata.trug.module]` makes the crate a [wasm module](../modules.md).
+
+```toml
+[package.metadata.trug.module]
+abi = "1.0"
+wasm = "trug/module.wasm"
+capabilities = ["read"]
+```
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `abi` | string | required | The module ABI version the crate is built for, `"major.minor"`. It must equal what the wasm's `trug_abi` export returns. See [ABI versions](modules.md#abi-versions). |
+| `wasm` | string | none | A prebuilt `.wasm`, relative to the crate root, used instead of building from source for registry and git packages. Must be in the package's `include`. |
+| `capabilities` | array of `"read"`, `"env"` | `[]` | Which context features the module uses. Advisory: it grants nothing. Other values are an error. |
+
+The crate also needs `crate-type = ["cdylib", "rlib"]` in its `[lib]`.
