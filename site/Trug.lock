@@ -385,11 +385,11 @@ dependencies = [
 
 [[package]]
 name = "trug-manual"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "musli",
  "pulldown-cmark",
- "trug-module 0.1.2",
+ "trug-module 0.2.0",
 ]
 
 [[package]]
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "trug-module"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "musli",
 ]

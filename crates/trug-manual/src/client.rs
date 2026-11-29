@@ -35,8 +35,3 @@ fn describe(value: &JsValue) -> String {
         })
         .unwrap_or_else(|| format!("{value:?}"))
 }
-
-/// Logs a manual that didn't decode to the browser's console.
-pub(crate) fn report(error: &Error) {
-    web_sys::console::error_1(&JsValue::from_str(&format!("trug-manual: {error}")));
-}

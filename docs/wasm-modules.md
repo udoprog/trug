@@ -359,7 +359,7 @@ config = { platforms = ["x86_64-linux", "aarch64-macos"], windows = "zip" }
 
 **Includes: output the app compiles in (ABI 1.1).** A file in `dist` reaches
 the app only as a request after the wasm starts. For data the app needs on
-first render (trug-manual's `manual.json`: the navigation, the window title)
+first render (trug-manual's manual: the navigation, the window title)
 that costs a request, a loading state and layout shift. Modules already run
 before cargo, so trug hands their include sets to the app's build:
 

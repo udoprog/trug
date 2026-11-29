@@ -194,10 +194,11 @@ that prints its own `rerun-if-changed` lines.
 | set, file missing | fails: no module included it |
 | unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` and prints a `cargo::warning` |
 
-[trug-manual](https://docs.rs/trug-manual) delivers its `manual.json` this
-way by default (`deliver = "include"`): the app's `build.rs` calls
-`trug_include::include("manual.json", b"")` and the app reads the manual with
-`trug_manual::include!()`. With `deliver = "dist"` it writes the file to
+[trug-manual](https://docs.rs/trug-manual) delivers its manual this way by
+default (`deliver = "include"`), as a `manual.rs` of Rust statics, so the app
+decodes nothing at runtime: the app's `build.rs` calls
+`trug_include::include("manual.rs", b"")` and the app reads the manual with
+`trug_manual::include!()`. With `deliver = "dist"` it writes `manual.json` to
 `dist` for the app to fetch instead.
 
 ## Caching

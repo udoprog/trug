@@ -19,9 +19,9 @@ struct Config {
     deliver: Option<String>,
 }
 
-/// Where the manual's JSON goes.
+/// Where the manual goes.
 enum Deliver {
-    /// The include set, for the app to compile in.
+    /// The include set, as Rust for the app to compile in.
     Include,
     /// `dist`, for the app to fetch.
     Dist,
@@ -69,20 +69,20 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         ctx.write(path, data)?;
     }
 
-    let json = manual.to_json().map_err(|e| e.to_string())?;
-    let out = config.out.as_deref().unwrap_or("manual.json");
     let to = match deliver {
         Deliver::Include => {
-            ctx.include(out, json)?;
-            "the include set"
+            let out = config.out.as_deref().unwrap_or("manual.rs");
+            ctx.include(out, crate::__include::generate(&manual))?;
+            format!("{out} in the include set")
         }
         Deliver::Dist => {
-            ctx.write(out, json)?;
-            "dist"
+            let out = config.out.as_deref().unwrap_or("manual.json");
+            ctx.write(out, manual.to_json().map_err(|e| e.to_string())?)?;
+            format!("{out} in dist")
         }
     };
     ctx.info(&format!(
-        "rendered {} pages into {out} in {to} with {} images",
+        "rendered {} pages into {to} with {} images",
         manual.pages.len(),
         files.len()
     ));

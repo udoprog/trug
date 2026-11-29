@@ -265,13 +265,13 @@ fn serve_rebuilds_the_app_when_an_included_manual_changes() {
     std::fs::write(
         app.join("build.rs"),
         "fn main() -> Result<(), trug_include::Error> {\n    \
-         trug_include::include(\"manual.json\", b\"\")?;\n    Ok(())\n}\n",
+         trug_include::include(\"manual.rs\", b\"\")?;\n    Ok(())\n}\n",
     )
     .unwrap();
     let lib = std::fs::read_to_string(app.join("src/lib.rs")).unwrap();
     let lib = lib.replace(
         "show(\"wasm ran 42\");",
-        "show(include_str!(concat!(env!(\"OUT_DIR\"), \"/manual.json\")));",
+        "show(include_str!(concat!(env!(\"OUT_DIR\"), \"/manual.rs\")));",
     );
     std::fs::write(app.join("src/lib.rs"), lib).unwrap();
 

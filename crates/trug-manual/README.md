@@ -9,9 +9,9 @@ Turn a directory of markdown into a site's manual.
 
 `trug-manual` is a [trug](https://crates.io/crates/trug) build module. It
 reads a manual written for GitHub, a `README.md` contents page and the
-chapters it links to, and writes one JSON file with every page rendered to
-HTML and the navigation built from the contents. The app compiles that file
-in, or fetches it at startup, and renders it however it likes.
+chapters it links to, and renders every page to HTML and the navigation
+from the contents. The app compiles the result in, with nothing to decode at
+startup, or fetches it as JSON, and renders it however it likes.
 
 - **Reads as it does on GitHub.** Links between pages become site routes,
   headings get GitHub's anchors, and links to the rest of the repository go
@@ -43,8 +43,8 @@ config = { source = "manual", blob = "https://github.com/udoprog/trug/blob/main/
 | `source` | `"manual"` | the manual's directory, relative to the module's root |
 | `route` | `"#/manual/"` | the prefix of every page's route |
 | `blob` | none | the URL of the module's root; links leaving the manual are made relative to it, and fail the build without it |
-| `deliver` | `"include"` | `"include"` hands the JSON to the app's build to compile in; `"dist"` writes it to `dist` to fetch |
-| `out` | `"manual.json"` | the JSON's path in the include set or in `dist` |
+| `deliver` | `"include"` | `"include"` hands the manual to the app's build as Rust to compile in; `"dist"` writes it to `dist` as JSON to fetch |
+| `out` | `"manual.rs"`, `"manual.json"` with `dist` | the file's path in the include set or in `dist` |
 | `more` | `"More pages"` | the title of the navigation group holding pages the contents don't reach |
 
 `source/README.md` is the contents page. Each of its second-level headings
@@ -68,8 +68,9 @@ to its blob URL like any other file.
 
 ## The app
 
-By default the module includes the JSON in the app's build (module ABI
-1.1), so the manual is there on the first render with no request. The
+By default the module includes the manual in the app's build (module ABI
+1.1) as `manual.rs`, Rust statics built from literals, so the manual is
+there on the first render with no request and no decoder in the wasm. The
 app's `build.rs` picks it up with
 [trug-include](https://docs.rs/trug-include):
 
@@ -84,12 +85,12 @@ trug-include = "0.1"
 ```rust
 // build.rs
 fn main() -> Result<(), trug_include::Error> {
-    trug_include::include("manual.json", b"")?;
+    trug_include::include("manual.rs", b"")?;
     Ok(())
 }
 ```
 
-[`include!`] then gives the manual as a `&'static Manual`, decoded on first
+[`include!`] then gives the manual as a `&'static Manual`, built on first
 use:
 
 ```rust
@@ -100,13 +101,14 @@ An empty file, as the fallback above writes under plain `cargo test` or
 clippy, is an empty manual.
 
 With `deliver = "dist"`, the `client` feature's `trug_manual::fetch(url)`
-requests and decodes the file in the browser instead:
+requests and decodes `manual.json` in the browser instead:
 
 ```toml
 trug-manual = { version = "0.1", default-features = false, features = ["client"] }
 ```
 
-Elsewhere, [`Manual::from_json`] decodes it:
+Elsewhere, [`Manual::from_json`] decodes it, with the `json` feature
+(which `client` turns on):
 
 ```rust
 let manual = trug_manual::Manual::from_json(json)?;
@@ -117,7 +119,8 @@ if let Some(page) = manual.page("installing") {
 ```
 
 The default `module` feature exports the module's wasm entry points, so an
-app turns default features off.
+app turns default features off. With them off and no `client` or `json`,
+the crate has no dependencies.
 
 [`Manual`]: https://docs.rs/trug-manual/latest/trug_manual/struct.Manual.html
 [`include!`]: https://docs.rs/trug-manual/latest/trug_manual/macro.include.html

@@ -155,10 +155,16 @@ fn runs_trug_manual() {
     let sandbox = Arc::new(manual_sandbox(&root));
     let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
     assert!(outcome.denied.is_empty(), "{:?}", outcome.denied);
-    // Delivered through the include set by default, not dist.
+    // Delivered through the include set by default, as Rust, not dist.
     assert!(!outcome.files.contains_key("manual.json"));
-    let manual: serde_json::Value =
-        serde_json::from_slice(&outcome.includes["manual.json"]).unwrap();
+    let rust = std::str::from_utf8(&outcome.includes["manual.rs"]).unwrap();
+    assert!(
+        rust.contains("pub(super) static MANUAL: Manual = Manual {"),
+        "{rust}"
+    );
+    assert!(rust.contains(r#"route: "reference/""#), "{rust}");
+    let outcome = runtime.run(&loaded, &sandbox, MANUAL_DIST_INPUT).unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
     assert_eq!(manual["prefix"], "#/manual/");
     let pages = manual["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 21);
@@ -234,7 +240,7 @@ fn trug_manual_ships_images() {
     // Images go to dist whichever way the JSON is delivered.
     let outcome = runtime.run(&loaded, &sandbox(&root), MANUAL_INPUT).unwrap();
     assert_eq!(outcome.files["images/demo.gif"], gif);
-    assert_eq!(outcome.includes.keys().collect::<Vec<_>>(), ["manual.json"]);
+    assert_eq!(outcome.includes.keys().collect::<Vec<_>>(), ["manual.rs"]);
     let outcome = runtime
         .run(&loaded, &sandbox(&root), MANUAL_DIST_INPUT)
         .unwrap();
@@ -297,7 +303,7 @@ fn measure_trug_manual() {
     let outcome = runtime.run(&loaded, &sandbox, MANUAL_INPUT).unwrap();
     println!(
         "21 pages: {read} bytes read, {} bytes written, fuel {high} of {}",
-        outcome.includes["manual.json"].len(),
+        outcome.includes["manual.rs"].len(),
         Limits::default().fuel
     );
 }
