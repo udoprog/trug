@@ -44,5 +44,5 @@ and prints a `cargo::warning`, so those builds still compile. When it is set
 but holds no such file, no module included it, and [`include`] fails with
 an error that says so.
 
-[trug]: https://crates.io/crates/trug
 [`include`]: https://docs.rs/trug-include/latest/trug_include/fn.include.html
+[trug]: https://crates.io/crates/trug
