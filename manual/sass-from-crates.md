@@ -164,7 +164,9 @@ It fails on:
   (`"side-bar"`);
 - **prefix**: one of the app's classes without the prefix;
 - **stale**: a `foreign`, `dynamic` or `unprefixed` pattern that matches
-  nothing, or a `src/style.rs` out of date with the stylesheets.
+  nothing, or a `src/style.rs` out of date with the stylesheets;
+- **budget**: a `scss` stylesheet over
+  [`[style] budget`](reference/trug-toml.md#style) bytes.
 
 ```toml
 [style]

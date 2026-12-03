@@ -173,6 +173,7 @@ outputs = ["style/_generated.scss"]
 | --- | --- | --- | --- |
 | `classes` | bool or path | `false` | Generate a Rust constant for each of the app's own CSS classes. `true` writes `src/style.rs`; a path, such as `"src/ui/style.rs"`, writes there. Relative to the app's package directory (the one holding the `Cargo.toml` the `rel="rust"` link names), not the project root. |
 | `prefix` | string | none | Stripped from each constant's name: with `"app-"`, `.app-side-bar` is `SIDE_BAR`. An app class without the prefix is an error. |
+| `budget` | integer (bytes) | none | The largest each compiled `rel="scss"` stylesheet may be: plain CSS, uncompressed, without the source map dev builds inline. One over it fails `trug build`, `trug serve`'s rebuild and `trug check`, naming the file, its size and the budget. `rel="css"` and `data-cargo-out` stylesheets are not checked. |
 | `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
 | `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. |
 | `unprefixed` | array of patterns | `[]` | Words `trug check` should not report as a class written without its prefix: `"button"` beside `.app-button`, when the word is no class. |

@@ -66,6 +66,8 @@ pub struct Report {
     pub stale: Vec<(&'static str, String)>,
     /// The `[style] classes` file, when it is out of date with the stylesheets.
     pub stale_file: Option<PathBuf>,
+    /// The `rel="scss"` stylesheets over `[style] budget`, as findings.
+    pub over_budget: Vec<String>,
     /// `[style] prefix`.
     pub prefix: Option<String>,
 }
@@ -120,6 +122,9 @@ impl Report {
                 "stale: {} is out of date with the stylesheets; run trug build and commit it",
                 path.display()
             ));
+        }
+        for over in &self.over_budget {
+            out.push(format!("budget: {over}"));
         }
         out
     }
@@ -220,6 +225,13 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     }
 
     let mut report = analyze(&scanned.classes, &files, style);
+    if let Some(budget) = style.budget {
+        report.over_budget = scanned
+            .stylesheets
+            .iter()
+            .filter_map(|stylesheet| stylesheet.over_budget(budget))
+            .collect();
+    }
     if let (Some(path), Some(generated)) = (style.classes_path(), generated) {
         let naming = crate::classes::Naming {
             prefix: style.prefix.as_deref(),
@@ -421,6 +433,7 @@ pub(crate) fn analyze(
         without_prefix,
         stale,
         stale_file: None,
+        over_budget: Vec::new(),
         prefix: prefix.map(str::to_owned),
     }
 }

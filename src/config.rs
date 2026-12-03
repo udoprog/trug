@@ -67,6 +67,8 @@ pub struct Style {
     pub classes: Option<Classes>,
     /// Stripped from each constant's name; an app class without it is an error.
     pub prefix: Option<String>,
+    /// The most bytes each compiled `rel="scss"` stylesheet may be, without its source map.
+    pub budget: Option<u64>,
     /// Patterns (`*` matches any run of characters) of the app's classes that something else
     /// writes, such as a dependency's markup: they get no constant, need no prefix, and are
     /// never dead in `trug check`.

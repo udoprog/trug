@@ -302,7 +302,7 @@ pub fn compile_with_inputs(
         Some(packages) => PackageImporter::new(packages, load_paths),
         None => PackageImporter::without_cargo(load_paths),
     };
-    compile_with_importer(entry, &importer, style, source_map, reporter, inputs)
+    compile_with_importer(entry, &importer, style, source_map, reporter, inputs).map(|c| c.css)
 }
 
 /// [`compile_with_inputs`] with `importer` resolving its URLs.
@@ -313,12 +313,19 @@ pub(crate) fn compile_with_importer(
     source_map: bool,
     reporter: &Reporter,
     inputs: &mut Inputs,
-) -> Result<String, Error> {
+) -> Result<Compiled, Error> {
     let entry = std::path::absolute(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
     inputs.files.insert(inputs::normalize(&entry));
     let result = compile_entry(&entry, importer, style, source_map, reporter);
     inputs.extend(importer.inputs());
     result
+}
+
+pub(crate) struct Compiled {
+    /// With the inline source map, when one was asked for.
+    pub css: String,
+    /// The length of the CSS without the source map.
+    pub plain: usize,
 }
 
 fn compile_entry(
@@ -327,7 +334,7 @@ fn compile_entry(
     style: OutputStyle,
     source_map: bool,
     reporter: &Reporter,
-) -> Result<String, Error> {
+) -> Result<Compiled, Error> {
     let source = std::fs::read_to_string(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
     let url = entry.to_string_lossy();
     let options = sasso::Options::new()
@@ -336,19 +343,22 @@ fn compile_entry(
         .with_style(style)
         .with_warn_handler(warn_handler(reporter.clone()));
     if !source_map {
-        return sasso::compile(&source, &options).map_err(Error::Sass);
+        let css = sasso::compile(&source, &options).map_err(Error::Sass)?;
+        let plain = css.len();
+        return Ok(Compiled { css, plain });
     }
     let options = options.with_source_map_include_sources(true);
     let result = sasso::compile_with_source_map(&source, &options).map_err(Error::Sass)?;
     let map = base64::engine::general_purpose::STANDARD.encode(result.source_map.to_json());
     let mut css = result.css;
+    let plain = css.len();
     if !css.is_empty() && !css.ends_with('\n') {
         css.push('\n');
     }
     css.push_str(&format!(
         "/*# sourceMappingURL=data:application/json;charset=utf-8;base64,{map} */\n"
     ));
-    Ok(css)
+    Ok(Compiled { css, plain })
 }
 
 fn warn_handler(reporter: Reporter) -> sasso::WarnHandler {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 
 use common::fixture;
-use trug::build::{BuildRequest, Pipeline, StepId};
+use trug::build::{BuildRequest, ConfigFile, OutputKind, Pipeline, StepId};
 use trug::config::Config;
 use trug::{Event, Query, Reporter};
 
@@ -39,6 +39,76 @@ fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// A page with one stylesheet and no Rust app.
+fn styled_page(name: &str, toml: &str) -> PathBuf {
+    let root = work_dir().join("pipeline").join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        "<head><link data-trug rel=\"scss\" href=\"main.scss\"></head>",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.scss"), ".a { color: red; }\n").unwrap();
+    std::fs::write(root.join("Trug.toml"), toml).unwrap();
+    root
+}
+
+#[test]
+fn a_stylesheet_over_budget_fails_the_build() {
+    setup();
+    let root = styled_page("budget", "");
+    let file = ConfigFile {
+        path: root.join("Trug.toml"),
+        dist: None,
+        optional: false,
+    };
+    let mut builder = Builder::new(&root, Config::default());
+    builder.pipeline = Pipeline::new(builder.request.clone()).with_config_file(file.clone());
+
+    let report = builder.pipeline.build().unwrap();
+    let size = report.stylesheets[0].size;
+    assert_eq!(report.stylesheets[0].source, Path::new("main.scss"));
+    // The size is of the CSS a release build writes: dev's source map is not counted.
+    let release = trug::build::build(&BuildRequest {
+        config: Config::default(),
+        release: true,
+        ..builder.request.clone()
+    })
+    .unwrap();
+    assert_eq!(release.stylesheets[0].size, size);
+    let css = release
+        .files
+        .iter()
+        .find(|file| file.kind == OutputKind::Style)
+        .unwrap();
+    assert_eq!(css.size, size);
+
+    let write = |budget: u64| {
+        std::fs::write(&file.path, format!("[style]\nbudget = {budget}\n")).unwrap();
+    };
+    write(size);
+    builder.pipeline.build().unwrap();
+    let dist = std::fs::read(root.join("dist/index.html")).unwrap();
+
+    // Only the budget changed: the style is reused, and still checked.
+    write(size - 1);
+    let error = builder.pipeline.build().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "main.scss: the compiled stylesheet is {size} bytes, over the [style] budget of {} \
+             bytes",
+            size - 1
+        )
+    );
+    assert!(error.inputs().files.contains(&root.join("main.scss")));
+    assert_eq!(std::fs::read(root.join("dist/index.html")).unwrap(), dist);
+
+    write(size);
+    builder.pipeline.build().unwrap();
 }
 
 /// A pipeline over `root` and the steps it started, drained by [`Builder::build`].

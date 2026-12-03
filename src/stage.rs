@@ -68,8 +68,12 @@ pub(crate) enum Value {
     None,
     Module(ModuleRun),
     Assets(Assets),
-    /// A stylesheet's own classes, without the ones its packages' stylesheets name.
-    Classes(Arc<std::collections::BTreeSet<String>>),
+    Style {
+        /// The stylesheet's own classes, without the ones its packages' stylesheets name.
+        classes: Arc<std::collections::BTreeSet<String>>,
+        /// The compiled size of a `rel="scss"` stylesheet, without its source map.
+        compiled: Option<u64>,
+    },
 }
 
 /// What a step produced: enough to assemble staging without running it again.

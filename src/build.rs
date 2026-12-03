@@ -41,6 +41,8 @@ pub enum Error {
     },
     Bindgen(String),
     Css(String),
+    /// A stylesheet is over `[style] budget`.
+    Budget(String),
     /// `[style] classes` could not be generated, or is stale under `--locked`.
     Classes(String),
     Modules(crate::modules::Error),
@@ -62,6 +64,7 @@ impl fmt::Display for Error {
             | Error::Cargo { message: m, .. }
             | Error::Bindgen(m)
             | Error::Css(m)
+            | Error::Budget(m)
             | Error::Classes(m) => m.fmt(f),
             Error::Modules(error) => error.fmt(f),
             Error::Config(error) => error.fmt(f),
@@ -143,6 +146,8 @@ pub struct Report {
     pub public_url: String,
     /// What the build wrote to dist, in the order it was written.
     pub files: Vec<Output>,
+    /// Each `rel="scss"` stylesheet, in the page's order.
+    pub stylesheets: Vec<Stylesheet>,
     /// Whether wasm-opt ran.
     pub wasm_opt: WasmOpt,
     /// The wasm's size before wasm-opt, when it ran.
@@ -157,6 +162,47 @@ pub struct Report {
     pub ran: Vec<StepId>,
     /// The steps whose last outputs were used again; `Module(0)` stands for every module.
     pub reused: Vec<StepId>,
+}
+
+/// A compiled `rel="scss"` stylesheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stylesheet {
+    /// The file its link names, relative to the project root when below it.
+    pub source: PathBuf,
+    /// Of the compiled CSS in bytes, without a source map.
+    pub size: u64,
+}
+
+impl Stylesheet {
+    fn new(style: &Style, outputs: &Outputs, root: &Path) -> Option<Self> {
+        let Value::Style {
+            compiled: Some(size),
+            ..
+        } = outputs.value
+        else {
+            return None;
+        };
+        let source = style
+            .path
+            .strip_prefix(absolute(root))
+            .unwrap_or(&style.path);
+        Some(Self {
+            source: source.to_owned(),
+            size,
+        })
+    }
+
+    /// What is wrong with it under a `[style] budget` of `budget` bytes.
+    pub(crate) fn over_budget(&self, budget: u64) -> Option<String> {
+        (self.size > budget).then(|| {
+            format!(
+                "{}: the compiled stylesheet is {} bytes, over the [style] budget of {budget} \
+                 bytes",
+                self.source.display(),
+                self.size
+            )
+        })
+    }
 }
 
 /// A file or directory the build wrote to dist.
@@ -637,14 +683,31 @@ impl Pipeline {
                 Ok(())
             })?;
         }
-        for (n, (.., outputs)) in styles.into_iter().enumerate() {
+        for (n, (style, .., outputs)) in styles.into_iter().enumerate() {
+            let outputs = outputs.unwrap_or_default();
+            timer
+                .report
+                .stylesheets
+                .extend(Stylesheet::new(style, &outputs, &paths.root));
             let id = StepId::Style(n);
             if reran.contains(&n) {
                 timer.report.ran.push(id);
             } else {
                 timer.report.reused.push(id);
             }
-            steps.push((id, outputs.unwrap_or_default()));
+            steps.push((id, outputs));
+        }
+
+        if let Some(budget) = request.config.style.budget {
+            let over: Vec<_> = timer
+                .report
+                .stylesheets
+                .iter()
+                .filter_map(|stylesheet| stylesheet.over_budget(budget))
+                .collect();
+            if !over.is_empty() {
+                return Err(Error::Budget(over.join("\n")));
+            }
         }
 
         if let Some(path) = request.config.style.classes_path() {
@@ -1436,13 +1499,13 @@ fn run_style(
     inputs: &mut Inputs,
 ) -> Result<Outputs, Error> {
     {
-        let (contents, classes) = if style.scss {
+        let (contents, classes, compiled) = if style.scss {
             let importer = match packages {
                 Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
                 None => crate::PackageImporter::without_cargo(Vec::new()),
             }
             .with_app(app);
-            let css = crate::compile_with_importer(
+            let compiled = crate::compile_with_importer(
                 &style.path,
                 &importer,
                 crate::OutputStyle::Expanded,
@@ -1451,17 +1514,18 @@ fn run_style(
                 inputs,
             )
             .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?;
+            let css = compiled.css;
             let mut classes = crate::classes::css_classes(&css);
             for class in importer.library_classes() {
                 classes.remove(&class);
             }
-            (css, classes)
+            (css, classes, Some(compiled.plain as u64))
         } else {
             inputs.files.insert(absolute(&style.path));
             let css = std::fs::read_to_string(&style.path)
                 .map_err(|e| Error::Io(style.path.clone(), e))?;
             let classes = crate::classes::css_classes(&css);
-            (css, classes)
+            (css, classes, None)
         };
         let stem = style
             .path
@@ -1476,7 +1540,10 @@ fn run_style(
             OutputKind::Style,
         );
         outputs.links.push((style.at, link));
-        outputs.value = Value::Classes(Arc::new(classes));
+        outputs.value = Value::Style {
+            classes: Arc::new(classes),
+            compiled,
+        };
         Ok(outputs)
     }
 }
@@ -1501,7 +1568,7 @@ fn write_classes(
     let package = absolute(&plan.manifest);
     let path = package.parent().unwrap_or(Path::new("")).join(path);
     let classes = steps.iter().flat_map(|(_, outputs)| match &outputs.value {
-        Value::Classes(classes) => classes.iter().map(String::as_str).collect(),
+        Value::Style { classes, .. } => classes.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     });
     let style = &request.config.style;
@@ -1542,6 +1609,8 @@ pub(crate) struct Scanned {
     pub manifest: Option<PathBuf>,
     /// The `cargo metadata` the stylesheets were compiled with.
     pub metadata: Option<Arc<Metadata>>,
+    /// Each `rel="scss"` stylesheet.
+    pub stylesheets: Vec<Stylesheet>,
 }
 
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
@@ -1582,6 +1651,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
     };
     let mut classes = std::collections::BTreeSet::new();
     let mut inputs = Inputs::new();
+    let mut stylesheets = Vec::new();
     for style in &plan.styles {
         let outputs = run_style(
             style,
@@ -1592,7 +1662,8 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
             &request.reporter,
             &mut inputs,
         )?;
-        if let Value::Classes(found) = &outputs.value {
+        stylesheets.extend(Stylesheet::new(style, &outputs, &paths.root));
+        if let Value::Style { classes: found, .. } = &outputs.value {
             classes.extend(found.iter().cloned());
         }
     }
@@ -1600,6 +1671,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         classes,
         manifest: plan.rust_app.then(|| absolute(&plan.manifest)),
         metadata,
+        stylesheets,
     })
 }
 
@@ -2683,7 +2755,7 @@ mod tests {
 
     fn style_classes(outputs: &Outputs) -> Vec<String> {
         match &outputs.value {
-            Value::Classes(classes) => classes.iter().cloned().collect(),
+            Value::Style { classes, .. } => classes.iter().cloned().collect(),
             other => panic!("{other:?}"),
         }
     }
@@ -2781,7 +2853,10 @@ mod tests {
         assert!(plan.rust_app);
         let classes = |names: &[&str]| {
             let outputs = Outputs {
-                value: Value::Classes(Arc::new(names.iter().map(|n| (*n).to_owned()).collect())),
+                value: Value::Style {
+                    classes: Arc::new(names.iter().map(|n| (*n).to_owned()).collect()),
+                    compiled: None,
+                },
                 ..Outputs::default()
             };
             vec![

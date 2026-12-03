@@ -147,6 +147,25 @@ fn sources_and_crates_add_to_what_is_read() {
 }
 
 #[test]
+fn a_stylesheet_over_budget_is_a_finding() {
+    let app = app("budget", None);
+    let mut request = request(&app);
+    request.config.style.budget = Some(1_000_000);
+    let under = check(&request).unwrap();
+    assert!(under.over_budget.is_empty(), "{:?}", under.over_budget);
+
+    request.config.style.budget = Some(1);
+    let over = check(&request).unwrap();
+    assert_eq!(over.findings().len(), under.findings().len() + 1);
+    let finding = over.findings().pop().unwrap();
+    assert!(
+        finding.starts_with("budget: style/app.scss: the compiled stylesheet is ")
+            && finding.ends_with(" bytes, over the [style] budget of 1 bytes"),
+        "{finding}"
+    );
+}
+
+#[test]
 fn cli_fails_on_findings_and_writes_the_inventory() {
     let app = app("cli", None);
     let inventory = app.join("inventory.tsv");

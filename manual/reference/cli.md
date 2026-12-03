@@ -51,7 +51,8 @@ so the Sass sees the same features as the wasm.
 Runs the hooks, compiles the styles, runs the modules, builds the crate, runs
 wasm-bindgen (and wasm-opt for `--release`), writes `index.html`, and swaps the
 result in for `dist`. A failure at any step leaves `dist` as it was. See
-[The build and dist](dist.md).
+[The build and dist](dist.md). The summary lists the compiled size of each
+`scss` stylesheet, which [`[style] budget`](trug-toml.md#style) limits.
 
 Progress and the summary go to stderr. On success, the one line `trug build`
 prints to stdout (the last, if hooks print there too) is the absolute path of
@@ -99,8 +100,9 @@ features, but runs no hooks, cargo, wasm-bindgen or modules, and writes
 nothing but `--inventory`. It exits non-zero on any finding: a class no
 source writes (dead), a prefixed class-like string that names no class
 (unknown), a class's name written without its prefix (unprefixed), a class
-without `[style] prefix`, a `[style]` pattern that matches nothing, or a stale
-`[style] classes` file. See [Checking classes in
+without `[style] prefix`, a `[style]` pattern that matches nothing, a stale
+`[style] classes` file, or a `scss` stylesheet over
+[`[style] budget`](trug-toml.md#style). See [Checking classes in
 CI](../sass-from-crates.md#checking-classes-in-ci) and
 [`[style]`](trug-toml.md#style).
 

@@ -395,6 +395,15 @@ impl Term {
             (WasmOpt::Missing, ..) => "skipped: no wasm-opt found".to_owned(),
             (WasmOpt::NoApp, ..) => "skipped: no Rust app".to_owned(),
         };
+        for stylesheet in &report.stylesheets {
+            let _ = writeln!(
+                out,
+                "{:>12} {} {}",
+                "stylesheet",
+                stylesheet.source.display(),
+                size(stylesheet.size)
+            );
+        }
         for module in &report.modules {
             let cached = if module.cached { ", output cached" } else { "" };
             let denied = match module.denied.len() {
@@ -617,7 +626,7 @@ fn gzip_size(path: &Path, size: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trug::build::Output;
+    use trug::build::{Output, Stylesheet};
 
     #[derive(Clone, Default)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -888,6 +897,10 @@ mod tests {
                     size: 1,
                 },
             ],
+            stylesheets: vec![Stylesheet {
+                source: "style/app.scss".into(),
+                size: 2048,
+            }],
             wasm_opt: WasmOpt::Ran,
             wasm_unoptimized: Some(4096),
             ..Report::default()
@@ -905,9 +918,10 @@ mod tests {
                 && lines[1].ends_with("  1 file"),
             "{text}"
         );
-        assert_eq!(lines[2], "    wasm-opt ran -Oz: 4.0 KiB to 2.0 KiB");
+        assert_eq!(lines[2], "  stylesheet style/app.scss 2.0 KiB");
+        assert_eq!(lines[3], "    wasm-opt ran -Oz: 4.0 KiB to 2.0 KiB");
         assert_eq!(
-            lines[3],
+            lines[4],
             format!(
                 "    Finished release build in 1.50s into {}",
                 dist.display()
