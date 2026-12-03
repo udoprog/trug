@@ -2,9 +2,6 @@
 target = "index.html"
 dist = "dist"
 
-[watch]
-ignore = ["target", "dist"]
-
 # install.sh is rendered by the reinstallme-trug module.
 [[module]]
 package = "reinstallme-trug"

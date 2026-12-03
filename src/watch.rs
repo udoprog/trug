@@ -1,7 +1,7 @@
 //! Watches source files and rebuilds, one build at a time.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -11,9 +11,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use crate::inputs::Inputs;
+use crate::config;
+use crate::inputs::{Inputs, normalize};
 use crate::report::{Event, Reporter};
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -50,6 +53,8 @@ pub struct Ignore {
     globs: GlobSet,
     dirs: Vec<PathBuf>,
     staging_prefix: Option<String>,
+    /// What git ignores, when honoured.
+    git: Option<GitIgnore>,
 }
 
 impl Ignore {
@@ -72,7 +77,27 @@ impl Ignore {
                 .map_err(|e| Error::Pattern(patterns.join(", "), e))?,
             dirs,
             staging_prefix: dist.map(crate::dist::sibling_prefix),
+            git: None,
         })
+    }
+
+    /// Also ignores what git's ignore files ignore (see [`GitIgnore`]), unless a build step
+    /// reads it.
+    pub fn with_gitignore(mut self, on: bool) -> Self {
+        self.git = on.then(GitIgnore::default);
+        self
+    }
+
+    /// Whether git's ignore files ignore `path`; false unless they are honoured.
+    pub fn is_gitignored(&self, path: &Path) -> bool {
+        self.git.as_ref().is_some_and(|git| git.is_ignored(path))
+    }
+
+    /// Reads git's ignore files again when `path` is one of them.
+    fn forget(&self, path: &Path) {
+        if let Some(git) = &self.git {
+            git.forget(path);
+        }
     }
 
     pub fn is_ignored(&self, path: &Path) -> bool {
@@ -100,6 +125,177 @@ impl Ignore {
     }
 }
 
+/// What git ignores: the `.gitignore` and `.ignore` files of each directory from the
+/// repository's root down, `.git/info/exclude` and git's global excludes file, with git's
+/// precedence (a nearer file wins, `!` re-includes, nothing under an ignored directory comes
+/// back). Outside a git repository only `.ignore` files count. Each directory's files are read
+/// when first needed, and again after one of them changes.
+#[derive(Debug, Default)]
+pub struct GitIgnore {
+    dirs: Mutex<HashMap<PathBuf, Arc<DirRules>>>,
+}
+
+/// One directory's ignore files.
+#[derive(Debug, Default)]
+struct DirRules {
+    ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+    /// For a directory holding `.git`: `.git/info/exclude`, then the global excludes file.
+    repo: Option<Vec<Gitignore>>,
+}
+
+impl DirRules {
+    fn read(dir: &Path) -> Self {
+        let git = dir.join(".git");
+        let repo = git.exists().then(|| {
+            let mut rules: Vec<Gitignore> = read_rules(dir, &git.join("info").join("exclude"))
+                .into_iter()
+                .collect();
+            let (global, _) = GitignoreBuilder::new(dir).build_global();
+            if !global.is_empty() {
+                rules.push(global);
+            }
+            rules
+        });
+        Self {
+            ignore: read_rules(dir, &dir.join(".ignore")),
+            gitignore: read_rules(dir, &dir.join(".gitignore")),
+            repo,
+        }
+    }
+}
+
+/// The rules of the ignore file `path`, relative to `dir`; none when it is missing or empty.
+/// A line that is not a valid pattern is skipped, as git does.
+fn read_rules(dir: &Path, path: &Path) -> Option<Gitignore> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    let _ = builder.add(path);
+    builder.build().ok().filter(|rules| !rules.is_empty())
+}
+
+impl GitIgnore {
+    /// Whether `path`, absolute, or a directory above it is ignored.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        // The directories above `path` with their rules, nearest first, up to the repository's
+        // root.
+        let mut chain: Vec<(&Path, Arc<DirRules>)> = Vec::new();
+        let mut in_repo = false;
+        {
+            let mut dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+            for dir in path.ancestors().skip(1) {
+                let rules = dirs
+                    .entry(dir.to_owned())
+                    .or_insert_with(|| Arc::new(DirRules::read(dir)))
+                    .clone();
+                let top = rules.repo.is_some();
+                chain.push((dir, rules));
+                if top {
+                    in_repo = true;
+                    break;
+                }
+            }
+        }
+        // Each directory below the top, outermost first, then the path itself: once one is
+        // ignored, so is everything under it.
+        let below = chain.iter().rev().skip(1).map(|(dir, _)| (*dir, true));
+        below
+            .chain(std::iter::once((path, path.is_dir())))
+            .any(|(candidate, is_dir)| decide(&chain, candidate, is_dir, in_repo))
+    }
+
+    /// Reads the rules again when `path` is an ignore file.
+    pub fn forget(&self, path: &Path) {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let exclude = name == Some("exclude")
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n == "info");
+        if exclude || matches!(name, Some(".gitignore" | ".ignore")) {
+            self.dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+}
+
+/// Whether the rules in `chain`, nearest directory first, ignore `candidate` itself.
+fn decide(chain: &[(&Path, Arc<DirRules>)], candidate: &Path, is_dir: bool, in_repo: bool) -> bool {
+    for (dir, rules) in chain {
+        if candidate == *dir || !candidate.starts_with(dir) {
+            continue;
+        }
+        let gitignore = rules.gitignore.iter().filter(|_| in_repo);
+        let repo = rules.repo.iter().flatten();
+        for set in rules.ignore.iter().chain(gitignore).chain(repo) {
+            match set.matched(candidate, is_dir) {
+                Match::None => {}
+                Match::Ignore(_) => return true,
+                Match::Whitelist(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Warnings about `[watch]` entries in the config at `root` that do nothing or slow the dev
+/// loop, under the rules `ignore` applies: an `ignore` entry for what is ignored anyway, and a
+/// `watch` entry naming the project root.
+pub fn lint(watch: &config::Watch, root: &Path, ignore: &Ignore) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for pattern in &watch.ignore {
+        let Some(sample) = sample_path(pattern) else {
+            continue;
+        };
+        let path = root.join(&sample);
+        if ignore.dirs.iter().any(|dir| path.starts_with(dir)) || ignore.matches_staging(&path) {
+            warnings.push(format!(
+                "[watch] ignore: `{pattern}` is always ignored; drop it"
+            ));
+        } else if ignore.is_gitignored(&path) {
+            warnings.push(format!(
+                "[watch] ignore: `{pattern}` looks ignored by git's ignore files, which trug \
+                 honours; drop it"
+            ));
+        }
+    }
+    for entry in watch.watch.iter().flatten() {
+        let path = normalize(&root.join(entry));
+        if root.starts_with(&path) {
+            warnings.push(format!(
+                "[watch] watch: `{}` names the project root, so every change under it that no \
+                 step reads rebuilds everything; trug already watches what the build reads, so \
+                 drop it",
+                entry.display()
+            ));
+        }
+    }
+    warnings
+}
+
+/// A path an `ignore` glob matches, with each wildcard standing for `x`, and a leading `./`
+/// or `**/` and a trailing `/` dropped; none for a glob with classes or alternatives.
+fn sample_path(pattern: &str) -> Option<PathBuf> {
+    if pattern.contains(['[', '{', '\\']) {
+        return None;
+    }
+    let mut text = pattern;
+    for prefix in ["./", "**/"] {
+        text = text.strip_prefix(prefix).unwrap_or(text);
+    }
+    text = text.strip_suffix('/').unwrap_or(text);
+    // `dir/**` stands for what is under `dir`, so a rule that only matches directories sees one.
+    let sample = text.replace("**", "x").replace(['*', '?'], "x");
+    if sample.is_empty() || Path::new(&sample).is_absolute() {
+        return None;
+    }
+    Some(PathBuf::from(sample))
+}
+
 /// Content hashes of watched files, so a write that leaves a file as it was
 /// (a hook regenerating identical output) is not a change.
 #[derive(Debug, Default)]
@@ -112,7 +308,7 @@ impl Contents {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if ignore.is_ignored(&path) {
+            if ignore.is_ignored(&path) || ignore.is_gitignored(&path) {
                 continue;
             }
             match entry.file_type() {
@@ -196,6 +392,28 @@ pub struct WatchHandle {
     /// Kept apart from `watched`: the watcher's event thread reads it, and is the thread
     /// [`RecommendedWatcher::watch`] waits on while `watched` is locked.
     ignore: Arc<RwLock<Ignore>>,
+    /// What the build reads or is granted, which git's ignore files never hide. Kept apart
+    /// from `watched` for the same reason as `ignore`.
+    read: Arc<RwLock<Read>>,
+}
+
+/// Paths a build step reads or is granted.
+#[derive(Default)]
+struct Read {
+    files: HashSet<PathBuf>,
+    /// Directories whose entries count.
+    dirs: HashSet<PathBuf>,
+    /// Paths under which everything counts.
+    trees: HashSet<PathBuf>,
+}
+
+impl Read {
+    fn covers(&self, path: &Path) -> bool {
+        self.files.contains(path)
+            || self.dirs.contains(path)
+            || path.parent().is_some_and(|p| self.dirs.contains(p))
+            || self.trees.iter().any(|tree| path.starts_with(tree))
+    }
 }
 
 #[derive(Default)]
@@ -216,21 +434,34 @@ impl WatchHandle {
     /// Watches each path not already covered; a file is watched through its directory so
     /// editors that replace it are seen, and a missing path through its nearest existing
     /// ancestor so its creation is seen. Returns the paths that were added.
+    /// The paths count as read, so git's ignore files do not hide them.
     pub fn add(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        {
+            let mut read = self.read.write().unwrap_or_else(PoisonError::into_inner);
+            read.trees.extend(paths.iter().cloned());
+        }
         self.add_all(paths.iter().map(|path| (path, true)))
     }
 
     /// Watches what `inputs` names as [`WatchHandle::add`] does, except that a listed
     /// directory is watched for its own entries only.
     pub fn add_inputs(&self, inputs: &Inputs) -> Vec<PathBuf> {
+        {
+            let mut read = self.read.write().unwrap_or_else(PoisonError::into_inner);
+            read.files.extend(inputs.files.iter().cloned());
+            read.dirs.extend(inputs.dirs.iter().cloned());
+            read.trees.extend(inputs.trees.iter().cloned());
+        }
         let deep = inputs.files.iter().chain(&inputs.trees).map(|p| (p, true));
         self.add_all(deep.chain(inputs.dirs.iter().map(|p| (p, false))))
     }
 
     /// Replaces the ignore rules with `ignore` and what is watched with `roots`, recursively;
-    /// everything else stops being watched until it is added again. Returns the roots watched.
+    /// everything else stops being watched, and counting as read, until it is added again.
+    /// Returns the roots watched.
     pub fn set(&self, roots: &[PathBuf], ignore: Ignore) -> Vec<PathBuf> {
         *self.ignore.write().unwrap_or_else(PoisonError::into_inner) = ignore;
+        *self.read.write().unwrap_or_else(PoisonError::into_inner) = Read::default();
         {
             let Ok(mut watched) = self.watched.lock() else {
                 return Vec::new();
@@ -251,7 +482,7 @@ impl WatchHandle {
             watched.files.clear();
             watched.missing.clear();
         }
-        self.add(roots)
+        self.add_all(roots.iter().map(|path| (path, true)))
     }
 
     /// Each path with whether a directory is watched recursively.
@@ -345,6 +576,7 @@ impl Watcher {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = request.ignore;
         let ignore = handle.ignore.clone();
+        let read = handle.read.clone();
         let watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
                 Ok(event) => {
@@ -352,11 +584,19 @@ impl Watcher {
                         return;
                     }
                     let ignore = ignore.read().unwrap_or_else(PoisonError::into_inner);
+                    for path in &event.paths {
+                        ignore.forget(path);
+                    }
+                    let read = read.read().unwrap_or_else(PoisonError::into_inner);
+                    let hidden = |path: &Path| {
+                        ignore.is_ignored(path)
+                            || (!read.covers(path) && ignore.is_gitignored(path))
+                    };
                     // Every path is checked, so each content is recorded.
                     let changed: Vec<_> = event
                         .paths
                         .iter()
-                        .filter(|path| !ignore.is_ignored(path) && contents.changed(path))
+                        .filter(|path| !hidden(path) && contents.changed(path))
                         .map(|path| ignore.relative(path))
                         .collect();
                     if !changed.is_empty() {
@@ -428,6 +668,171 @@ mod tests {
         assert!(!ignore.is_ignored(Path::new("/app/.dist.trug-staging-1/a.js")));
         assert!(!ignore.is_ignored(Path::new("/app/style/main.scss")));
         assert!(!ignore.is_ignored(Path::new("/app/src/lib.rs")));
+    }
+
+    /// A fresh directory under the temp dir, canonical.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trug-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn gitignore_rules_follow_git() {
+        let repo = temp("git-rules");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        write(
+            &repo.join(".gitignore"),
+            "*.db*\n.claude/\nbuild\n!keep.db\n",
+        );
+        write(&repo.join("site/.gitignore"), "gen/\n!build\n");
+        write(&repo.join("site/.ignore"), "notes.md\n");
+        write(&repo.join(".git/info/exclude"), "local.txt\n");
+        std::fs::create_dir_all(repo.join("site/gen")).unwrap();
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::create_dir_all(repo.join("site/build")).unwrap();
+        let git = GitIgnore::default();
+        assert!(git.is_ignored(&repo.join("app.db")));
+        assert!(git.is_ignored(&repo.join("site/app.db-wal")));
+        assert!(!git.is_ignored(&repo.join("keep.db")));
+        assert!(git.is_ignored(&repo.join(".claude/settings.json")));
+        assert!(git.is_ignored(&repo.join("site/gen/a.css")));
+        assert!(git.is_ignored(&repo.join("site/notes.md")));
+        assert!(git.is_ignored(&repo.join("site/local.txt")));
+        // A nearer file re-includes what a farther one ignores.
+        assert!(!git.is_ignored(&repo.join("site/build/a.css")));
+        assert!(git.is_ignored(&repo.join("build/a.css")));
+        assert!(!git.is_ignored(&repo.join("site/index.html")));
+        assert!(!git.is_ignored(&repo.join("site/gen.scss")));
+
+        // Edited, the file is read again once the watcher sees it.
+        write(&repo.join("site/.gitignore"), "index.html\n");
+        assert!(!git.is_ignored(&repo.join("site/index.html")));
+        git.forget(&repo.join("site/.gitignore"));
+        assert!(git.is_ignored(&repo.join("site/index.html")));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn outside_a_repository_only_ignore_files_count() {
+        let dir = temp("no-git");
+        write(&dir.join(".gitignore"), "a.txt\n");
+        write(&dir.join(".ignore"), "b.txt\n");
+        let git = GitIgnore::default();
+        assert!(!git.is_ignored(&dir.join("a.txt")));
+        assert!(git.is_ignored(&dir.join("b.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_names_redundant_ignores_and_root_watches() {
+        let root = temp("lint");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        write(&root.join(".gitignore"), "*.db*\n.claude/\n");
+        let ignore = Ignore::new(
+            &root,
+            &[],
+            vec![root.join("dist"), root.join("target"), root.join(".git")],
+            Some(&root.join("dist")),
+        )
+        .unwrap()
+        .with_gitignore(true);
+        let watch = config::Watch {
+            watch: Some(vec![".".into(), "../shared".into(), "style".into()]),
+            ignore: [
+                "target",
+                "dist/**",
+                "./.git/",
+                "**/target",
+                "*.db*",
+                ".claude/**",
+                "generated/**",
+                "*.tmp",
+                "{a,b}",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..config::Watch::default()
+        };
+        let warnings = lint(&watch, &root, &ignore);
+        let named: Vec<_> = warnings
+            .iter()
+            .map(|w| w.split('`').nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "target",
+                "dist/**",
+                "./.git/",
+                "**/target",
+                "*.db*",
+                ".claude/**",
+                "."
+            ]
+        );
+        assert!(warnings[0].contains("always ignored"), "{}", warnings[0]);
+        assert!(
+            warnings[4].contains("git's ignore files"),
+            "{}",
+            warnings[4]
+        );
+        assert!(warnings[6].contains("project root"), "{}", warnings[6]);
+
+        // Without git's files honoured, those entries do something.
+        let plain = Ignore::new(&root, &[], vec![root.join("target")], None).unwrap();
+        let watch = config::Watch {
+            ignore: vec!["*.db*".into(), "target".into()],
+            ..config::Watch::default()
+        };
+        assert_eq!(lint(&watch, &root, &plain).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitignored_changes_are_skipped_unless_a_step_reads_them() {
+        let dir = temp("git-skip");
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        write(&dir.join(".gitignore"), "*.db\ngen/\n");
+        write(&dir.join("gen/out.css"), "a");
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.clone()],
+                ignore: Ignore::new(&dir, &[], vec![dir.join(".git")], None)
+                    .unwrap()
+                    .with_gitignore(true),
+                debounce: Duration::from_millis(50),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            move |changed: &[PathBuf]| {
+                let _ = tx.send(changed.to_vec());
+                Ok::<_, String>(true)
+            },
+            || {},
+        )
+        .unwrap();
+        std::fs::write(dir.join("app.db"), "1").unwrap();
+        std::fs::write(dir.join("gen/out.css"), "b").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
+
+        let mut inputs = Inputs::new();
+        inputs.files.insert(dir.join("gen/out.css"));
+        handle.add_inputs(&inputs);
+        std::fs::write(dir.join("app.db"), "2").unwrap();
+        std::fs::write(dir.join("gen/out.css"), "c").unwrap();
+        let changed = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(changed, [PathBuf::from("gen/out.css")]);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -67,7 +67,10 @@ answers itself, but not to proxied ones. The content type comes from the file ex
   nearest existing directory, so creating it rebuilds.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
   in the project root, the app's cargo target directory, the `outputs` of
-  `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`.
+  `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`. Paths git
+  ignores (`.gitignore`, `.ignore`, `.git/info/exclude` and git's global
+  excludes file) are ignored too, unless a build step reads them;
+  `[watch] gitignore = false` turns that off.
 - **What counts as a change:** a file whose content differs from what was last
   seen. Rewriting a file with the same bytes is not a change.
 - **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.

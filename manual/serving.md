@@ -33,8 +33,9 @@ trug injects a small live-reload script into the HTML it serves, listening on
 `/_trug/reload`. Pass `trug serve --no-watch` to serve the initial build only,
 with no file watching and no injected script.
 
-`dist`, its staging directories, `target` and `.git` are never watched. Ignore
-more with globs, in `Trug.toml` or for one run:
+`dist`, its staging directories, `target` and `.git` are never watched, and
+neither is what git ignores unless the build reads it (`[watch] gitignore =
+false` turns that off). Ignore more with globs, in `Trug.toml` or for one run:
 
 ```toml
 [watch]

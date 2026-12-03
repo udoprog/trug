@@ -642,7 +642,10 @@ impl WatchSettings {
         patterns.extend(self.flags.iter().cloned());
         let mut ignored = self.ignored.clone();
         ignored.extend(trug::hooks::all_outputs(hooks, &self.root));
-        trug::watch::Ignore::new(&self.root, &patterns, ignored, Some(&self.dist))
+        Ok(
+            trug::watch::Ignore::new(&self.root, &patterns, ignored, Some(&self.dist))?
+                .with_gitignore(watch.gitignore.unwrap_or(true)),
+        )
     }
 }
 
@@ -731,6 +734,13 @@ fn start_watch(
         .map_or_else(|| request.config.hooks.clone(), |c| c.hooks.clone());
     let mut watch = settings.roots(&applied);
     let ignore = settings.ignore(&applied, &applied_hooks)?;
+    let file = pipeline.config_read_path().map_or_else(
+        || trug::config::FILE_NAME.to_owned(),
+        |path| shown_path(&settings.root, path),
+    );
+    for warning in trug::watch::lint(&applied, &settings.root, &ignore) {
+        term.warning(&format!("{file}: {warning}"));
+    }
     let debounce = applied.debounce_ms.map_or(
         trug::watch::DEFAULT_DEBOUNCE,
         std::time::Duration::from_millis,
@@ -801,6 +811,7 @@ fn start_watch(
                     };
                     if read.watch.watch != applied.watch
                         || read.watch.ignore != applied.ignore
+                        || read.watch.gitignore != applied.gitignore
                         || outputs(&read.hooks) != outputs(&applied_hooks)
                     {
                         match settings.ignore(&read.watch, &read.hooks) {

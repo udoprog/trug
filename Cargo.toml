@@ -35,6 +35,7 @@ clap = { version = "4.6.8", features = ["derive"] }
 flate2 = "1.1.11"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 globset = "0.4.16"
+ignore = "0.4.35"
 libc = "0.2.191"
 musli = { version = "0.2.1", features = ["json"] }
 notify = "8.2.0"

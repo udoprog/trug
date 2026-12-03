@@ -72,6 +72,9 @@ pub struct Watch {
     /// Glob patterns, relative to `Trug.toml`, of paths whose changes are ignored.
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// Whether changes git's ignore files ignore are ignored too, unless a step reads them;
+    /// true by default.
+    pub gitignore: Option<bool>,
     /// Quiet time before a rebuild starts, in milliseconds; 200 by default.
     pub debounce_ms: Option<u64>,
 }

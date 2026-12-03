@@ -40,8 +40,9 @@ port = 8080
 headers = { "Cross-Origin-Opener-Policy" = "same-origin" }
 
 [watch]
-watch = [".", "../shared/style"]
+watch = ["../shared/style"]
 ignore = ["generated/**"]
+gitignore = true
 debounce_ms = 200
 
 [[proxy]]
@@ -156,6 +157,7 @@ outputs = ["style/_generated.scss"]
 | --- | --- | --- | --- |
 | `watch` | array of paths | the project root | Paths to watch recursively (non-existent paths are skipped). Files that a build step reads outside these paths are watched automatically too. |
 | `ignore` | array of globs | `[]` | Paths whose changes are ignored, relative to the project root. A path is ignored when it or any parent directory matches. `--ignore` adds to the list. |
+| `gitignore` | bool | `true` | Also ignore changes to what git ignores, unless a build step reads it. `false` watches git-ignored paths too. |
 | `debounce_ms` | integer | `200` | Milliseconds of quiet after a change before a rebuild starts. |
 
 When `watch` is omitted, only edits to files that a build step actually read
@@ -164,9 +166,26 @@ step read triggers a full rebuild—useful for inputs trug cannot track
 automatically, such as files read by a hook without `inputs`; see
 [Watching and rebuilding](serve.md#watching-and-rebuilding).
 
+Leave the project root out of `watch`: trug already watches what the build
+reads, and listing the root makes every unread change rebuild everything.
+
 Globs follow the usual syntax (`*`, `?`, `**`, `[abc]`, `{a,b}`); `*` also
 matches across `/`. `dist`, its staging directories, `target`, `.git` and the
 app's cargo target directory are always ignored.
+
+With `gitignore` on, trug reads git's ignore files the way git does: the
+`.gitignore` files from the repository's root down to each path (so a
+`.gitignore` above the project root counts), `.git/info/exclude`, git's global
+excludes file, and `.ignore` files, which count outside a git repository too.
+A change to a path they ignore is skipped unless a build step read the path or a
+module is granted it, so a git-ignored file that the build reads, such as
+generated CSS, still rebuilds.
+
+`trug serve` warns at start about `[watch]` entries that do nothing or slow
+the dev loop: an `ignore` entry for a path that is always ignored (such as
+`"target"` or `"dist"`) or that git's ignore files appear to cover (such as
+`"*.db*"` when `.gitignore` lists it), and a `watch` entry naming the project
+root (such as `"."`).
 
 ## proxy
 
