@@ -129,13 +129,13 @@ fn build_swap_and_failures() {
         String::from_utf8_lossy(&output.stderr)
     );
     let first = listing(&dist);
-    assert_eq!(first.len(), 3, "{first:?}");
+    assert_eq!(first.len(), 4, "{first:?}");
     let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
     assert!(!index.contains("_trug/reload"));
     assert!(index.starts_with("<!DOCTYPE html>\r\n<html>\r\n<head>\r\n  <meta charset=\"utf-8\">\r\n  <title>Fixture</title>\r\n  "));
     assert!(index.ends_with("\r\n</head>\r\n<body>\r\n</body>\r\n</html>\r\n"));
     assert!(!index.contains("data-trug"));
-    for name in first.iter().filter(|n| *n != "index.html") {
+    for name in first.iter().filter(|n| *n != "index.html" && *n != ".trug") {
         assert!(index.contains(name.as_str()), "{index}");
     }
 
@@ -167,7 +167,7 @@ fn build_swap_and_failures() {
         String::from_utf8_lossy(&output.stderr)
     );
     let second = listing(&dist);
-    assert_eq!(second.len(), 3);
+    assert_eq!(second.len(), 4);
     assert_ne!(second, first);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Generating bindings"));
 }
