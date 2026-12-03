@@ -755,6 +755,11 @@ fn start_watch(
         paths
     };
     let handle = trug::watch::WatchHandle::default();
+    // A file the build writes outside dist is no source change.
+    pipeline.on_write({
+        let handle = handle.clone();
+        move |path, bytes| handle.expect_write(path, bytes)
+    });
     let extra = fixed_paths(&request.config);
     let watcher = trug::watch::Watcher::start(
         trug::watch::WatchRequest {

@@ -22,6 +22,10 @@
 //!   discovers those crates through `cargo metadata`, so styles follow your
 //!   dependency graph and its versions without npm or copied files. Stylesheets
 //!   tied to a Cargo feature drop out when that feature is off.
+//! - **Class names checked by the compiler.** With `[style] classes`, trug
+//!   writes your stylesheets' classes into a committed `src/style.rs` as Rust
+//!   constants, so a renamed class is a compile error rather than an unstyled
+//!   element.
 //! - **Failed builds leave your site intact.** Every build writes into a
 //!   temporary staging directory and replaces `dist` only after every step
 //!   succeeds. While serving, a failed build keeps the last working page up and
@@ -155,6 +159,7 @@
 #![doc(html_favicon_url = "https://udoprog.github.io/trug/icon.svg")]
 
 pub mod build;
+pub mod classes;
 pub mod config;
 mod depinfo;
 pub mod dist;
@@ -290,13 +295,25 @@ pub fn compile_with_inputs(
     reporter: &Reporter,
     inputs: &mut Inputs,
 ) -> Result<String, Error> {
-    let entry = std::path::absolute(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
-    inputs.files.insert(inputs::normalize(&entry));
     let importer = match packages {
         Some(packages) => PackageImporter::new(packages, load_paths),
         None => PackageImporter::without_cargo(load_paths),
     };
-    let result = compile_entry(&entry, &importer, style, source_map, reporter);
+    compile_with_importer(entry, &importer, style, source_map, reporter, inputs)
+}
+
+/// [`compile_with_inputs`] with `importer` resolving its URLs.
+pub(crate) fn compile_with_importer(
+    entry: &Path,
+    importer: &PackageImporter,
+    style: OutputStyle,
+    source_map: bool,
+    reporter: &Reporter,
+    inputs: &mut Inputs,
+) -> Result<String, Error> {
+    let entry = std::path::absolute(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
+    inputs.files.insert(inputs::normalize(&entry));
+    let result = compile_entry(&entry, importer, style, source_map, reporter);
     inputs.extend(importer.inputs());
     result
 }

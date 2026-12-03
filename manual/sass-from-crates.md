@@ -109,6 +109,40 @@ build (matching `cargo tree -e features`). Pass your Cargo feature flags to trug
 (`-F`, `--no-default-features`, `--all-features`) and the compiled CSS stays in
 sync with the compiled Rust.
 
+## Class constants
+
+Rust code that names CSS classes as strings drifts from the stylesheet. With
+`[style] classes` trug writes a constant for each of the app's own classes:
+
+```toml
+[style]
+classes = true
+prefix = "app-"
+```
+
+```rust
+mod style;
+
+html! { <nav class={style::SIDE_BAR}>...</nav> }
+```
+
+Each build compiles the stylesheets, then rewrites `src/style.rs` when the
+app's classes changed, before cargo runs. A class that a crate's stylesheet
+writes out is the crate's and gets no constant here; the crate keeps its own.
+
+**Commit `src/style.rs`.** It is an ordinary source file, so `cargo check`,
+clippy, `cargo test` and rust-analyzer work in a fresh checkout without trug.
+In CI, build with `--locked`: it fails, naming the file, when the stylesheets
+changed and `src/style.rs` was not regenerated and committed with them.
+
+```sh
+trug build --release --locked
+```
+
+A class with no Rust name (`.sm\:p-4`) or without the prefix fails the build;
+`exclude = ["pattern-*"]` leaves such classes out. All keys are in
+[Trug.toml](reference/trug-toml.md#style).
+
 ## Building just the stylesheet
 
 `trug css` compiles one stylesheet with `pkg:` URLs, without building an app.

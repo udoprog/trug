@@ -42,7 +42,7 @@ so the Sass sees the same features as the wasm.
 | `-F`, `--features A,B` | none | Features to enable; comma-separated, repeatable. |
 | `--all-features` | off | As in cargo. |
 | `--no-default-features` | off | As in cargo. |
-| `--locked` | off | As in cargo. For `build` and `serve` it also fails when `Trug.lock` would change. |
+| `--locked` | off | As in cargo. For `build` and `serve` it also fails when `Trug.lock` would change, or when the [`[style] classes`](trug-toml.md#style) file is stale. |
 | `--offline` | off | As in cargo, for the app and the modules' workspace. |
 
 ## trug build

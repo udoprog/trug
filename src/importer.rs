@@ -1,7 +1,7 @@
 //! A sasso importer that adds `pkg:<crate>` URLs to the file system's.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,10 @@ pub struct PackageImporter {
     inputs: RefCell<Inputs>,
     /// Whether there is a Cargo project; without one a `pkg:` URL is an error saying so.
     cargo: bool,
+    /// The app's package, whose stylesheets are not a library's.
+    app: Option<String>,
+    /// The classes the libraries' stylesheets loaded so far spell out.
+    library_classes: RefCell<BTreeSet<String>>,
 }
 
 impl PackageImporter {
@@ -64,7 +68,29 @@ impl PackageImporter {
             load_paths,
             inputs: RefCell::new(Inputs::new()),
             cargo: true,
+            app: None,
+            library_classes: RefCell::new(BTreeSet::new()),
         }
+    }
+
+    /// Counts the stylesheets of package `app` as the app's own in
+    /// [`PackageImporter::library_classes`].
+    pub fn with_app(mut self, app: Option<&str>) -> Self {
+        self.app = app.map(normalize);
+        self
+    }
+
+    /// The classes spelled out as `.name` in the stylesheets loaded so far from a package's
+    /// style directory, the app's own package excepted; see [`crate::classes::sass_classes`].
+    pub fn library_classes(&self) -> BTreeSet<String> {
+        self.library_classes.borrow().clone()
+    }
+
+    /// Whether `path` is in a style directory of a package other than the app.
+    fn in_library(&self, path: &Path) -> bool {
+        self.packages.values().any(|package| {
+            Some(&package.name) != self.app.as_ref() && path.starts_with(&package.dir)
+        })
     }
 
     /// An importer for a page without a Cargo project: plain files only.
@@ -193,6 +219,14 @@ impl Importer for PackageImporter {
 
     fn load(&self, canonical: &CanonicalUrl) -> Result<Option<ImporterResult>, ImporterError> {
         if self.gated_off.contains(canonical.as_str()) {
+            // Its classes are still a library's, should the app style them itself.
+            let path = Path::new(canonical.as_str());
+            if self.in_library(path) {
+                self.inputs.borrow_mut().files.insert(path.to_owned());
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    crate::classes::sass_classes(&text, &mut self.library_classes.borrow_mut());
+                }
+            }
             return Ok(Some(ImporterResult {
                 contents: String::new(),
                 syntax: Syntax::Scss,
@@ -200,11 +234,18 @@ impl Importer for PackageImporter {
             }));
         }
         let Some(rest) = canonical.as_str().strip_prefix(SCHEME) else {
-            self.inputs
-                .borrow_mut()
-                .files
-                .insert(PathBuf::from(canonical.as_str()));
-            return self.fs.load(canonical);
+            let path = PathBuf::from(canonical.as_str());
+            self.inputs.borrow_mut().files.insert(path.clone());
+            let loaded = self.fs.load(canonical)?;
+            if let Some(loaded) = &loaded
+                && self.in_library(&path)
+            {
+                crate::classes::sass_classes(
+                    &loaded.contents,
+                    &mut self.library_classes.borrow_mut(),
+                );
+            }
+            return Ok(loaded);
         };
         let Some((name, FEATURES)) = rest.split_once('/') else {
             return Ok(None);

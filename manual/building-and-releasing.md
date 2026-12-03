@@ -124,7 +124,9 @@ rustup target add wasm32-unknown-unknown
 trug build --release --locked
 ```
 
-`--locked` fails the build if `Cargo.lock` or `Trug.lock` would need to change.
+`--locked` fails the build if `Cargo.lock` or `Trug.lock` would need to change,
+or if the [`[style] classes`](sass-from-crates.md#class-constants) file is
+stale.
 The first build downloads `wasm-bindgen` and `wasm-opt` into trug's cache;
 caching `~/.cache/trug` between CI runs (or pointing `TRUG_CACHE_DIR` at a
 cached directory) avoids downloading them again.

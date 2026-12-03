@@ -41,6 +41,8 @@ pub enum Error {
     },
     Bindgen(String),
     Css(String),
+    /// `[style] classes` could not be generated, or is stale under `--locked`.
+    Classes(String),
     Modules(crate::modules::Error),
     Config(crate::config::Error),
     /// The build failed with `error` after reading `inputs`.
@@ -59,7 +61,8 @@ impl fmt::Display for Error {
             | Error::Hook(m)
             | Error::Cargo { message: m, .. }
             | Error::Bindgen(m)
-            | Error::Css(m) => m.fmt(f),
+            | Error::Css(m)
+            | Error::Classes(m) => m.fmt(f),
             Error::Modules(error) => error.fmt(f),
             Error::Config(error) => error.fmt(f),
             Error::Failed { error, .. } => error.fmt(f),
@@ -242,7 +245,12 @@ pub struct Pipeline {
     read_path: Option<PathBuf>,
     /// The config file's warnings the last build gave, so a rebuild repeats none of them.
     warned: Vec<String>,
+    /// Told of each file trug writes outside dist, before it is written.
+    on_write: Option<OnWrite>,
 }
+
+/// See [`Pipeline::on_write`].
+type OnWrite = Box<dyn Fn(&Path, &[u8]) + Send>;
 
 /// The `Trug.toml` a [`Pipeline`] reads again before each build, as
 /// [`crate::config::read`] reads it.
@@ -304,7 +312,14 @@ impl Pipeline {
             read: None,
             read_path: None,
             warned: Vec::new(),
+            on_write: None,
         }
+    }
+
+    /// Calls `f` with each file a build writes outside dist (the `[style] classes` file) and
+    /// its new contents, just before writing it: a watcher can expect the change.
+    pub fn on_write(&mut self, f: impl Fn(&Path, &[u8]) + Send + 'static) {
+        self.on_write = Some(Box::new(f));
     }
 
     /// Reads `file` at the start of every build, so its edits apply to the next one; a file
@@ -389,6 +404,7 @@ impl Pipeline {
             read,
             read_path,
             warned,
+            on_write,
         } = self;
         if let Some(file) = config_file {
             // Until it loads, what the last good plan read is still watched.
@@ -559,6 +575,9 @@ impl Pipeline {
             None => None,
         };
         let metadata_hash = metadata.as_ref().map_or([0; 32], |(_, hash)| *hash);
+        let app_package = module_package(&query, metadata.as_ref().map(|(m, _)| &**m))
+            .filter(|_| plan.rust_app)
+            .map(|package| package.name);
 
         records.styles.resize_with(plan.styles.len(), Slot::default);
         let mut styles: Vec<_> = plan
@@ -604,6 +623,7 @@ impl Pipeline {
                             run_style(
                                 style,
                                 packages.as_ref().and_then(Option::as_deref),
+                                app_package.as_deref(),
                                 &public_url,
                                 !request.release,
                                 reporter,
@@ -625,6 +645,10 @@ impl Pipeline {
                 timer.report.reused.push(id);
             }
             steps.push((id, outputs.unwrap_or_default()));
+        }
+
+        if let Some(path) = request.config.style.classes_path() {
+            write_classes(request, &plan, path, &steps, on_write.as_ref())?;
         }
 
         // Only an app's metadata reaches cargo and the modules.
@@ -1386,35 +1410,53 @@ fn run_styles(
 ) -> Result<Vec<Outputs>, Error> {
     styles
         .iter()
-        .map(|style| run_style(style, packages, public_url, source_map, reporter, inputs))
+        .map(|style| {
+            run_style(
+                style, packages, None, public_url, source_map, reporter, inputs,
+            )
+        })
         .collect()
 }
 
-/// Compiles or copies a style under a hashed name, with the link replacing its directive.
-/// Without `packages` (no Cargo project), `pkg:` URLs fail.
+/// Compiles or copies a style under a hashed name, with the link replacing its directive, and
+/// finds its own classes: those of package `app` count as its own. Without `packages` (no
+/// Cargo project), `pkg:` URLs fail.
 fn run_style(
     style: &Style,
     packages: Option<&[StylePackage]>,
+    app: Option<&str>,
     public_url: &str,
     source_map: bool,
     reporter: &Reporter,
     inputs: &mut Inputs,
 ) -> Result<Outputs, Error> {
     {
-        let contents = if style.scss {
-            crate::compile_with_inputs(
+        let (contents, classes) = if style.scss {
+            let importer = match packages {
+                Some(packages) => crate::PackageImporter::new(packages.to_vec(), Vec::new()),
+                None => crate::PackageImporter::without_cargo(Vec::new()),
+            }
+            .with_app(app);
+            let css = crate::compile_with_importer(
                 &style.path,
-                packages.map(<[_]>::to_vec),
-                Vec::new(),
+                &importer,
                 crate::OutputStyle::Expanded,
                 source_map,
                 reporter,
                 inputs,
             )
-            .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?
+            .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?;
+            let mut classes = crate::classes::css_classes(&css);
+            for class in importer.library_classes() {
+                classes.remove(&class);
+            }
+            (css, classes)
         } else {
             inputs.files.insert(absolute(&style.path));
-            std::fs::read_to_string(&style.path).map_err(|e| Error::Io(style.path.clone(), e))?
+            let css = std::fs::read_to_string(&style.path)
+                .map_err(|e| Error::Io(style.path.clone(), e))?;
+            let classes = crate::classes::css_classes(&css);
+            (css, classes)
         };
         let stem = style
             .path
@@ -1429,8 +1471,62 @@ fn run_style(
             OutputKind::Style,
         );
         outputs.links.push((style.at, link));
+        outputs.value = Value::Classes(Arc::new(classes));
         Ok(outputs)
     }
+}
+
+/// Writes `[style] classes` to `path`, relative to the app's package directory, from the
+/// styles' classes in `steps`, unless it already holds them; with `--locked` a stale file is
+/// an error instead.
+fn write_classes(
+    request: &BuildRequest,
+    plan: &Plan,
+    path: &Path,
+    steps: &[(StepId, Outputs)],
+    on_write: Option<&OnWrite>,
+) -> Result<(), Error> {
+    if !plan.rust_app {
+        return Err(Error::Classes(
+            "[style] classes needs a Rust app: the page has no rel=\"rust\" link and no \
+             Cargo.toml beside it"
+                .into(),
+        ));
+    }
+    let package = absolute(&plan.manifest);
+    let path = package.parent().unwrap_or(Path::new("")).join(path);
+    let classes = steps.iter().flat_map(|(_, outputs)| match &outputs.value {
+        Value::Classes(classes) => classes.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    });
+    let style = &request.config.style;
+    let naming = crate::classes::Naming {
+        prefix: style.prefix.as_deref(),
+        exclude: &style.exclude,
+    };
+    let contents = crate::classes::render(classes, &naming)
+        .map_err(|e| Error::Classes(format!("[style] classes: {e}")))?;
+    if crate::classes::is_fresh(&path, &contents) {
+        return Ok(());
+    }
+    if request.query.locked {
+        return Err(Error::Classes(format!(
+            "{} is out of date with the stylesheets (--locked); build without --locked and \
+             commit it",
+            path.display()
+        )));
+    }
+    if let Some(on_write) = on_write {
+        on_write(&path, contents.as_bytes());
+    }
+    crate::write_atomic(&path, &contents).map_err(|e| Error::Classes(e.to_string()))?;
+    request
+        .reporter
+        .emit(&Event::Info(&format!("wrote {}", path.display())));
+    // Cargo reads it next; written within the racy margin of that step's start, it would
+    // count as changed while cargo ran and rerun it on the next build.
+    std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
+    Ok(())
 }
 
 /// Runs `hook`, returning what it wrote into staging: the files it added or changed.
@@ -2487,6 +2583,167 @@ mod tests {
             "p { d: e }\n"
         );
         assert!(!out.contains("data-trug") && !out.contains(".scss"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn dep_a(features: &[&str]) -> StylePackage {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
+        StylePackage {
+            name: "dep-a".into(),
+            version: "1.0.0".into(),
+            entry: dir.join("_index.scss"),
+            gate: [(dir.join("_gated.scss"), "extra".to_owned())].into(),
+            dir,
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+        }
+    }
+
+    fn style_classes(outputs: &Outputs) -> Vec<String> {
+        match &outputs.value {
+            Value::Classes(classes) => classes.iter().cloned().collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stylesheets_own_classes_leave_out_its_packages() {
+        let root = std::env::temp_dir().join(format!("trug-own-classes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("main.scss"),
+            "@use \"pkg:dep-a\" as a;\n@use \"pkg:dep-a/helper\";\n@use \"pkg:dep-a/uses_gated\";\n\
+             .app-x { a: b }\n\
+             .app-bar .a-base, .helper.app-mod { a: b }\n\
+             .app-ext { @extend .helper; }\n\
+             .a-gated { a: b }\n",
+        )
+        .unwrap();
+        let style = Style {
+            at: 0,
+            scss: true,
+            path: root.join("main.scss"),
+        };
+        let run = |packages: &[StylePackage], app: Option<&str>| {
+            let outputs = run_style(
+                &style,
+                Some(packages),
+                app,
+                "/",
+                false,
+                &Reporter::default(),
+                &mut Inputs::new(),
+            )
+            .unwrap();
+            style_classes(&outputs)
+        };
+        // `_gated.scss` is off, but its class is still dep-a's.
+        assert_eq!(
+            run(&[dep_a(&[])], None),
+            ["app-bar", "app-ext", "app-mod", "app-x"]
+        );
+        // The app's own package's stylesheets are the app's.
+        let all = run(&[dep_a(&[])], Some("dep_a"));
+        assert!(all.contains(&"a-base".to_owned()), "{all:?}");
+        assert!(all.contains(&"helper".to_owned()), "{all:?}");
+
+        std::fs::write(root.join("plain.css"), ".p-one, .p-two:hover { d: e }\n").unwrap();
+        let plain = Style {
+            at: 1,
+            scss: false,
+            path: root.join("plain.css"),
+        };
+        let outputs = run_style(
+            &plain,
+            None,
+            None,
+            "/",
+            false,
+            &Reporter::default(),
+            &mut Inputs::new(),
+        )
+        .unwrap();
+        assert_eq!(style_classes(&outputs), ["p-one", "p-two"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classes_are_written_only_when_stale_and_fail_when_locked() {
+        let root = std::env::temp_dir().join(format!("trug-write-classes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let mut config = Config::default();
+        config.style.classes = Some(crate::config::Classes::Path("gen/classes.rs".into()));
+        config.style.prefix = Some("app-".into());
+        let mut request = BuildRequest {
+            config,
+            root: root.clone(),
+            query: Query::default(),
+            release: false,
+            jobs: None,
+            public_url: None,
+            quiet: true,
+            color: false,
+            reporter: Reporter::default(),
+        };
+        let paths = request.config.paths(&root);
+        let plan = Plan::new(&[], &paths).unwrap();
+        assert!(plan.rust_app);
+        let classes = |names: &[&str]| {
+            let outputs = Outputs {
+                value: Value::Classes(Arc::new(names.iter().map(|n| (*n).to_owned()).collect())),
+                ..Outputs::default()
+            };
+            vec![
+                (StepId::Style(0), outputs),
+                (StepId::Hooks, Outputs::default()),
+            ]
+        };
+        let path = request.config.style.classes_path().unwrap().to_owned();
+        let target = root.join("gen/classes.rs");
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = written.clone();
+        let on_write: OnWrite = Box::new(move |path: &Path, bytes: &[u8]| {
+            seen.lock().unwrap().push((path.to_owned(), bytes.len()));
+        });
+        let write = |request: &BuildRequest, steps: &[(StepId, Outputs)]| {
+            write_classes(request, &plan, &path, steps, Some(&on_write))
+        };
+
+        write(&request, &classes(&["app-b", "app-a"])).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.starts_with(crate::classes::HEADER), "{text}");
+        assert!(text.contains("pub const A: &str = \"app-a\";"), "{text}");
+        assert_eq!(written.lock().unwrap().len(), 1);
+        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+
+        // Unchanged: not written again.
+        write(&request, &classes(&["app-a", "app-b"])).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_eq!(written.lock().unwrap().len(), 1);
+
+        // Stale under --locked: an error naming the file, which is left alone.
+        request.query.locked = true;
+        let error = write(&request, &classes(&["app-a"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("gen/classes.rs") && error.contains("--locked"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        // Fresh under --locked is fine.
+        write(&request, &classes(&["app-a", "app-b"])).unwrap();
+
+        request.query.locked = false;
+        let error = write(&request, &classes(&["app-a", "other"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(".other"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

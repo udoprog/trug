@@ -25,6 +25,8 @@ pub struct Config {
     #[serde(default)]
     pub watch: Watch,
     #[serde(default)]
+    pub style: Style,
+    #[serde(default)]
     pub hooks: Vec<Hook>,
     #[serde(default)]
     pub proxy: Vec<Proxy>,
@@ -54,6 +56,39 @@ pub struct Build {
     /// A path inside dist, such as `404.html`, that gets a copy of the built index.html: the
     /// page static hosts like GitHub Pages serve for unknown paths.
     pub not_found: Option<PathBuf>,
+}
+
+/// `[style]`: what trug derives from the app's stylesheets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Style {
+    /// Generate the app's class constants: `true` for `src/style.rs`, or a path relative to
+    /// the app's package directory.
+    pub classes: Option<Classes>,
+    /// Stripped from each constant's name; an app class without it is an error.
+    pub prefix: Option<String>,
+    /// Patterns (`*` matches any run of characters) of app classes that get no constant.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl Style {
+    /// The generated file relative to the app's package directory, when it is on.
+    pub fn classes_path(&self) -> Option<&Path> {
+        match &self.classes {
+            None | Some(Classes::On(false)) => None,
+            Some(Classes::On(true)) => Some(Path::new(crate::classes::DEFAULT_PATH)),
+            Some(Classes::Path(path)) => Some(path),
+        }
+    }
+}
+
+/// `[style] classes`: on or off, or the path to write.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged, expecting = "true, false or a path such as \"src/style.rs\"")]
+pub enum Classes {
+    On(bool),
+    Path(PathBuf),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -398,6 +433,7 @@ impl Config {
             ("build", keys::<Build>()),
             ("serve", keys::<Serve>()),
             ("watch", keys::<Watch>()),
+            ("style", keys::<Style>()),
         ] {
             if let Some(toml::Value::Table(inner)) = table.get_mut(name) {
                 retain_known(inner, name, known, &mut skipped);
@@ -822,6 +858,29 @@ root = ".."
             keys::<Hook>(),
             ["stage", "command", "command_arguments", "inputs", "outputs"]
         );
+    }
+
+    #[test]
+    fn style_classes_is_a_switch_or_a_path() {
+        let style = |text: &str| Config::parse(text).map(|c| c.style);
+        assert_eq!(style("").unwrap().classes_path(), None);
+        assert_eq!(
+            style("[style]\nclasses = false").unwrap().classes_path(),
+            None
+        );
+        assert_eq!(
+            style("[style]\nclasses = true").unwrap().classes_path(),
+            Some(Path::new("src/style.rs"))
+        );
+        let custom = style(
+            "[style]\nclasses = \"src/ui/style.rs\"\nprefix = \"app-\"\nexclude = [\"auth-*\"]",
+        )
+        .unwrap();
+        assert_eq!(custom.classes_path(), Some(Path::new("src/ui/style.rs")));
+        assert_eq!(custom.prefix.as_deref(), Some("app-"));
+        assert_eq!(custom.exclude, ["auth-*"]);
+        assert!(style("[style]\nclasses = 1").is_err());
+        assert!(style("[style]\nclass = true").is_err());
     }
 
     #[test]

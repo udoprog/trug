@@ -25,6 +25,10 @@ configuration layout and HTML directive style. What trug provides:
   discovers those crates through `cargo metadata`, so styles follow your
   dependency graph and its versions without npm or copied files. Stylesheets
   tied to a Cargo feature drop out when that feature is off.
+- **Class names checked by the compiler.** With `[style] classes`, trug
+  writes your stylesheets' classes into a committed `src/style.rs` as Rust
+  constants, so a renamed class is a compile error rather than an unstyled
+  element.
 - **Failed builds leave your site intact.** Every build writes into a
   temporary staging directory and replaces `dist` only after every step
   succeeds. While serving, a failed build keeps the last working page up and

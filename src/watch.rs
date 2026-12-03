@@ -333,10 +333,13 @@ impl Contents {
 }
 
 fn hash_file(path: &Path) -> Option<u64> {
-    let bytes = std::fs::read(path).ok()?;
+    Some(hash_bytes(&std::fs::read(path).ok()?))
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
-    Some(hasher.finish())
+    hasher.finish()
 }
 
 /// Runs `build` with the changed paths after changes: waits for `debounce` of quiet, builds,
@@ -395,6 +398,8 @@ pub struct WatchHandle {
     /// What the build reads or is granted, which git's ignore files never hide. Kept apart
     /// from `watched` for the same reason as `ignore`.
     read: Arc<RwLock<Read>>,
+    /// The watched files' contents, which the event thread compares changes with.
+    contents: Arc<Mutex<Contents>>,
 }
 
 /// Paths a build step reads or is granted.
@@ -431,6 +436,13 @@ struct Watched {
 }
 
 impl WatchHandle {
+    /// Records that trug is about to write `bytes` to `path` itself, so the write is not a
+    /// change.
+    pub fn expect_write(&self, path: &Path, bytes: &[u8]) {
+        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        contents.0.insert(path.to_owned(), Some(hash_bytes(bytes)));
+    }
+
     /// Watches each path not already covered; a file is watched through its directory so
     /// editors that replace it are seen, and a missing path through its nearest existing
     /// ancestor so its creation is seen. Returns the paths that were added.
@@ -567,9 +579,12 @@ impl Watcher {
         let handle = request.handle;
         let reporter = request.reporter;
         let watch_reporter = reporter.clone();
-        let mut contents = Contents::default();
-        for path in &request.paths {
-            contents.scan(path, &request.ignore);
+        let contents = handle.contents.clone();
+        {
+            let mut contents = contents.lock().unwrap_or_else(PoisonError::into_inner);
+            for path in &request.paths {
+                contents.scan(path, &request.ignore);
+            }
         }
         *handle
             .ignore
@@ -593,6 +608,7 @@ impl Watcher {
                             || (!read.covers(path) && ignore.is_gitignored(path))
                     };
                     // Every path is checked, so each content is recorded.
+                    let mut contents = contents.lock().unwrap_or_else(PoisonError::into_inner);
                     let changed: Vec<_> = event
                         .paths
                         .iter()
@@ -964,6 +980,48 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         assert_eq!(*counter.lock().unwrap(), 3);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expected_write_is_no_change() {
+        let dir = std::env::temp_dir().join(format!("trug-watch-expect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let generated = dir.join("style.rs");
+        std::fs::write(&generated, "old").unwrap();
+        let counter = Arc::new(Mutex::new(0u32));
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.clone()],
+                ignore: Ignore::new(&dir, &[], vec![], None).unwrap(),
+                debounce: Duration::from_millis(50),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            {
+                let counter = counter.clone();
+                move |_| {
+                    let mut counter = counter.lock().unwrap();
+                    *counter += 1;
+                    let text = format!("generated {counter}");
+                    handle.expect_write(&generated, text.as_bytes());
+                    std::fs::write(&generated, text).unwrap();
+                    Ok::<_, String>(true)
+                }
+            },
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.scss"), "x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
+        assert_eq!(*counter.lock().unwrap(), 1);
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }

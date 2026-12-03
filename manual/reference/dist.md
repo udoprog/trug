@@ -9,6 +9,7 @@ it leaves in `dist`.
 | --- | --- | --- |
 | `hooks` | `Trug.toml` has `[[hooks]]` | Each hook, in order, in the project root. A hook with `inputs` is skipped when they and its outputs are unchanged. |
 | `styles` | the page has `scss` or `css` directives | Compiles or copies each stylesheet into staging. |
+| classes | `[style] classes` is on | Writes the app's class constants when they changed (fails under `--locked` instead). See [`[style]`](trug-toml.md#style). |
 | `modules` | `Trug.toml` has `[[module]]` | Resolves, obtains and runs each module; writes their files. See [Modules](modules.md). |
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |
 | `wasm-bindgen` | the page is an app | `wasm-bindgen --target web --no-typescript` on the wasm cargo built. |
