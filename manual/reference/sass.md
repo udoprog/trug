@@ -97,3 +97,10 @@ reports for that build (`default` is included when default features are on).
   `sourceMappingURL` comment with the sources embedded.
 - `trug css --style compressed` compresses. `rel="scss"` output is always
   expanded.
+
+## Known issues
+
+- With sasso 0.21.0, an `@extend` of a private placeholder (`%-name` or
+  `%_name`) in a module loaded through `meta.load-css` extends nothing, so the
+  extending rule is missing from the output. `@use` the module instead, use
+  a public placeholder (`%name`), or use a mixin.

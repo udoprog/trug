@@ -110,6 +110,32 @@ fn relative_to_the_entry() {
     assert!(css.contains(".sib"), "{css}");
 }
 
+/// sasso 0.21.0 drops an `@extend` of a private placeholder (`%-x`) when its
+/// module is loaded with `meta.load-css`: the extend pass only lets a private
+/// placeholder match rules scoped to the extending module itself, and
+/// load-css re-emits those rules under a separate copy scope. dart-sass
+/// gives the rule. Fails until sasso is fixed (kanban card 788f1ac2).
+#[test]
+#[ignore = "sasso 0.21.0 bug, card 788f1ac2"]
+fn load_css_extends_private_placeholder() {
+    let part =
+        "@media (width < 40rem) {\n  %-title { color: red; }\n  .a { @extend %-title; }\n}\n";
+    for (tag, source) in [
+        ("load-css-extend-use", "@use \"part\";"),
+        (
+            "load-css-extend-load",
+            "@use \"sass:meta\";\n@include meta.load-css(\"part\");",
+        ),
+    ] {
+        let request = request(source, tag);
+        std::fs::write(request.entry.with_file_name("_part.scss"), part).unwrap();
+        let css = trug::build_css(&request).unwrap();
+        assert!(css.contains("@media (width < 40rem)"), "{tag}: {css}");
+        assert!(css.contains(".a {"), "{tag}: {css}");
+        assert!(css.contains("color: red"), "{tag}: {css}");
+    }
+}
+
 #[test]
 fn features_module_values() {
     let css = build(
