@@ -2,3 +2,7 @@
 $built: "built";
 .lc-button { color: red; }
 .lc-#{$built} { color: blue; }
+.lc-fancy { color: gold; }
+@media print {
+  .lc-fancy, .lc-button { color: black; }
+}

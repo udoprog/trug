@@ -396,9 +396,24 @@ impl Term {
             (WasmOpt::NoApp, ..) => "skipped: no Rust app".to_owned(),
         };
         for stylesheet in &report.stylesheets {
+            let pruned = match &stylesheet.pruned {
+                Some(pruned) if pruned.rules > 0 || !pruned.classes.is_empty() => format!(
+                    " (pruned {} {}, {} {}, {})",
+                    pruned.classes.len(),
+                    if pruned.classes.len() == 1 {
+                        "class"
+                    } else {
+                        "classes"
+                    },
+                    pruned.rules,
+                    if pruned.rules == 1 { "rule" } else { "rules" },
+                    size(pruned.bytes)
+                ),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "{:>12} {} {}",
+                "{:>12} {} {}{pruned}",
                 "stylesheet",
                 stylesheet.source.display(),
                 size(stylesheet.size)
@@ -627,6 +642,7 @@ fn gzip_size(path: &Path, size: u64) -> Option<u64> {
 mod tests {
     use super::*;
     use trug::build::{Output, Stylesheet};
+    use trug::prune::Pruned;
 
     #[derive(Clone, Default)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -897,10 +913,22 @@ mod tests {
                     size: 1,
                 },
             ],
-            stylesheets: vec![Stylesheet {
-                source: "style/app.scss".into(),
-                size: 2048,
-            }],
+            stylesheets: vec![
+                Stylesheet {
+                    source: "style/app.scss".into(),
+                    size: 2048,
+                    pruned: None,
+                },
+                Stylesheet {
+                    source: "style/lib.scss".into(),
+                    size: 1024,
+                    pruned: Some(Pruned {
+                        classes: vec!["lc-a".into(), "lc-b".into()],
+                        rules: 1,
+                        bytes: 512,
+                    }),
+                },
+            ],
             wasm_opt: WasmOpt::Ran,
             wasm_unoptimized: Some(4096),
             ..Report::default()
@@ -919,9 +947,13 @@ mod tests {
             "{text}"
         );
         assert_eq!(lines[2], "  stylesheet style/app.scss 2.0 KiB");
-        assert_eq!(lines[3], "    wasm-opt ran -Oz: 4.0 KiB to 2.0 KiB");
         assert_eq!(
-            lines[4],
+            lines[3],
+            "  stylesheet style/lib.scss 1.0 KiB (pruned 2 classes, 1 rule, 512 B)"
+        );
+        assert_eq!(lines[4], "    wasm-opt ran -Oz: 4.0 KiB to 2.0 KiB");
+        assert_eq!(
+            lines[5],
             format!(
                 "    Finished release build in 1.50s into {}",
                 dist.display()

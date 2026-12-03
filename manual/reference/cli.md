@@ -101,7 +101,8 @@ nothing but `--inventory`. It exits non-zero on any finding: a class no
 source writes (dead), a prefixed class-like string that names no class
 (unknown), a class's name written without its prefix (unprefixed), a class
 without `[style] prefix`, a `[style]` pattern that matches nothing, a stale
-`[style] classes` file, a library class this build leaves out that a source
+`[style] classes` file, a library class this build leaves out (its feature
+is off, or [`[style] prune`](trug-toml.md#pruning) drops it) that a source
 writes (omitted), or a `scss` stylesheet over
 [`[style] budget`](trug-toml.md#style). See [Checking classes in
 CI](../sass-from-crates.md#checking-classes-in-ci) and

@@ -115,8 +115,10 @@ module counts the classes its stylesheets spell out as `.name` instead.
 `trug check` reports **omitted** when an app source writes a crate's constant
 (`lib::class::NAME`, also through `use lib::class;` or `use lib::class::{..}`)
 or its class in a string, and that class is not in the build's CSS and not
-`unstyled`: its stylesheet is [gated](#gate) on a feature that is off, or the
-crate's Sass leaves it out. The reading is lexical: a renamed dependency or a
+`unstyled`: its stylesheet is [gated](#gate) on a feature that is off, the
+crate's Sass leaves it out, or [`[style] prune`](trug-toml.md#pruning) drops
+it. With `prune`, an app drops the crate's rules for the classes no code it
+reaches writes. The reading is lexical: a renamed dependency or a
 glob import is not followed.
 
 ## module

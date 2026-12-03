@@ -173,12 +173,13 @@ outputs = ["style/_generated.scss"]
 | --- | --- | --- | --- |
 | `classes` | bool or path | `false` | Generate a Rust constant for each of the app's own CSS classes. `true` writes `src/style.rs`; a path, such as `"src/ui/style.rs"`, writes there. Relative to the app's package directory (the one holding the `Cargo.toml` the `rel="rust"` link names), not the project root. |
 | `prefix` | string | none | Stripped from each constant's name: with `"app-"`, `.app-side-bar` is `SIDE_BAR`. An app class without the prefix is an error. |
-| `budget` | integer (bytes) | none | The largest each compiled `rel="scss"` stylesheet may be: plain CSS, uncompressed, without the source map dev builds inline. One over it fails `trug build`, `trug serve`'s rebuild and `trug check`, naming the file, its size and the budget. `rel="css"` and `data-cargo-out` stylesheets are not checked. |
+| `budget` | integer (bytes) | none | The largest each compiled `rel="scss"` stylesheet may be: plain CSS, uncompressed, without the source map dev builds inline, after [`prune`](#pruning). One over it fails `trug build`, `trug serve`'s rebuild and `trug check`, naming the file, its size and the budget. `rel="css"` and `data-cargo-out` stylesheets are not checked. |
 | `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
 | `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. |
 | `unprefixed` | array of patterns | `[]` | Words `trug check` should not report as a class written without its prefix: `"button"` beside `.app-button`, when the word is no class. |
 | `sources` | array of paths | `[]` | Rust files or directories, relative to the project root, that `trug check` reads besides the app's own. |
-| `crates` | array of crate names | `[]` | Crates whose library sources `trug check` also reads, such as one that renders the app's markup. Each must be in the app's dependency graph. |
+| `crates` | array of crate names | `[]` | Crates whose library sources `trug check` (and `prune`) also reads, such as one that renders the app's markup. Each must be in the app's dependency graph. |
+| `prune` | bool | `false` | Drop the rules a crate's stylesheets ship for classes no code the app reaches writes; see [Pruning](#pruning). Only crates declaring a [class module](crate-metadata.md#classes) are pruned. |
 
 With `classes` on, the build turns the classes in its `scss` and `css`
 stylesheets' selectors into constants in the file, before cargo runs:
@@ -210,6 +211,46 @@ pub const SIDE_BAR: &str = "app-side-bar";
 
 `trug check` uses the same table: see [trug check](cli.md#trug-check) and
 [Checking classes in CI](../sass-from-crates.md#checking-classes-in-ci).
+
+### Pruning
+
+With `prune = true`, a `scss` stylesheet loses the rules of crates that
+declare a [class module](crate-metadata.md#classes) for the classes that no
+code the app reaches writes. It is meant for a component library whose
+stylesheet styles every component, of which an app renders a few.
+
+- **Reach.** Each `.rs` file under the crate's library directory, but its
+  root (`lib.rs`) and its class module, is one module. A module is reached
+  when one of its top-level `pub` items (`pub fn`, `pub struct`, `pub const`,
+  ...) is named by the app's sources (its package's library and binary
+  directories, `sources` and `crates`, as `trug check` reads them) or by a
+  reached module.
+- **Kept.** A crate's class is kept when the app's sources or a reached
+  module write it, by one of its constants or in a string (a string ending in
+  `-` that starts the class counts, for `format!("lib-tone-{tone}")`, unless
+  it is just the crate's common prefix); when no module writes it at all;
+  when it matches `dynamic` or `foreign`; or when the app's own Sass spells
+  it out as `.name`, so the app's own rules are never pruned.
+- **Dropped.** A selector naming only dropped classes, at least one outside
+  parentheses (`:not(.x)` alone is kept), leaves its rule's list; a rule left
+  without selectors goes, and so does a group at-rule (`@media`, `@supports`,
+  `@layer`, ...) left empty. Nothing else changes.
+
+`trug build` prints what it dropped beside each stylesheet:
+
+```text
+  stylesheet style/app.scss 14.2 KiB (pruned 31 classes, 58 rules, 9.6 KiB)
+```
+
+`budget` measures the pruned stylesheet. `trug check` checks the pruned CSS:
+an app source writing a pruned class gets the **omitted** finding, and
+`trug -v check` lists the pruned classes. A pruned stylesheet gets no source
+map, since the rules it would point at have moved.
+
+**The reading is lexical**, like `trug check`'s. An item reached only
+through a macro, a glob re-export (`pub use components::*`) or a renamed
+import is not seen, and neither are the classes its module writes. List
+those classes in `dynamic` (`["lib-dialog*"]`) to keep them.
 
 ## watch
 

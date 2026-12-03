@@ -69,6 +69,9 @@ pub struct Style {
     pub prefix: Option<String>,
     /// The most bytes each compiled `rel="scss"` stylesheet may be, without its source map.
     pub budget: Option<u64>,
+    /// Drop the rules of libraries with a class module for classes no reached code writes.
+    #[serde(default)]
+    pub prune: bool,
     /// Patterns (`*` matches any run of characters) of the app's classes that something else
     /// writes, such as a dependency's markup: they get no constant, need no prefix, and are
     /// never dead in `trug check`.

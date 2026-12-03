@@ -72,6 +72,8 @@ pub struct Report {
     /// Library classes this build leaves out that a source writes, by its constant or its
     /// literal, by class.
     pub omitted: Vec<Omitted>,
+    /// With `[style] prune`, the library classes it leaves out of this build's CSS.
+    pub pruned: Vec<String>,
     /// Run in a library with a class module and no page: the library check.
     pub library: Option<library::Library>,
     /// `[style] prefix`.
@@ -131,9 +133,13 @@ impl Report {
         }
         for omitted in &self.omitted {
             let constants = omitted.constants.join(", ");
+            let why = if omitted.pruned {
+                "[style] prune drops it: no reached code writes it as the source does"
+            } else {
+                "its feature is off or the library's Sass drops it"
+            };
             out.push(format!(
-                "omitted: .{} ({constants}) is written ({}) and this build leaves it out: its \
-                 feature is off or the library's Sass drops it",
+                "omitted: .{} ({constants}) is written ({}) and this build leaves it out: {why}",
                 omitted.class,
                 paths(&omitted.files)
             ));
@@ -182,6 +188,8 @@ pub struct Omitted {
     pub constants: Vec<String>,
     /// The files writing it, by a constant or its literal.
     pub files: Vec<PathBuf>,
+    /// Whether `[style] prune` left it out.
+    pub pruned: bool,
 }
 
 /// Compiles the page's stylesheets as `trug build` would and checks the app's classes against
@@ -197,51 +205,15 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     let scanned = crate::build::scan_styles(request)?;
     let style = &request.config.style;
 
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let (Some(manifest), Some(metadata)) = (&scanned.manifest, &scanned.metadata) {
-        let package = package_of(metadata, manifest).ok_or_else(|| {
-            Error::Config(format!(
-                "{}: not a package in `cargo metadata`",
-                manifest.display()
-            ))
-        })?;
-        roots.extend(
-            package
-                .targets
-                .iter()
-                .filter(|target| is_lib(target) || target.is_kind(TargetKind::Bin))
-                .filter_map(|target| target.src_path.parent())
-                .map(|dir| dir.as_std_path().to_owned()),
-        );
-    }
-    roots.extend(style.sources.iter().map(|path| request.root.join(path)));
-    for name in &style.crates {
-        let metadata = scanned.metadata.as_deref().ok_or_else(|| {
-            Error::Config(format!(
-                "[style] crates: `{name}` needs a Cargo project, and the page has none"
-            ))
-        })?;
-        let dirs = crate_dirs(metadata, name);
-        if dirs.is_empty() {
-            return Err(Error::Config(format!(
-                "[style] crates: `{name}` is no library in the app's dependency graph"
-            )));
-        }
-        roots.extend(dirs);
-    }
-    if roots.is_empty() {
-        return Err(Error::Config(
-            "trug check has no Rust to read: the page has no rel=\"rust\" app; list the \
-             sources in [style] sources"
-                .into(),
-        ));
-    }
+    let roots = rust_roots(
+        &request.root,
+        style,
+        scanned.manifest.as_deref(),
+        scanned.metadata.as_deref(),
+    )?;
 
     // The generated file names every class; it writes none of them.
-    let generated = match (style.classes_path(), &scanned.manifest) {
-        (Some(path), Some(manifest)) => Some(manifest.parent().unwrap_or(Path::new("")).join(path)),
-        _ => None,
-    };
+    let generated = generated(style, scanned.manifest.as_deref());
     let skip = generated.as_deref().map(canonical);
     let mut found = BTreeSet::new();
     for root in &roots {
@@ -281,6 +253,10 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         .cloned()
         .collect();
     report.omitted = omitted(&libraries, &scanned.styled, &writers);
+    for omitted in &mut report.omitted {
+        omitted.pruned = scanned.pruned.contains(&omitted.class);
+    }
+    report.pruned = scanned.pruned.iter().cloned().collect();
     if let Some(budget) = style.budget {
         report.over_budget = scanned
             .stylesheets
@@ -304,11 +280,67 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     Ok(report)
 }
 
+/// The Rust the app writes classes in: its package's lib and bin targets' directories,
+/// `[style] sources` (under `root`) and the libraries of `[style] crates`.
+pub(crate) fn rust_roots(
+    root: &Path,
+    style: &Style,
+    manifest: Option<&Path>,
+    metadata: Option<&Metadata>,
+) -> Result<Vec<PathBuf>, Error> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let (Some(manifest), Some(metadata)) = (manifest, metadata) {
+        let package = package_of(metadata, manifest).ok_or_else(|| {
+            Error::Config(format!(
+                "{}: not a package in `cargo metadata`",
+                manifest.display()
+            ))
+        })?;
+        roots.extend(
+            package
+                .targets
+                .iter()
+                .filter(|target| is_lib(target) || target.is_kind(TargetKind::Bin))
+                .filter_map(|target| target.src_path.parent())
+                .map(|dir| dir.as_std_path().to_owned()),
+        );
+    }
+    roots.extend(style.sources.iter().map(|path| root.join(path)));
+    for name in &style.crates {
+        let metadata = metadata.ok_or_else(|| {
+            Error::Config(format!(
+                "[style] crates: `{name}` needs a Cargo project, and the page has none"
+            ))
+        })?;
+        let dirs = crate_dirs(metadata, name);
+        if dirs.is_empty() {
+            return Err(Error::Config(format!(
+                "[style] crates: `{name}` is no library in the app's dependency graph"
+            )));
+        }
+        roots.extend(dirs);
+    }
+    if roots.is_empty() {
+        return Err(Error::Config(
+            "trug check has no Rust to read: the page has no rel=\"rust\" app; list the \
+             sources in [style] sources"
+                .into(),
+        ));
+    }
+    Ok(roots)
+}
+
+/// The `[style] classes` file of the app whose `Cargo.toml` is `manifest`.
+pub(crate) fn generated(style: &Style, manifest: Option<&Path>) -> Option<PathBuf> {
+    let path = style.classes_path()?;
+    Some(manifest?.parent().unwrap_or(Path::new("")).join(path))
+}
+
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| crate::inputs::absolute(path))
 }
 
-fn is_lib(target: &Target) -> bool {
+pub(crate) fn is_lib(target: &Target) -> bool {
     target.kind.iter().any(|kind| {
         matches!(
             kind,
@@ -491,6 +523,7 @@ pub(crate) fn analyze(
         stale_file: None,
         over_budget: Vec::new(),
         omitted: Vec::new(),
+        pruned: Vec::new(),
         library: None,
         prefix: prefix.map(str::to_owned),
     }
@@ -543,6 +576,7 @@ pub(crate) fn omitted(
                 class: class.to_owned(),
                 constants: constants.iter().map(|c| c.join("::")).collect(),
                 files: writers,
+                pruned: false,
             });
         }
     }

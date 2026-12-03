@@ -1,0 +1,5 @@
+@use "pkg:lib-classes" as lc;
+
+.app-main { color: black; }
+// The app's own rule for a library class: never pruned.
+.lc-built:hover { color: pink; }

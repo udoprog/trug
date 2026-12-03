@@ -73,6 +73,8 @@ pub(crate) enum Value {
         classes: Arc<std::collections::BTreeSet<String>>,
         /// The compiled size of a `rel="scss"` stylesheet, without its source map.
         compiled: Option<u64>,
+        /// With `[style] prune`, what it dropped.
+        pruned: Option<crate::prune::Pruned>,
     },
 }
 

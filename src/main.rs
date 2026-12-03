@@ -296,6 +296,9 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 for class in report.single_use() {
                     term.status("Single-use", &format!(".{class}"));
                 }
+                for class in &report.pruned {
+                    term.status("Pruned", &format!(".{class}"));
+                }
             }
             let findings = report.findings();
             for finding in &findings {

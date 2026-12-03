@@ -252,6 +252,13 @@ fn is_name_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '-' || c == '_' || c == '\\' || !c.is_ascii()
 }
 
+/// The classes `selector`, a compiled CSS selector, names.
+pub(crate) fn selector_class_set(selector: &str) -> BTreeSet<String> {
+    let mut classes = BTreeSet::new();
+    selector_classes(selector, false, &mut classes);
+    classes
+}
+
 /// Adds each `.name` in `text`. With `after_space`, a `.` right after a name or `$` is not a
 /// class: a module member (`map.get`) or a number.
 fn selector_classes(text: &str, after_space: bool, classes: &mut BTreeSet<String>) {

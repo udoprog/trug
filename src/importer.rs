@@ -46,6 +46,8 @@ pub struct PackageImporter {
     app: Option<String>,
     /// The classes the libraries' stylesheets loaded so far spell out.
     library_classes: RefCell<BTreeSet<String>>,
+    /// The classes the other stylesheets loaded so far spell out.
+    app_classes: RefCell<BTreeSet<String>>,
 }
 
 impl PackageImporter {
@@ -69,6 +71,7 @@ impl PackageImporter {
             cargo: true,
             app: None,
             library_classes: RefCell::new(BTreeSet::new()),
+            app_classes: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -88,6 +91,13 @@ impl PackageImporter {
         self.library_classes.borrow().clone()
     }
 
+    /// The classes the stylesheets loaded so far that are no library's spell out as `.name`
+    /// (see [`crate::classes::sass_classes`]); the entry file, which the compiler reads
+    /// itself, is not among them.
+    pub fn app_classes(&self) -> BTreeSet<String> {
+        self.app_classes.borrow().clone()
+    }
+
     /// The package other than the app whose style directory holds `path`.
     fn library(&self, path: &Path) -> Option<&StylePackage> {
         self.packages
@@ -95,10 +105,13 @@ impl PackageImporter {
             .filter(|package| Some(&package.id) != self.app.as_ref())
     }
 
-    /// Adds the library classes of `path`, a stylesheet of a library, read as `text` (`None`
-    /// to read it).
+    /// Adds the classes of `path`, read as `text` (`None` to read it), to the library classes
+    /// when it is a library's stylesheet, else to the app's.
     fn add_library_classes(&self, path: &Path, text: Option<&str>) {
         let Some(package) = self.library(path) else {
+            if let Some(text) = text {
+                crate::classes::sass_classes(text, &mut self.app_classes.borrow_mut());
+            }
             return;
         };
         let mut classes = self.library_classes.borrow_mut();

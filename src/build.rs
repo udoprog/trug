@@ -169,20 +169,28 @@ pub struct Report {
 pub struct Stylesheet {
     /// The file its link names, relative to the project root when below it.
     pub source: PathBuf,
-    /// Of the compiled CSS in bytes, without a source map.
+    /// Of the compiled CSS in bytes, without a source map; after pruning.
     pub size: u64,
+    /// With `[style] prune`, what it dropped.
+    pub pruned: Option<crate::prune::Pruned>,
 }
 
-/// The compiled size `outputs` of a style step records, for Sass.
-fn style_size(outputs: &Outputs) -> Option<u64> {
-    match outputs.value {
-        Value::Style { compiled, .. } => compiled,
-        _ => None,
+/// The compiled size `outputs` of a style step records, for Sass, and what pruning dropped.
+fn style_size(outputs: &Outputs) -> (Option<u64>, Option<crate::prune::Pruned>) {
+    match &outputs.value {
+        Value::Style {
+            compiled, pruned, ..
+        } => (*compiled, pruned.clone()),
+        _ => (None, None),
     }
 }
 
 impl Stylesheet {
-    fn new(style: &Style, size: Option<u64>, root: &Path) -> Option<Self> {
+    fn new(
+        style: &Style,
+        (size, pruned): (Option<u64>, Option<crate::prune::Pruned>),
+        root: &Path,
+    ) -> Option<Self> {
         let size = size?;
         let source = style
             .path
@@ -191,6 +199,7 @@ impl Stylesheet {
         Some(Self {
             source: source.to_owned(),
             size,
+            pruned,
         })
     }
 
@@ -636,6 +645,7 @@ impl Pipeline {
                 let key = Key::new("style")
                     .path(&style.path)
                     .debug(&(style.at, style.scss, request.release))
+                    .debug(&request.config.style)
                     .str(&public_url)
                     .bytes(&metadata_hash)
                     .finish();
@@ -649,6 +659,7 @@ impl Pipeline {
         if !reran.is_empty() {
             timer.step("styles", false, || {
                 let mut packages = None;
+                let mut pruner = None;
                 for (style, slot, key, reused) in &mut styles {
                     if reused.is_some() {
                         continue;
@@ -668,9 +679,27 @@ impl Pipeline {
                                     None => None,
                                 });
                             }
+                            if style.scss && pruner.is_none() {
+                                pruner = Some(
+                                    match (&metadata, packages.as_ref().and_then(Option::as_ref)) {
+                                        (Some((metadata, _)), Some(packages)) => pruner_for(
+                                            request,
+                                            metadata,
+                                            packages,
+                                            app_package.as_deref(),
+                                            plan.rust_app.then_some(plan.manifest.as_path()),
+                                        )
+                                        .map_err(|e| {
+                                            Error::Css(format!("{}: {e}", style.path.display()))
+                                        })?,
+                                        _ => None,
+                                    },
+                                );
+                            }
                             run_style(
                                 style,
                                 packages.as_ref().and_then(Option::as_ref),
+                                pruner.as_ref().and_then(Option::as_ref),
                                 app_package.as_deref(),
                                 &public_url,
                                 !request.release,
@@ -1483,7 +1512,7 @@ fn run_styles(
         .iter()
         .map(|style| {
             run_style(
-                style, packages, None, public_url, source_map, reporter, inputs,
+                style, packages, None, None, public_url, source_map, reporter, inputs,
             )
         })
         .collect()
@@ -1492,9 +1521,11 @@ fn run_styles(
 /// Compiles or copies a style under a hashed name, with the link replacing its directive, and
 /// finds its own classes: those of package `app` count as its own. Without `packages` (no
 /// Cargo project), `pkg:` URLs fail.
+#[allow(clippy::too_many_arguments)]
 fn run_style(
     style: &Style,
     packages: Option<&Packages>,
+    prune: Option<&crate::prune::Pruner>,
     app: Option<&str>,
     public_url: &str,
     source_map: bool,
@@ -1502,8 +1533,9 @@ fn run_style(
     inputs: &mut Inputs,
 ) -> Result<Outputs, Error> {
     {
-        let compiled = compile_style(style, packages, app, source_map, reporter, inputs)?;
-        let (contents, classes, compiled) = (compiled.css, compiled.own, compiled.plain);
+        let compiled = compile_style(style, packages, prune, app, source_map, reporter, inputs)?;
+        let (contents, classes, pruned) = (compiled.css, compiled.own, compiled.pruned);
+        let compiled = compiled.plain;
         let stem = style
             .path
             .file_stem()
@@ -1520,6 +1552,7 @@ fn run_style(
         outputs.value = Value::Style {
             classes: Arc::new(classes),
             compiled,
+            pruned,
         };
         Ok(outputs)
     }
@@ -1534,12 +1567,35 @@ struct Compiled {
     styled: std::collections::BTreeSet<String>,
     /// Those of them that are the app's own: no library's.
     own: std::collections::BTreeSet<String>,
+    /// With `[style] prune`, what it dropped.
+    pruned: Option<crate::prune::Pruned>,
+}
+
+/// The pruner of a build with `[style] prune`, when a library declares a class module.
+fn pruner_for(
+    request: &BuildRequest,
+    metadata: &Metadata,
+    packages: &Packages,
+    app: Option<&str>,
+    manifest: Option<&Path>,
+) -> Result<Option<crate::prune::Pruner>, String> {
+    let style = &request.config.style;
+    if !style.prune {
+        return Ok(None);
+    }
+    let manifest = manifest.map(absolute);
+    let roots = crate::check::rust_roots(&request.root, style, manifest.as_deref(), Some(metadata))
+        .map_err(|e| format!("[style] prune: {e}"))?;
+    let skip = crate::check::generated(style, manifest.as_deref());
+    crate::prune::Pruner::new(metadata, packages, app, &roots, skip.as_deref(), style)
+        .map_err(|e| format!("[style] prune: {e}"))
 }
 
 /// Compiles (or reads, for plain CSS) `style`, as [`run_style`] does.
 fn compile_style(
     style: &Style,
     packages: Option<&Packages>,
+    prune: Option<&crate::prune::Pruner>,
     app: Option<&str>,
     source_map: bool,
     reporter: &Reporter,
@@ -1551,26 +1607,50 @@ fn compile_style(
             None => crate::PackageImporter::without_cargo(Vec::new()),
         }
         .with_app(app);
+        // Pruning moves the rules a source map points at: a pruned stylesheet has none.
         let compiled = crate::compile_with_importer(
             &style.path,
             &importer,
             crate::OutputStyle::Expanded,
-            source_map,
+            source_map && prune.is_none(),
             reporter,
             inputs,
         )
         .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?;
-        let css = compiled.css;
-        let styled = crate::classes::css_classes(&css);
+        let mut css = compiled.css;
+        let mut plain = compiled.plain;
+        let mut styled = crate::classes::css_classes(&css);
+        let mut pruned = None;
+        if let Some(prune) = prune {
+            inputs.extend(prune.inputs().clone());
+            let mut unused = prune.unreached(&styled);
+            // The app's own rules are never pruned: nor any class its own Sass spells out.
+            let mut app_classes = importer.app_classes();
+            if let Ok(entry) = std::fs::read_to_string(&style.path) {
+                crate::classes::sass_classes(&entry, &mut app_classes);
+            }
+            unused.retain(|class| !app_classes.contains(class));
+            let (kept, rules) = crate::prune::prune(&css, &unused);
+            let before = styled;
+            styled = crate::classes::css_classes(&kept);
+            pruned = Some(crate::prune::Pruned {
+                classes: before.difference(&styled).cloned().collect(),
+                rules,
+                bytes: css.len().saturating_sub(kept.len()) as u64,
+            });
+            plain = kept.len();
+            css = kept;
+        }
         let mut own = styled.clone();
         for class in importer.library_classes() {
             own.remove(&class);
         }
         Ok(Compiled {
             css,
-            plain: Some(compiled.plain as u64),
+            plain: Some(plain as u64),
             styled,
             own,
+            pruned,
         })
     } else {
         inputs.files.insert(absolute(&style.path));
@@ -1582,6 +1662,7 @@ fn compile_style(
             css,
             plain: None,
             styled,
+            pruned: None,
         })
     }
 }
@@ -1655,6 +1736,8 @@ pub(crate) struct Scanned {
     pub metadata: Option<Arc<Metadata>>,
     /// Each `rel="scss"` stylesheet.
     pub stylesheets: Vec<Stylesheet>,
+    /// With `[style] prune`, the library classes it dropped from every stylesheet.
+    pub pruned: std::collections::BTreeSet<String>,
 }
 
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
@@ -1692,23 +1775,46 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         ),
         _ => None,
     };
+    let pruner = match (&metadata, &packages, first_scss) {
+        (Some(metadata), Some(packages), Some(style)) => pruner_for(
+            request,
+            metadata,
+            packages,
+            app_id.as_deref(),
+            plan.rust_app.then_some(plan.manifest.as_path()),
+        )
+        .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?,
+        _ => None,
+    };
     let mut classes = std::collections::BTreeSet::new();
     let mut styled = std::collections::BTreeSet::new();
+    let mut pruned = std::collections::BTreeSet::new();
     let mut inputs = Inputs::new();
     let mut stylesheets = Vec::new();
     for style in &plan.styles {
         let compiled = compile_style(
             style,
             packages.as_ref(),
+            pruner.as_ref(),
             app_id.as_deref(),
             false,
             &request.reporter,
             &mut inputs,
         )?;
-        stylesheets.extend(Stylesheet::new(style, compiled.plain, &paths.root));
+        let dropped = compiled.pruned.clone();
+        stylesheets.extend(Stylesheet::new(
+            style,
+            (compiled.plain, dropped),
+            &paths.root,
+        ));
+        if let Some(dropped) = compiled.pruned {
+            pruned.extend(dropped.classes);
+        }
         classes.extend(compiled.own);
         styled.extend(compiled.styled);
     }
+    // A class one stylesheet prunes and another styles is not left out.
+    pruned.retain(|class| !styled.contains(class));
     Ok(Scanned {
         classes,
         styled,
@@ -1717,6 +1823,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         manifest: plan.rust_app.then(|| absolute(&plan.manifest)),
         metadata,
         stylesheets,
+        pruned,
     })
 }
 
@@ -2831,6 +2938,7 @@ mod tests {
             let outputs = run_style(
                 &style,
                 Some(&packages),
+                None,
                 app,
                 "/",
                 false,
@@ -2863,6 +2971,7 @@ mod tests {
         };
         let outputs = run_style(
             &plain,
+            None,
             None,
             None,
             "/",
@@ -2903,6 +3012,7 @@ mod tests {
                 value: Value::Style {
                     classes: Arc::new(names.iter().map(|n| (*n).to_owned()).collect()),
                     compiled: None,
+                    pruned: None,
                 },
                 ..Outputs::default()
             };

@@ -176,6 +176,7 @@ pub mod module;
 pub mod modules;
 pub mod packages;
 pub mod proxy;
+pub mod prune;
 pub mod report;
 pub mod serve;
 mod stage;

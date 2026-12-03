@@ -171,7 +171,8 @@ It fails on:
 - **omitted**: a crate's class written as its constant (`lib::class::BUSY`)
   or in a string, when the crate declares a [class
   module](reference/crate-metadata.md#classes) and this build's CSS leaves the
-  class out, as when its feature is off.
+  class out, as when its feature is off or
+  [`[style] prune`](reference/trug-toml.md#pruning) drops it.
 
 ```toml
 [style]
@@ -215,7 +216,9 @@ Run in the crate, `trug check` compiles its entry stylesheet with every
 feature on and checks the module against it both ways: every styled class has
 a constant, every constant's class is styled or `unstyled`, and no two
 constants share a class. Run it in the crate's CI. Apps depending on it then
-get the **omitted** finding above. See [classes](reference/crate-metadata.md#classes).
+get the **omitted** finding above, and can drop the rules of the components
+they never render with [`[style] prune`](reference/trug-toml.md#pruning). See
+[classes](reference/crate-metadata.md#classes).
 
 ## Building just the stylesheet
 

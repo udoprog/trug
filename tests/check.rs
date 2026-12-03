@@ -248,10 +248,10 @@ fn a_library_checks_its_class_module_with_every_feature() {
     // `extra` is off by default, and on for the check.
     assert_eq!(
         library.styled.iter().collect::<Vec<_>>(),
-        ["lc-built", "lc-button", "lc-extra"]
+        ["lc-built", "lc-button", "lc-extra", "lc-fancy"]
     );
     assert_eq!(library.module, "src/class.rs");
-    assert_eq!(library.constants, 4);
+    assert_eq!(library.constants, 5);
     assert!(report.is_clean(), "{:?}", report.findings());
 
     std::fs::write(
@@ -262,7 +262,7 @@ fn a_library_checks_its_class_module_with_every_feature() {
     .unwrap();
     let report = check(&library_request(&lib)).unwrap();
     let library = report.library.as_ref().unwrap();
-    assert_eq!(library.unnamed, ["lc-built"]);
+    assert_eq!(library.unnamed, ["lc-built", "lc-fancy"]);
     assert_eq!(
         library.unstyled,
         [("GONE".to_owned(), "lc-gone".to_owned())]
@@ -275,7 +275,7 @@ fn a_library_checks_its_class_module_with_every_feature() {
         )]
     );
     assert_eq!(library.stale, ["lc-hook"]);
-    assert_eq!(report.findings().len(), 4, "{:?}", report.findings());
+    assert_eq!(report.findings().len(), 5, "{:?}", report.findings());
 }
 
 #[test]
@@ -320,7 +320,95 @@ fn cli_checks_a_library() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("4 constants in src/class.rs against 3 classes of lib-classes"),
+        stderr.contains("5 constants in src/class.rs against 4 classes of lib-classes"),
         "{stderr}"
     );
+}
+
+#[test]
+fn prune_checks_the_pruned_css() {
+    let (_, app) = with_lib("prune", "prune-app");
+    let loaded = |app: &Path| BuildRequest {
+        config: Config::load(&app.join("Trug.toml")).unwrap(),
+        ..request_at(app)
+    };
+    let report = check(&request_at(&app)).unwrap();
+    assert!(report.pruned.is_empty());
+    let report = check(&loaded(&app)).unwrap();
+    assert!(report.is_clean(), "{:?}", report.findings());
+    assert_eq!(report.pruned, ["lc-fancy"]);
+
+    // A source writing the class keeps it.
+    std::fs::write(
+        app.join("src/other.rs"),
+        "pub fn fancy() -> &'static str { lib_classes::class::FANCY }\n",
+    )
+    .unwrap();
+    let report = check(&loaded(&app)).unwrap();
+    assert!(report.pruned.is_empty(), "{:?}", report.pruned);
+    assert!(report.is_clean(), "{:?}", report.findings());
+}
+
+#[test]
+fn build_prunes_unreached_library_rules_only() {
+    let (_, app) = with_lib("prune-build", "prune-app");
+    // A page without a Rust app, styled with the app's packages: no cargo build or wasm.
+    std::fs::create_dir_all(app.join("site")).unwrap();
+    std::fs::write(
+        app.join("site/index.html"),
+        "<html><head><link data-trug rel=\"scss\" href=\"../style/app.scss\"></head></html>",
+    )
+    .unwrap();
+    let toml = |prune: bool| {
+        format!(
+            "[build]\ntarget = \"site/index.html\"\n[style]\nprune = {prune}\nsources = [\"src\"]\n"
+        )
+    };
+    let build = |prune: bool| {
+        std::fs::write(app.join("Trug.toml"), toml(prune)).unwrap();
+        let config = Config::load(&app.join("Trug.toml")).unwrap();
+        let mut request = request_at(&app);
+        request.config = config;
+        request.query.manifest_path = Some(app.join("Cargo.toml"));
+        // No source map in either: the sizes compare.
+        request.release = true;
+        let report = trug::build::build(&request).unwrap();
+        let css = std::fs::read_dir(&report.dist)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "css"))
+            .unwrap();
+        (report, std::fs::read_to_string(css).unwrap())
+    };
+
+    let (plain, full) = build(false);
+    assert!(full.contains(".lc-fancy {"), "{full}");
+    assert_eq!(plain.stylesheets[0].pruned, None);
+
+    let (report, css) = build(true);
+    let stylesheet = &report.stylesheets[0];
+    let pruned = stylesheet.pruned.as_ref().unwrap();
+    assert_eq!(pruned.classes, ["lc-fancy"]);
+    assert_eq!(pruned.rules, 1);
+    assert_eq!(pruned.bytes, (full.len() - css.len()) as u64, "{css}");
+    assert_eq!(stylesheet.size, css.len() as u64);
+    assert!(!css.contains("lc-fancy"), "{css}");
+    assert!(css.contains(".lc-button {"), "{css}");
+    assert!(css.contains("@media print {\n  .lc-button {"), "{css}");
+    // Fancy writes `.lc-built` too, and the app's own Sass styles it: kept.
+    assert!(css.contains(".lc-built {"), "{css}");
+    assert!(css.contains(".lc-built:hover {"), "{css}");
+    assert!(css.contains(".app-main {"), "{css}");
+
+    // The budget measures the pruned stylesheet.
+    std::fs::write(
+        app.join("Trug.toml"),
+        format!("{}budget = {}\n", toml(true), css.len()),
+    )
+    .unwrap();
+    let config = Config::load(&app.join("Trug.toml")).unwrap();
+    let mut request = request_at(&app);
+    request.config = config;
+    request.query.manifest_path = Some(app.join("Cargo.toml"));
+    assert!(trug::build::build(&request).is_ok());
 }

@@ -324,8 +324,10 @@ fn omitted_classes_written_by_constant_or_literal() {
             class: "lib-busy".into(),
             constants: strings(&["lib::class::BUSY"]),
             files: vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")],
+            pruned: false,
         }]
     );
+    let mut pruned = found.clone();
     let report = Report {
         omitted: found,
         ..Report::default()
@@ -335,6 +337,20 @@ fn omitted_classes_written_by_constant_or_literal() {
     assert!(
         findings[0]
             .starts_with("omitted: .lib-busy (lib::class::BUSY) is written (src/a.rs, src/b.rs)"),
+        "{findings:?}"
+    );
+    assert!(findings[0].ends_with("its feature is off or the library's Sass drops it"));
+    if let Some(first) = pruned.first_mut() {
+        first.pruned = true;
+    }
+    let report = Report {
+        omitted: pruned,
+        ..Report::default()
+    };
+    let findings = report.findings();
+    assert!(
+        findings[0]
+            .ends_with("[style] prune drops it: no reached code writes it as the source does"),
         "{findings:?}"
     );
     // Everything styled: nothing omitted.
