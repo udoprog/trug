@@ -148,8 +148,8 @@ the app starts. When you want the app to have generated data immediately on
 first render—with no network request—a module can call `ctx.include(path, bytes)`
 instead.
 
-trug writes every module's included files into `<target>/trug/include/` before
-running Cargo, and passes that path in `TRUG_INCLUDE_DIR`. Your app's `build.rs`
+trug writes every module's included files into `<target>/trug/include/<app>/`
+(`<app>` a hash of the app's manifest path) before running Cargo, and passes that path in `TRUG_INCLUDE_DIR`. Your app's `build.rs`
 copies the file into Cargo's `OUT_DIR` using the
 [`trug-include`](https://docs.rs/trug-include) crate, and your Rust code embeds
 it with `include_str!` or `include!`:

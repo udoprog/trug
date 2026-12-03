@@ -583,12 +583,7 @@ fn cargo_out_stylesheets_are_linked_and_follow_the_build_script() {
     copy_dir(&fixture("cargo-out-dep"), &root.join("cargo-out-dep"));
     let app = root.join("cargo-out-app");
     copy_dir(&fixture("cargo-out-app"), &app);
-    // dist beside the package, not in it: dist's staging sibling, created as a build starts,
-    // would move the mtime of the package directory, a tree input of cargo since it has a
-    // build script, and make cargo's record racy (a separate stamp issue).
-    let mut config = Config::default();
-    config.build.dist = Some("../dist".into());
-    let mut builder = Builder::new(&app, config);
+    let mut builder = Builder::new(&app, Config::default());
     let dist = builder.request.config.paths(&app).dist;
 
     builder.build();

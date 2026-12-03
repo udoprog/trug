@@ -169,8 +169,9 @@ module runs nothing outside it.
 
 A module's include set is files for the app's own build to compile in,
 rather than files in `dist`. When the build has a Rust app, trug writes the
-include sets of every module to `<target>/trug/include/` after the modules
-run and before cargo, and runs cargo with `TRUG_INCLUDE_DIR` set to that
+include sets of every module to `<target>/trug/include/<app>/` (`<app>` a
+hash of the app's manifest path, so apps sharing a target dir each have
+their own) after the modules run and before cargo, and runs cargo with `TRUG_INCLUDE_DIR` set to that
 directory. The directory then holds exactly the current set: a file whose
 bytes did not change is not rewritten, so its modification time stays, and a
 file no module includes any more is removed. Without a Rust app the include

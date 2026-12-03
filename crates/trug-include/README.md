@@ -8,7 +8,7 @@
 Compile files that [trug] build modules include into an app.
 
 A module adds files to its *include set* with `Context::include` (module ABI
-1.1). trug writes the set to `<target>/trug/include/` before it runs cargo,
+1.1). trug writes the set to `<target>/trug/include/<app>/` before it runs cargo,
 and passes that directory to the build as `TRUG_INCLUDE_DIR`. From the app's
 `build.rs`, [`include`] copies one file from there into `OUT_DIR`, where the
 app compiles it in:

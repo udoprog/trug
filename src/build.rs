@@ -747,7 +747,7 @@ impl Pipeline {
             // in cargo's dep-info like any other source.
             let hooks = request.config.hooks.iter().any(|hook| !hook.declared());
             // Under the target dir, which cargo's dep-info inputs leave out: the key holds it.
-            let include_dir = include_dir(metadata);
+            let include_dir = include_dir(metadata, &query);
             let include_hash = crate::stage::stage_includes(&includes, &include_dir)?;
             let key = Key::new("cargo")
                 .debug(&(&query, request.release, request.jobs))
@@ -1497,14 +1497,25 @@ fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
     Ok(out)
 }
 
-/// Where the modules' include set is staged for the app's build: `<target>/trug/include`,
-/// passed to cargo as `TRUG_INCLUDE_DIR`.
-fn include_dir(metadata: &Metadata) -> PathBuf {
+/// Where the modules' include set is staged for the app's build, passed to cargo as
+/// `TRUG_INCLUDE_DIR`: `<target>/trug/include/<app>`, `<app>` a hash of the app's manifest
+/// path. Staging makes the dir hold exactly one app's set, so apps sharing a target dir (a
+/// workspace, `CARGO_TARGET_DIR`) each get their own; the path stays the same between one
+/// app's builds, so cargo's `rerun-if-env-changed` does not fire.
+fn include_dir(metadata: &Metadata, query: &Query) -> PathBuf {
+    let app = query
+        .manifest_path
+        .as_ref()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .unwrap_or_else(|| metadata.workspace_root.as_std_path().to_owned());
+    let digest = Sha256::digest(app.as_os_str().as_encoded_bytes());
+    let short: Vec<u8> = digest.iter().take(8).copied().collect();
     metadata
         .target_directory
         .as_std_path()
         .join("trug")
         .join("include")
+        .join(hex(&short))
 }
 
 /// The environment variable that names the include dir to the app's build scripts.

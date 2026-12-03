@@ -364,11 +364,13 @@ that costs a request, a loading state and layout shift. Modules already run
 before cargo, so trug hands their include sets to the app's build:
 
 - After the modules step, trug merges every module's include set, failing on
-  a collision, and makes `<target>/trug/include/` hold exactly that set. A
+  a collision, and makes `<target>/trug/include/<app>/` hold exactly that set, `<app>` a
+  hash of the app's manifest path: apps sharing a target dir (a workspace,
+  `CARGO_TARGET_DIR`) would otherwise remove each other's files. A
   file whose bytes are unchanged is not rewritten, so its modification time
   stays and cargo does not rerun a build script for it; stale files are
   removed. Without a Rust app the set is checked and written nowhere.
-- trug runs cargo with `TRUG_INCLUDE_DIR=<target>/trug/include`. The path is
+- trug runs cargo with `TRUG_INCLUDE_DIR=<target>/trug/include/<app>`. The path is
   stable, so cargo's `rerun-if-env-changed` does not fire between trug builds.
 - The cargo step's key holds the include set's hash. cargo's dep-info, which
   the step's inputs come from, drops paths under the target dir, so without
