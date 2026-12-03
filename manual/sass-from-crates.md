@@ -1,9 +1,12 @@
 # Sass from crates
 
-A component crate can keep its Sass next to its Rust code, and every app that
-depends on it can `@use` that Sass by the crate's name. trug finds such crates
-through `cargo metadata`, so styles follow your dependency graph, its versions
-and its features, with no npm and no copied files.
+When a Rust UI crate has its own stylesheets, apps normally have to copy those
+files by hand or pull them in through npm. With trug, a crate can keep its Sass
+files right next to its Rust code, and any app depending on that crate can
+`@use` them by crate name.
+
+trug discovers style-bearing crates through `cargo metadata`, so styles follow
+your Cargo dependency graph, versions, and features automatically.
 
 ## Shipping styles from a crate
 
@@ -44,12 +47,13 @@ In the app's stylesheet:
 }
 ```
 
-- `pkg:widgets` loads the crate's entry. sasso, trug's Sass compiler, needs an
-  explicit namespace for this form: `as w` or `as *`.
-- `pkg:widgets/buttons` loads `buttons` from the crate's style directory, found
-  the way Sass finds files (`_buttons.scss`, `buttons.scss`,
-  `buttons/_index.scss` and so on).
-- Any other URL is resolved relative to the file it appears in, as usual.
+- `pkg:widgets` loads the crate's entry stylesheet. `sasso` (trug's built-in
+  Sass compiler) requires an explicit namespace for this form, such as `as w`
+  or `as *`.
+- `pkg:widgets/buttons` loads `buttons` from the crate's style directory using
+  standard Sass file resolution (`_buttons.scss`, `buttons.scss`,
+  `buttons/_index.scss`, and so on).
+- Any URL without `pkg:` resolves relative to the file it appears in, as usual.
 
 Crate names match with `-` and `_` alike: `pkg:my-widgets` and
 `pkg:my_widgets` are the same crate.
@@ -75,13 +79,16 @@ them, in two ways.
 table = "table"
 ```
 
-The key names a file in the style directory as `pkg:widgets/<key>` would
-(`table` is `_table.scss` or `table.scss`); the value is a feature. When the
-feature is off in the app's build, that file loads as an empty stylesheet,
-whether it is reached through `pkg:` or relatively from inside the crate. The
-crate's Sass needs no conditionals and still compiles on its own. A gated file
-should only emit CSS: when it is off its variables, mixins and functions are
-gone, and anything using them fails.
+The key names a stylesheet in the style directory the same way
+`pkg:widgets/<key>` does (`table` matches `_table.scss`, `table.scss`, or
+`table/_index.scss`), and the value is a feature of the crate. When that feature
+is off in the app's build, the file loads as an empty stylesheet—whether imported
+through `pkg:` or relatively from inside the crate—so the crate's Sass needs no
+conditionals and still compiles on its own.
+
+A gated file should only emit CSS rules. When the feature is off, any variables,
+mixins, or functions defined inside it disappear, and anything referencing them
+fails to compile.
 
 **Testing a feature in Sass.** Every crate that ships styles also has a
 generated `features` module:
@@ -97,9 +104,10 @@ generated `features` module:
 It has `f.$features` (a map of the enabled features to `true`),
 `f.enabled($name)`, and the crate's `f.$name` and `f.$version`.
 
-Which features are enabled comes from cargo, run with the same flags as the
-app's build, so it matches what `cargo tree -e features` says. Pass the app's
-flags to trug (`-F`, `--no-default-features`, ...) and the CSS follows.
+Enabled features come from Cargo, resolved with the same flags as your app
+build (matching `cargo tree -e features`). Pass your Cargo feature flags to trug
+(`-F`, `--no-default-features`, `--all-features`) and the compiled CSS stays in
+sync with the compiled Rust.
 
 ## Building just the stylesheet
 

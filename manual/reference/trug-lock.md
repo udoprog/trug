@@ -10,8 +10,8 @@ A project without `[[module]]` entries has no `Trug.lock`.
 
 ## How it is kept
 
-cargo only reads a lock file beside its workspace root, so trug copies it in
-and out of the [modules' workspace](modules.md#resolving):
+Cargo only reads a lock file sitting beside its workspace root, so trug syncs
+`Trug.lock` in and out of the [modules' workspace](modules.md#resolving):
 
 1. It writes the workspace's manifest from `Trug.toml`.
 2. It copies `Trug.lock`, when there is one, to

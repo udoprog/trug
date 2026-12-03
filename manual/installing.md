@@ -1,7 +1,7 @@
 # Installing
 
-trug is a single binary. It needs a Rust toolchain to build your app, and
-nothing else: no Node, no dart-sass, no wasm-bindgen install of your own.
+trug is a single binary. Alongside a standard Rust toolchain, you do not need
+to install Node, dart-sass, or `wasm-bindgen` yourself.
 
 ## The installer
 
@@ -21,9 +21,9 @@ Two environment variables change what it does:
 curl -fsSL https://udoprog.github.io/trug/install.sh | TRUG_INSTALL_DIR=/opt/bin TRUG_VERSION=0.1.6 sh
 ```
 
-On Windows, download the zip from the
-[releases](https://github.com/udoprog/trug/releases) and put `trug.exe` on your
-`PATH`.
+On Windows, download the zip archive from the
+[releases page](https://github.com/udoprog/trug/releases) and put `trug.exe` on
+your `PATH`.
 
 ## From source
 
@@ -35,14 +35,17 @@ cargo install trug
 
 ## The wasm target
 
-Apps are built for `wasm32-unknown-unknown`. Add the target once:
+Rust compiles browser apps to the `wasm32-unknown-unknown` WebAssembly target.
+Add it once with `rustup`:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 ```
 
-trug fetches the other tools it needs (wasm-bindgen and wasm-opt) on the first
-build that needs them and caches them, so later builds work offline. See
+trug automatically downloads and caches the remaining WebAssembly tools on the
+first build that needs them: `wasm-bindgen` (which generates the JavaScript
+loader for your WebAssembly) and `wasm-opt` (which shrinks release builds).
+Once cached, later builds work offline. See
 [Build tools and the cache](reference/tools.md).
 
 ## Staying up to date
@@ -51,9 +54,10 @@ build that needs them and caches them, so later builds work offline. See
 trug update
 ```
 
-replaces the running binary with the latest release for your platform, or says
-it is already up to date. It refuses to replace a binary under `/usr` (other
-than `/usr/local`), since a package manager owns those; update it through that
-instead.
+Running `trug update` replaces the active binary with the latest release for
+your platform, or prints that it is already up to date. It refuses to replace a
+binary installed under `/usr` (other than `/usr/local`), or under
+`Program Files` on Windows, where a system package manager owns it; update it
+through that package manager instead.
 
 Next: [A first app](first-app.md).

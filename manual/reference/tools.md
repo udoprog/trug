@@ -7,10 +7,9 @@ each tool a build uses.
 
 ## wasm-bindgen
 
-Always the exact version of the `wasm-bindgen` crate in the app's resolved
-dependencies (its `Cargo.lock`), since the CLI and the crate must agree. A
-build fails when the app does not depend on `wasm-bindgen`. trug uses the first
-of:
+Always uses the exact version of the `wasm-bindgen` crate locked in the app's
+`Cargo.lock`, since the CLI and crate versions must match. A build fails when
+the app does not depend on `wasm-bindgen`. trug tries, in order:
 
 1. `wasm-bindgen` on `PATH`, if `wasm-bindgen --version` prints exactly that
    version;
@@ -40,8 +39,8 @@ Dev builds and `[build] wasm_opt = false` skip it. trug uses the first of:
    libraries it needs.
 
 Prebuilts exist for Linux and macOS (x86_64 and aarch64) and Windows (x86_64
-and aarch64). When no wasm-opt can be had, trug warns and stages the wasm
-unoptimized; the build still succeeds.
+and aarch64). If `wasm-opt` cannot be found or downloaded, trug prints a
+warning and stages the unoptimized `.wasm`; the build still succeeds.
 
 ## The cache directory
 

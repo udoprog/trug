@@ -1,12 +1,14 @@
 # A first app
 
-This chapter builds a small app from nothing: a crate, an `index.html`, a
-stylesheet, and `trug serve`.
+This chapter walks through a minimal browser app from scratch: a Rust crate, an
+`index.html`, a Sass stylesheet, and `trug serve`.
 
 ## The crate
 
-trug builds any crate that compiles to wasm and uses wasm-bindgen. Make a
-library crate whose `crate-type` is `cdylib`:
+trug works with any Rust crate that compiles to WebAssembly and uses
+[`wasm-bindgen`](https://rustwasm.github.io/wasm-bindgen/) (the bridge between
+Rust and browser APIs). Start by creating a library crate with
+`crate-type = ["cdylib"]` so Cargo emits a WebAssembly module:
 
 ```toml
 [package]
@@ -22,7 +24,7 @@ wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Document", "Element", "HtmlElement", "Node", "Window"] }
 ```
 
-`src/lib.rs` adds a paragraph to the page when the module starts:
+`src/lib.rs` appends a paragraph to the page when the WebAssembly module loads:
 
 ```rust
 use wasm_bindgen::prelude::*;
@@ -40,14 +42,15 @@ pub fn start() -> Result<(), JsValue> {
 }
 ```
 
-A binary crate (`src/main.rs`) works too, which is what Yew apps usually are:
-`fn main() { yew::Renderer::<App>::new().render(); }`. When a crate has both a
-`cdylib` and a binary, trug uses the `cdylib`.
+A binary crate (`src/main.rs`) works too, which is how frameworks such as Yew
+usually start: `fn main() { yew::Renderer::<App>::new().render(); }`. When a
+crate defines both a `cdylib` and a binary, trug builds the `cdylib`.
 
 ## The page
 
-`index.html` sits beside `Cargo.toml`. Its `<link data-trug>` elements are
-*directives*: trug replaces each with what it builds.
+Create an `index.html` beside `Cargo.toml`. Any `<link>` element with a
+`data-trug` attribute is a *directive*: trug builds or copies what it points to
+and replaces the tag in the output HTML.
 
 ```html
 <!doctype html>
@@ -62,10 +65,10 @@ A binary crate (`src/main.rs`) works too, which is what Yew apps usually are:
 </html>
 ```
 
-- `rel="rust"` is the crate to build. It becomes the script that loads the
-  app's wasm.
-- `rel="scss"` is a stylesheet to compile. It becomes a
-  `<link rel="stylesheet">` to the compiled CSS.
+- `rel="rust"` names the crate to compile. trug replaces it with the script tags
+  that load and initialize the WebAssembly.
+- `rel="scss"` names a Sass stylesheet to compile into plain CSS. trug replaces
+  it with a standard `<link rel="stylesheet">`.
 
 And `style/app.scss`:
 
@@ -90,22 +93,23 @@ hello/
 
 ## Serve it
 
-In `hello/`:
+From inside `hello/`, start the dev server:
 
 ```sh
 trug serve
 ```
 
-trug builds the crate, runs wasm-bindgen, compiles the Sass, writes everything
-to `dist/` and serves it on <http://127.0.0.1:8080/>. Edit `src/lib.rs` or
-`style/app.scss` and the page reloads once the rebuild has succeeded. Break the
-build and the page keeps showing the last good version, with the compiler's
-errors in an overlay on top.
+trug compiles the crate to WebAssembly, runs `wasm-bindgen`, compiles the Sass,
+writes the output to `dist/`, and serves it on <http://127.0.0.1:8080/>.
 
-No `Trug.toml` is needed for this. Without one, trug builds the `index.html` in
-the current directory into `dist` beside it. When you need more (hooks, serve
-headers, proxies, a different layout), add a `Trug.toml`; see
-[Trug.toml](reference/trug-toml.md).
+When you edit `src/lib.rs` or `style/app.scss`, trug rebuilds and reloads the
+page automatically once the build succeeds. If a build fails, the page stays on
+the last working version and shows the compiler errors in an overlay on top.
+
+You do not need a `Trug.toml` for this basic layout. Without one, trug builds
+the `index.html` in the current directory into `dist` beside it. When you need
+custom hooks, response headers, backend proxies, or a different layout, add a
+`Trug.toml`; see [Trug.toml](reference/trug-toml.md).
 
 ## What is in dist
 
@@ -117,8 +121,10 @@ dist/
   app-0a1b2c3d4e5f6a7b.css
 ```
 
-Every file trug generates is named after a hash of its contents, so a browser
-can cache it forever and still never see a stale copy. `index.html` is your
-page with the directives replaced and every other byte as you wrote it.
+Each generated file has a short hash of its contents in its filename. Because
+the filename changes whenever the file's content changes, browsers and CDNs can
+cache assets aggressively without serving stale files. `index.html` is updated
+to point at those hashed filenames, while every other byte of your HTML stays
+exactly as you wrote it.
 
 Next: [Sass from crates](sass-from-crates.md).

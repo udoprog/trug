@@ -9,23 +9,29 @@ trug serve --port 3000 --address 0.0.0.0
 trug serve --release             # serve an optimized build
 ```
 
-The first build has to succeed; if it fails, `trug serve` exits with the error.
+If the first build fails, `trug serve` prints the error, still starts the
+server, and waits for you to fix the files. Open pages show the error overlay
+(over the previous `dist` if one already exists) and reload once a build
+succeeds. With `--no-watch`, a failed first build exits immediately with the
+error.
 
 ## Live reload
 
 Once serving, trug watches the directory of `Trug.toml` (or the current
-directory without one), plus the style directories of every crate that ships
-Sass. A change waits for 200 ms of quiet, then starts one rebuild; changes that
-arrive during a build queue exactly one more.
+directory without one), the style directories of crates that ship Sass, and any
+files read by build modules. After a file changes, trug waits 200 ms for
+further edits to settle before starting a rebuild, and changes that arrive
+during a build queue one follow-up rebuild. Only the build steps whose inputs
+changed run again; the rest reuse their previous output.
 
 - After a build succeeds and its `dist` is swapped in, every open page reloads.
-- After a build fails, the pages stay as they were and show the error (cargo's
-  diagnostics included) in an overlay. Click it to dismiss it; the next good
-  build clears it.
+- After a build fails, open pages stay on the last working build and show the
+  error (including Cargo diagnostics) in an overlay. Click the overlay to
+  dismiss it; the next successful build clears it automatically.
 
-trug injects a small script into the HTML it serves to do this. It listens on
-`/_trug/reload`. `trug serve --no-watch` serves the first build only, with no
-watching and no script.
+trug injects a small live-reload script into the HTML it serves, listening on
+`/_trug/reload`. Pass `trug serve --no-watch` to serve the initial build only,
+with no file watching and no injected script.
 
 `dist`, its staging directories, `target` and `.git` are never watched. Ignore
 more with globs, in `Trug.toml` or for one run:
@@ -39,25 +45,30 @@ ignore = ["style/generated/**", "*.log"]
 trug serve --ignore 'src/shaders/**'
 ```
 
-A write that leaves a file's content unchanged is not a change, so a hook that
-regenerates identical output does not loop. A hook whose output differs every
-time (a timestamp, say) rebuilds forever unless you ignore what it writes.
+A write that leaves a file's contents unchanged does not trigger a rebuild, so
+a `pre_build` hook that regenerates identical output will not loop. A hook
+whose output changes on every run (for example, writing a timestamp) will
+rebuild continuously unless you ignore its output path.
 
-Each rebuild reads `Trug.toml` again, so module, hook and `[build]` edits
-apply to the next build. `[serve]`, `[[proxy]]`, `[watch] debounce_ms` and
-`[build] dist` are fixed once the server is up; trug warns when one changes,
-and a restart applies it.
+Each rebuild reads `Trug.toml` again, so edits to `[build]`, `[[module]]`,
+`[[hooks]]`, and `[watch]` paths take effect on the next rebuild. `[serve]`,
+`[[proxy]]`, `[watch] debounce_ms`, `[build] dist`, and the public URL stay
+fixed once the server is running; trug warns if one changes so you know to
+restart the server.
 
 ## Single-page apps
 
-A request for a path that has no file and no extension gets `index.html`, so a
-client-side router's URLs (`/settings/profile`) work on reload. A missing
-`/logo.png` is still a 404.
+In a single-page app (SPA), a client-side router handles URLs such as
+`/settings/profile` inside the browser. When the browser requests a path that
+matches no file in `dist` and has no file extension, `trug serve` returns
+`index.html` so reloading those routes still works. A missing file with an
+extension, such as `/logo.png`, still returns 404.
 
 ## Headers
 
-Add headers to every response, for example the ones that cross-origin
-isolation needs:
+You can add custom HTTP headers to every response trug serves itself—for
+example, the cross-origin isolation headers needed for `SharedArrayBuffer` or
+WebAssembly threads:
 
 ```toml
 [serve]
@@ -66,8 +77,9 @@ headers = { "Cross-Origin-Opener-Policy" = "same-origin", "Cross-Origin-Embedder
 
 ## Proxying to a backend
 
-An app with a backend can have `trug serve` forward a path prefix to it, so
-the page and its API share an origin while you develop:
+If your frontend talks to a local API server, `trug serve` can forward a path
+prefix to that backend. Because the page and the API then share the same host
+and port, you avoid cross-origin (CORS) issues while developing:
 
 ```toml
 [[proxy]]

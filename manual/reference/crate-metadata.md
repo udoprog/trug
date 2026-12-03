@@ -17,10 +17,11 @@ entry = "_index.scss"
 | `dir` | string | `"style"` | The style directory, relative to the crate root. `pkg:<crate>/<path>` resolves inside it. |
 | `entry` | string | `"_index.scss"` | The stylesheet `pkg:<crate>` loads, relative to `dir`. |
 
-A crate ships styles when its `trug` table has `dir`, `entry` or `gate`, or
-has no `module` key. So an empty `[package.metadata.trug]` ships `style/` with
-the defaults, and a module crate that also ships styles in the default place
-says `dir = "style"`.
+A crate is treated as shipping styles when `[package.metadata.trug]` is present
+and either sets `dir`, `entry`, or `gate`, or does not define a `module` table.
+An empty `[package.metadata.trug]` table opts in with the defaults; a module
+crate that also ships styles in the default directory sets `dir = "style"`
+explicitly.
 
 - The style directory and the entry must exist, or every app depending on the
   crate fails to build. Keep the directory in the package's `include`.
@@ -75,6 +76,6 @@ capabilities = ["read"]
 | --- | --- | --- | --- |
 | `abi` | string | required | The module ABI version the crate is built for, `"major.minor"`. It must equal what the wasm's `trug_abi` export returns. See [ABI versions](modules.md#abi-versions). |
 | `wasm` | string | none | A prebuilt `.wasm`, relative to the crate root, used instead of building from source for registry and git packages. Must be in the package's `include`. |
-| `capabilities` | array of `"read"`, `"env"` | `[]` | Which context features the module uses. Advisory: it grants nothing. Other values are an error. |
+| `capabilities` | array of `"read"`, `"env"` | `[]` | Advisory list of context features the module expects to use. Grants no permissions on its own (the app's `Trug.toml` controls grants). Any other value is an error. |
 
 The crate also needs `crate-type = ["cdylib", "rlib"]` in its `[lib]`.

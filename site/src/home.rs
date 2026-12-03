@@ -14,28 +14,28 @@ const FROM_SOURCE: &str = "cargo install trug";
 /// The strengths, as the crate docs give them.
 const STRENGTHS: &[(&str, &str)] = &[
     (
-        "Crates ship their own styles",
-        "A component crate keeps its Sass beside its Rust code, and the app pulls it in with @use \"pkg:<crate>\". Styles follow your dependency graph, and a stylesheet tied to a Cargo feature goes away with it.",
+        "Crates can ship their own styles",
+        "A UI crate can keep its Sass beside its Rust code. Your app imports those styles with @use \"pkg:<crate>\" without npm or copied files, and stylesheets tied to a Cargo feature drop out when that feature is off.",
     ),
     (
-        "A broken build never breaks your page",
-        "Every build goes to a staging directory that replaces dist in one rename, and only if it succeeded. While serving, a failed build keeps the last good page up with cargo's errors over it.",
+        "Failed builds leave your site intact",
+        "Each build writes into a temporary staging directory and replaces dist only after every step succeeds. While serving, a failed build keeps the last working page up and shows build errors in an overlay.",
     ),
     (
-        "No toolchain to assemble",
-        "One binary: Sass compiles in-process, so there is no Node or dart-sass. wasm-bindgen and wasm-opt are fetched at the right versions and cached, so later builds work offline.",
+        "One binary alongside Rust",
+        "Sass compiles inside trug itself, with no Node or dart-sass to install. trug downloads and caches the matching wasm-bindgen and wasm-opt tools automatically, so later builds work offline.",
     ),
     (
-        "A dev server for real apps",
-        "Live reload after every good build, HTTP and WebSocket proxies to your backend, custom headers, SPA fallback and a public URL prefix.",
+        "Built-in dev server",
+        "Rebuilds and reloads the browser after each successful build, proxies HTTP and WebSocket routes to your backend, adds custom response headers, supports client-side routing, and serves under a URL prefix.",
     ),
     (
         "Sandboxed build modules",
-        "Generate files such as install.sh or this site's manual with wasm modules that only see the files you grant them, and whose runs are cached.",
+        "Generate extra files during a build—such as an install script or this site's manual—using WebAssembly modules that can only read the files you grant them, with outputs cached between builds.",
     ),
     (
-        "Three renames from trunk",
-        "Trunk.toml becomes Trug.toml and data-trunk becomes data-trug. The rest of your app stays as it is.",
+        "Familiar if you know trunk",
+        "Uses the same config layout and HTML directive style: rename Trunk.toml to Trug.toml, data-trunk to data-trug, and data-trunk-public-url to data-trug-public-url. Unknown options are reported as errors rather than ignored.",
     ),
 ];
 
@@ -103,10 +103,11 @@ pub fn Home() -> Html {
                 <Stack gap={Gap::Loose}>
                     <h1 class={class::HERO_TITLE}>{ "Build Rust apps for the browser" }</h1>
                     <p class={class::LEAD}>
-                        { "trug compiles your crate to WebAssembly, runs wasm-bindgen, compiles your \
-                           Sass and the Sass your crates ship, and writes a ready-to-serve dist with \
-                           content-hashed files. A failed build never replaces the last good one, and \
-                           trug serve rebuilds and reloads as you edit." }
+                        { "trug is a build tool and dev server for Rust web apps. Point it at an \
+                           index.html and it compiles your Rust crate to WebAssembly, builds your \
+                           Sass stylesheets, and writes a ready-to-serve dist directory. Failed \
+                           builds leave the last working output intact, and trug serve rebuilds \
+                           and reloads as you edit." }
                     </p>
                     <Cluster>
                         <Button variant={ButtonVariant::Primary} href="#/manual/">{ "Read the manual" }</Button>
@@ -118,7 +119,7 @@ pub fn Home() -> Html {
 
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
-                    <SectionHead title={html! { "Why trug" }} />
+                    <SectionHead title={html! { "What trug does" }} />
                     <CardGrid size={GridSize::Wide}>
                         { for STRENGTHS.iter().map(|(title, text)| html! {
                             <Card tag="li" gap={Gap::Snug}>
@@ -132,13 +133,13 @@ pub fn Home() -> Html {
 
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
-                    <SectionHead title={html! { "See it work" }} />
+                    <SectionHead title={html! { "Quick start" }} />
                     <Card gap={Gap::Tight} inset={Inset::Compact} class={class::MEASURE}>
                         <p class={class::MUTED}>
-                            { "An index.html with a rel=\"rust\" link beside your Cargo.toml is all it needs." }
+                            { "Add an index.html beside your Cargo.toml with a <link data-trug rel=\"rust\"> tag, then run:" }
                         </p>
                         <CodeSnippet code={SESSION} class={class::TERMINAL} />
-                        <a href="#/manual/first-app">{ "A first app →" }</a>
+                        <a href="#/manual/first-app">{ "Walk through a first app →" }</a>
                     </Card>
                 </Stack>
             </section>
@@ -147,7 +148,7 @@ pub fn Home() -> Html {
                 <Stack gap={Gap::Loose} flush=true>
                     <SectionHead title={html! { "Install" }} />
                     <p>
-                        { "On Linux and macOS, install the latest release into " }
+                        { "On Linux (x86_64) and macOS (aarch64), install the latest release into " }
                         <code>{ "~/.local/bin" }</code>
                         { ":" }
                     </p>
@@ -156,13 +157,13 @@ pub fn Home() -> Html {
                         { "Set " }<code>{ "TRUG_INSTALL_DIR" }</code>{ " to install elsewhere, or " }
                         <code>{ "TRUG_VERSION" }</code>
                         { " to pin a release. On Windows, download the zip from the " }
-                        <a href={format!("{GITHUB}/releases")}>{ "releases" }</a>
+                        <a href={format!("{GITHUB}/releases")}>{ "releases page" }</a>
                         { ". Once installed, " }<code>{ "trug update" }</code>{ " upgrades trug itself." }
                     </p>
                     <p>{ "Or build it from source with cargo:" }</p>
                     <Command text={FROM_SOURCE} />
                     <p>
-                        <a href="#/manual/installing">{ "Installing trug →" }</a>
+                        <a href="#/manual/installing">{ "Full installation guide →" }</a>
                     </p>
                 </Stack>
             </section>

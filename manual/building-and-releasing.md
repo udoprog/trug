@@ -9,32 +9,35 @@ deploy.
 trug build --release
 ```
 
-A release build differs from a dev build in three ways:
+A release build differs from a development build in three ways:
 
-- cargo builds with `--release`;
-- wasm-opt shrinks the wasm (`wasm-opt -Oz`), unless `[build] wasm_opt = false`;
-- Sass stylesheets get no source map. Dev builds embed one, with the sources in
-  it, so the browser's inspector shows your `.scss` lines.
+- Cargo compiles with `--release`.
+- `wasm-opt` shrinks the WebAssembly binary (`wasm-opt -Oz`), unless you set
+  `[build] wasm_opt = false`.
+- Sass stylesheets omit source maps to keep the output small. Development
+  builds embed inline source maps so the browser inspector can point back to
+  your original `.scss` lines.
 
-The build prints each step with its time as it finishes, then the files it
-wrote with their sizes, plain and gzipped, whether wasm-opt ran and the total
-time. `-q` prints only warnings and errors; `-v` also prints every command trug runs
-and the path of each tool it uses.
+As each step finishes, trug prints its elapsed time, followed by a summary of
+every file written (plain and gzipped sizes), whether `wasm-opt` ran, and the
+total build time. Pass `-q` to print only warnings and errors, or `-v` to also
+print every command trug runs and the path of each tool it uses.
 
 ## dist is replaced, not patched
 
-Every build writes to a fresh staging directory beside `dist` and, once every
-step has succeeded, swaps it in for `dist` in one rename. A build that fails
-at any point leaves the previous `dist` exactly as it was, so a web server
-pointed at `dist` never serves half a build.
+Every build writes into a fresh staging directory beside `dist` and swaps it
+into place only after every step succeeds. If a build fails at any point, the
+previous `dist` stays untouched, so a web server pointing at `dist` never
+serves a partial build.
 
 `dist` is beside `index.html` unless `[build] dist` in `Trug.toml` or `-d` on
 the command line names another directory.
 
 ## Serving under a path
 
-When the app is served from a sub-path, such as `https://example.com/app/`,
-put a `<base>` with `data-trug-public-url` in the page:
+When your app is hosted under a sub-path rather than the site root—such as
+GitHub Pages at `https://example.com/app/`—add a `<base>` element with
+`data-trug-public-url` to `index.html`:
 
 ```html
 <base data-trug-public-url href="/app/">
@@ -63,8 +66,8 @@ All directives are in [index.html directives](reference/directives.md).
 
 ## Running a step before the build
 
-A `pre_build` hook runs a command before anything is built, for example to
-generate code or data the build needs:
+A `pre_build` hook runs an external command before styles, modules, or Cargo
+run—for example, to generate code or data files your app needs:
 
 ```toml
 [[hooks]]
@@ -73,9 +76,9 @@ command = "cargo"
 command_arguments = ["run", "-p", "codegen"]
 ```
 
-Hooks run in the directory of `Trug.toml`, in order. A hook that fails fails
-the build. `TRUG_STAGING_DIR` names the staging directory, so a hook can also
-put files straight into the coming `dist`.
+Hooks run in order in the directory of `Trug.toml`, and a failing hook stops
+the build. trug sets `TRUG_STAGING_DIR` to the build's staging directory, so a
+hook can also write files straight into the coming `dist`.
 
 ## Features and other cargo flags
 
@@ -91,10 +94,10 @@ rustup target add wasm32-unknown-unknown
 trug build --release --locked
 ```
 
-`--locked` fails the build when `Cargo.lock` or `Trug.lock` would change. The
-first build downloads wasm-bindgen and wasm-opt into trug's cache; cache
-`~/.cache/trug` between runs (or point `TRUG_CACHE_DIR` somewhere cached) to
-skip that.
+`--locked` fails the build if `Cargo.lock` or `Trug.lock` would need to change.
+The first build downloads `wasm-bindgen` and `wasm-opt` into trug's cache;
+caching `~/.cache/trug` between CI runs (or pointing `TRUG_CACHE_DIR` at a
+cached directory) avoids downloading them again.
 
 Then publish `dist`.
 

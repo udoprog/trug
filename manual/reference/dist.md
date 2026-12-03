@@ -12,7 +12,7 @@ it leaves in `dist`.
 | `modules` | `Trug.toml` has `[[module]]` | Resolves, obtains and runs each module; writes their files. See [Modules](modules.md). |
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |
 | `wasm-bindgen` | the page is an app | `wasm-bindgen --target web --no-typescript` on the wasm cargo built. |
-| `wasm-opt` | an app, `--release`, and `[build] wasm_opt` is not `false` | `wasm-opt -Oz` on wasm-bindgen's wasm. Without a wasm-opt, a warning and the wasm is staged unoptimized. |
+| `wasm-opt` | an app, `--release`, and `[build] wasm_opt` is not `false` | Runs `wasm-opt -Oz` on `wasm-bindgen`'s output. If `wasm-opt` is unavailable, trug prints a warning and stages the unoptimized `.wasm`. |
 | `output` | always | Copies the app's wasm and JS, the static files and icons into staging, and writes `index.html`. |
 | `swap` | always | Replaces `dist` with staging. |
 
@@ -51,8 +51,8 @@ are removed by the next build and by `trug clean`.
 
 - `<name>` is the stem of the wasm cargo built: for a `cdylib`, the library
   name with `-` written as `_`.
-- `<hash>` is the first 16 hex digits of the file's sha256, so a name changes
-  exactly when its content does.
+- `<hash>` is the first 16 hex digits of the file's SHA-256 hash, so a filename
+  changes whenever its contents change.
 - A module writing a file another step also writes is an error.
 
 ## Build caches

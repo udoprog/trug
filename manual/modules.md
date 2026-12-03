@@ -1,11 +1,13 @@
 # Wasm modules
 
-A *module* is a small program, shipped as a Rust crate, that trug runs during
-the build to write files into `dist`: an `install.sh` rendered from your
-release settings, a sitemap, a search index. Modules run in a sandbox. They
-see only the files and environment variables you grant them, have no clock,
-network or randomness, and their output is cached against exactly what they
-read.
+A *module* is a small WebAssembly program, shipped as a Rust crate, that trug
+runs during a build to generate files—either static files in `dist` (such as an
+`install.sh`, a sitemap, or a search index) or generated files that your Rust
+app compiles in directly.
+
+Modules run inside a sandbox. They can read only the files and environment
+variables you explicitly grant them, have no clock, network, or randomness, and
+their outputs are cached against the exact inputs they read.
 
 ## Using a module
 
@@ -28,16 +30,19 @@ and writes its files into `dist` (here `dist/install.sh`). The build report
 lists each module, whether it was prebuilt or built from source, and what it
 wrote.
 
-trug resolves modules in a cargo workspace of its own, separate from your
-app's, and writes its lock file to `Trug.lock` beside `Trug.toml`. Commit
-`Trug.lock`: it pins the exact versions of the programs that generate files
-you publish. `trug modules update` moves it to the newest versions `Trug.toml`
-allows, and `--locked` fails a build that would change it.
+trug resolves modules in a separate hidden Cargo workspace so their
+dependencies never conflict with your app's, and writes their lock file to
+`Trug.lock` beside `Trug.toml`. Commit `Trug.lock`: it pins the exact versions
+of the modules that generate files you publish. `trug modules update` moves it
+to the newest versions `Trug.toml` allows, and `--locked` fails a build that
+would change it.
 
 ### Granting access
 
-A module that reads project files needs a grant. Globs are relative to
-`Trug.toml`:
+By default, a module cannot read any files or environment variables. Grant
+access explicitly in `Trug.toml`, using globs relative to `Trug.toml` (or to
+`root`, if your `Trug.toml` lives in a subdirectory such as `site/` and the
+module needs files beside it via `root = ".."`):
 
 ```toml
 [[module]]
@@ -47,9 +52,10 @@ read = ["pages/**/*.md"]
 env = ["SITE_URL"]
 ```
 
-A call the grants do not cover fails inside the module (which may carry on
-without it) and shows up as a warning naming the grant that would allow it.
-`dist`, the target directory and `Trug.lock` are never readable.
+A read or environment lookup that no grant covers fails inside the module
+(which may choose to continue without it) and prints a warning naming the grant
+that would allow it. `dist`, the target directory, and `Trug.lock` are never
+readable, even with a grant.
 
 ### Where the output goes
 
@@ -68,8 +74,10 @@ rebuilds.
 
 ## Writing a module
 
-A module is a `cdylib` built for `wasm32-unknown-unknown` on top of the
-[`trug-module`](https://docs.rs/trug-module) crate:
+A module is a `cdylib` library crate compiled to `wasm32-unknown-unknown` using
+the [`trug-module`](https://docs.rs/trug-module) crate. It declares the module
+*ABI* (Application Binary Interface—the versioned contract between trug and the
+module) in `[package.metadata.trug.module]`:
 
 ```toml
 [package]
@@ -108,17 +116,18 @@ trug_module::export!(run);
 ```
 
 - `input.config()` decodes the `[[module]]` entry's `config` table into your
-  own type. `input.package` is the app's package (name, version, repository),
-  or `None` for a site without a Rust app; `input.release` says whether this is
-  a `--release` build.
-- `ctx` is everything the module can do: `read`, `read_to_string`, `list`,
-  `stat`, `env`, `write`, `include`, `info` and `warn`. The reads fail with a
-  `Denied` error when the grants do not cover them.
-- `export!(run)` exports the newest ABI the `trug-module` you build against
-  speaks, which must equal `abi`. To be loadable by older trugs, declare the
-  oldest ABI with everything you use and pass it on:
-  `export!(run, abi = (1, 0))` with `abi = "1.0"`. `include` needs `1.1`.
-- Returning `Err` fails the build with your message.
+  struct using `musli`. `input.package` gives the app's package metadata (name,
+  version, repository), or `None` for a static site without a Rust app;
+  `input.release` tells you whether this is a `--release` build.
+- `ctx` is the module's interface to trug: `read`, `read_to_string`, `list`,
+  `stat`, `env`, `write`, `include`, `info`, and `warn`. Reads fail with a
+  `Denied` error when no grant covers them.
+- `export!(run)` exports the newest ABI supported by the `trug-module` version
+  you depend on, which must match `abi` in `Cargo.toml`. To stay compatible
+  with older trug releases, declare the oldest ABI that has the features you
+  use and pass it to `export!`: `export!(run, abi = (1, 0))` with
+  `abi = "1.0"`. Calling `ctx.include` requires `1.1`.
+- Returning `Err` fails the build with your error message.
 
 Try it from an app with a path dependency, which always builds from source:
 
@@ -131,12 +140,16 @@ read = ["README.md"]
 
 ### Files the app compiles in
 
-A file in `dist` is fetched by the app after it starts. A module can instead
-hand a file to the app's own build with `ctx.include(path, bytes)`, so the app
-compiles it in and has it on first render, with no request. trug writes the
-module's includes to `<target>/trug/include/` before it runs cargo, and names
-that directory in `TRUG_INCLUDE_DIR`. The app's `build.rs` copies the file
-into `OUT_DIR` with the [trug-include](https://docs.rs/trug-include) crate:
+Files written with `ctx.write` go into `dist` and are fetched over HTTP after
+the app starts. When you want the app to have generated data immediately on
+first render—with no network request—a module can call `ctx.include(path, bytes)`
+instead.
+
+trug writes every module's included files into `<target>/trug/include/` before
+running Cargo, and passes that path in `TRUG_INCLUDE_DIR`. Your app's `build.rs`
+copies the file into Cargo's `OUT_DIR` using the
+[`trug-include`](https://docs.rs/trug-include) crate, and your Rust code embeds
+it with `include_str!` or `include!`:
 
 ```toml
 [build-dependencies]

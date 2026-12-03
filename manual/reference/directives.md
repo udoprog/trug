@@ -31,7 +31,8 @@ The crate to build for `wasm32-unknown-unknown`. `href` is the crate's
 `Cargo.toml` or its directory; without `href`, `Cargo.toml` beside the page. At
 most one per page.
 
-The directive is replaced by the loader:
+The directive is replaced by preload tags and a module script that loads and
+initializes the WebAssembly:
 
 ```html
 <link rel="modulepreload" href="/hello-<hash>.js" crossorigin>
@@ -53,13 +54,13 @@ The crate must depend on `wasm-bindgen` and build a `cdylib` or a binary; a
 <link data-trug rel="scss" href="style/app.scss">
 ```
 
-Compiles a Sass stylesheet with [`pkg:` URLs](sass.md) and the app's cargo
-flags. Dev builds embed a source map with the sources in it; `--release` builds
-have none. The output style is expanded in both. Written as
-`<stem>-<hash>.css` and linked as `<link rel="stylesheet" href="...">`; the
-directive's other attributes are not carried over. A page without a Rust app
-compiles plain Sass; `pkg:` URLs there need `--manifest-path` to name the
-crates.
+Compiles a Sass stylesheet with [`pkg:` URLs](sass.md) and the app's Cargo
+flags. Development builds embed an inline source map with the original sources
+included; `--release` builds omit it. The output style is expanded
+(unminified CSS) in both. The compiled file is written as `<stem>-<hash>.css`
+and linked as `<link rel="stylesheet" href="...">`; other attributes on the
+directive are not carried over. A page without a Rust app compiles plain Sass;
+`pkg:` URLs there require `--manifest-path` to locate the crates.
 
 ## css
 

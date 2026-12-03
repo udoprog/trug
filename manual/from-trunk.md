@@ -1,6 +1,8 @@
 # Moving from trunk
 
-If you have a trunk project, moving to trug is three renames:
+trug uses the same configuration layout and HTML directive style as
+[trunk](https://trunkrs.dev). For projects that use the shared features, moving
+over starts with three renames:
 
 | trunk | trug |
 | --- | --- |
@@ -8,7 +10,7 @@ If you have a trunk project, moving to trug is three renames:
 | `<link data-trunk rel="...">` | `<link data-trug rel="...">` |
 | `<base data-trunk-public-url>` | `<base data-trug-public-url>` |
 
-trug does not read the `data-trunk` forms, so rename them all.
+trug does not read the `data-trunk` forms, so rename every occurrence.
 
 ## What carries over
 
@@ -26,13 +28,13 @@ The directives trug supports are `rust`, `scss`, `css`, `copy-dir`,
 
 ## What differs
 
-- **The output.** `index.html` has no SRI `integrity` attributes, no
-  `window.wasmBindings` and no `TrunkApplicationStarted` event. The wasm is
-  named `<name>_bg-<hash>.wasm`, where trunk writes `<name>-<hash>_bg.wasm`.
-  There is no `.trunk-lock`.
-- **A failed build never touches `dist`.** trug builds into a staging
-  directory and swaps it in only when the build succeeded, and `trug serve`
-  reloads the page only after such a swap.
+- **The output.** `index.html` has no Subresource Integrity (SRI) `integrity`
+  attributes, no `window.wasmBindings` global, and no `TrunkApplicationStarted`
+  event. The WebAssembly file is named `<name>_bg-<hash>.wasm`, where trunk
+  writes `<name>-<hash>_bg.wasm`. There is no `.trunk-lock`.
+- **Failed builds do not touch `dist`.** trug builds into a staging directory
+  and swaps it into place only when every step succeeds. While serving,
+  `trug serve` reloads open pages only after a successful swap.
 - **Sass needs no dart-sass.** trug compiles it in-process, and resolves
   `pkg:<crate>` URLs to the Sass your dependencies ship. See
   [Sass from crates](sass-from-crates.md).

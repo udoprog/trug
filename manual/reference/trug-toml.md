@@ -80,7 +80,7 @@ command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
 | --- | --- | --- | --- |
 | `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on. `--address` replaces the list. |
 | `port` | integer | `8080` | The port. `--port` overrides it. |
-| `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the SPA fallback, 404s); not to proxied responses. An invalid name or value is an error at startup. |
+| `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the single-page app fallback, 404s); not applied to proxied responses. An invalid name or value is an error at startup. |
 
 ## watch
 
@@ -88,9 +88,15 @@ command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `watch` | array of paths | the project root | Paths to watch, recursively. Paths that do not exist are skipped. What the build reads outside them is watched too. Without the key, only a change to a file a build step reads rebuilds. Given, a change under a listed path that no step reads rebuilds every step, for inputs trug can't see; see [Watching and rebuilding](serve.md#watching-and-rebuilding). |
-| `ignore` | array of globs | `[]` | Paths whose changes are ignored, relative to the project root. A path is ignored when it or any directory above it matches. `--ignore` adds to the list. |
+| `watch` | array of paths | the project root | Paths to watch recursively (non-existent paths are skipped). Files that a build step reads outside these paths are watched automatically too. |
+| `ignore` | array of globs | `[]` | Paths whose changes are ignored, relative to the project root. A path is ignored when it or any parent directory matches. `--ignore` adds to the list. |
 | `debounce_ms` | integer | `200` | Milliseconds of quiet after a change before a rebuild starts. |
+
+When `watch` is omitted, only edits to files that a build step actually read
+trigger a rebuild. When `watch` is set, an edit under a listed path that no
+step read triggers a full rebuild—useful for inputs trug cannot track
+automatically, such as files read by a hook; see
+[Watching and rebuilding](serve.md#watching-and-rebuilding).
 
 Globs follow the usual syntax (`*`, `?`, `**`, `[abc]`, `{a,b}`); `*` also
 matches across `/`. `dist`, its staging directories, `target`, `.git` and the
@@ -147,7 +153,7 @@ them. A glob must be relative and contain no `..`.
 
 | Key | Type | Default | Limits |
 | --- | --- | --- | --- |
-| `fuel` | integer | `20000000000` | wasmtime fuel, roughly the instructions a run may execute. |
+| `fuel` | integer | `20000000000` | `wasmtime` fuel: a rough cap on instructions a single run may execute (guards against infinite loops). |
 | `memory` | integer (bytes) | `268435456` (256 MiB) | The module's linear memory. |
 | `read_bytes` | integer (bytes) | `67108864` (64 MiB) | Bytes read through the context in total. |
 | `write_bytes` | integer (bytes) | `67108864` (64 MiB) | Bytes written in total. |

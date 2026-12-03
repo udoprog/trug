@@ -21,7 +21,7 @@ Every command takes these, before or after the command name.
 
 | Flag | Default | Does |
 | --- | --- | --- |
-| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours when stderr is a terminal and `NO_COLOR` is unset or empty. Also decides whether cargo's diagnostics are coloured. |
+| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours when stderr is a terminal and the `NO_COLOR` environment variable is unset or empty. Also controls whether Cargo's diagnostics are coloured. |
 | `-q`, `--quiet` | off | Print only warnings and errors. cargo runs with `--quiet`. Conflicts with `--verbose`. |
 | `-v`, `--verbose` | off | Also print every command trug runs and the path of each tool it uses. |
 
@@ -62,8 +62,10 @@ Plus the [cargo flags](#cargo-flags).
 
 ## trug serve
 
-Builds as `trug build` does, then serves `dist` and rebuilds on changes. The
-first build must succeed. See [The dev server](serve.md).
+Builds as `trug build` does, then serves `dist` and rebuilds on changes. If the
+first build fails, the server still starts (unless `--no-watch` is set), shows
+the error overlay on open pages, and waits for a fix. See
+[The dev server](serve.md).
 
 | Flag | Default | Does |
 | --- | --- | --- |
@@ -90,7 +92,7 @@ the project or the current directory. Nothing else is removed unless asked.
 | `-c`, `--config FILE` | `Trug.toml` | As for `build`. |
 | `-d`, `--dist DIR` | `[build] dist` | As for `build`. |
 | `--cargo` | off | Also run `cargo clean`. |
-| `--manifest-path FILE` | `Cargo.toml` | Needs `--cargo`. The app's `Cargo.toml`, for `cargo clean` and to find the target directory holding the modules' workspace. |
+| `--manifest-path FILE` | `Cargo.toml` | Requires `--cargo`. The app's `Cargo.toml`, used for `cargo clean` and to locate the target directory holding the modules' workspace. |
 | `--tools` | off | Also remove trug's cache: downloaded tools and the module caches. See [Build tools and the cache](tools.md). |
 
 ## trug css
@@ -141,6 +143,6 @@ It fails when `Trug.toml` has no modules.
 ## trug update
 
 Replaces the running binary with the latest GitHub release of trug for this
-platform, or prints that it is up to date. It refuses when the binary is under
-`/usr` (but not `/usr/local`), or under `Program Files` on Windows, since a
-package manager owns it there.
+platform, or prints that it is already up to date. Refuses to replace a binary
+under `/usr` (other than `/usr/local`), or under `Program Files` on Windows,
+where a package manager owns it.

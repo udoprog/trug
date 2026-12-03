@@ -58,9 +58,9 @@ describes the crate as this build resolved it.
 /* widgets #{f.$version} */
 ```
 
-Features come from the resolve of `cargo metadata`, run with the app's cargo
-flags, so they are what `cargo tree -e features` reports for that build;
-`default` is listed when default features are on.
+Enabled features come from Cargo's dependency resolution via `cargo metadata`,
+run with the app's Cargo flags, so they match what `cargo tree -e features`
+reports for that build (`default` is included when default features are on).
 
 ## Output
 

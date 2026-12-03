@@ -19,7 +19,8 @@ workspace alike.
 | Variable | Set for | Value |
 | --- | --- | --- |
 | `TRUG_STAGING_DIR` | `[[hooks]]` commands | The staging directory that becomes `dist` if the build succeeds. A hook may write files into it. |
-| `CARGO_TERM_PROGRESS_WHEN`, `CARGO_TERM_PROGRESS_WIDTH` | the app's `cargo build`, when stderr is a terminal | `always` and the terminal's width, so cargo's progress bar shows through trug. |
+| `TRUG_INCLUDE_DIR` | the app's `cargo build` | Directory (`<target>/trug/include`) holding files emitted via `ctx.include` by build modules, read from `build.rs` with [`trug-include`](https://docs.rs/trug-include). See [Includes](modules.md#includes). |
+| `CARGO_TERM_PROGRESS_WHEN`, `CARGO_TERM_PROGRESS_WIDTH` | the app's `cargo build`, when stderr is a terminal | `always` and the terminal's width, so Cargo's progress bar shows through trug. |
 
 ## Read by modules
 

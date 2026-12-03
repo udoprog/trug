@@ -7,39 +7,42 @@
 [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-trug-66c2a5?style=for-the-badge&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/trug)
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/trug/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/trug/actions?query=branch%3Amain)
 
-trug builds Rust frontend apps for the browser. Point it at an `index.html`
-and it compiles your crate to WebAssembly, runs wasm-bindgen, compiles your
-Sass and writes a ready-to-serve `dist` with content-hashed files. `trug
-serve` does the same, then rebuilds and reloads the page as you edit.
+trug is a build tool and dev server for Rust web apps. Point it at an
+`index.html` and it compiles your crate to WebAssembly, runs `wasm-bindgen`,
+compiles your Sass stylesheets, and writes a ready-to-serve `dist` directory
+with content-hashed filenames. `trug serve` does the same and rebuilds and
+reloads the page as you edit.
 
-The [manual](https://udoprog.github.io/trug/#/manual/) teaches it one task at a time and documents every flag,
-key and directive. Homepage and installer: <https://udoprog.github.io/trug/>.
+The [manual](https://udoprog.github.io/trug/#/manual/) introduces trug one
+task at a time and documents every flag, key, and directive. Homepage and
+installer: <https://udoprog.github.io/trug/>.
 
-If you have used [trunk](https://trunkrs.dev), trug will feel familiar:
-moving over is three renames. What trug adds:
+If you have used [trunk](https://trunkrs.dev), trug uses the same
+configuration layout and HTML directive style. What trug provides:
 
-- **Crates ship their own styles.** A component crate keeps its Sass next to
-  its Rust code, and the app pulls it in with `@use "pkg:<crate>"`. trug
-  finds the crates through `cargo metadata`, so styles follow your
-  dependency graph and its versions, with no npm, no copied files and no
-  resolver of its own. A stylesheet can be tied to a Cargo feature, so
-  turning the feature off drops its CSS too.
-- **A broken build never breaks your page.** Every build goes to a staging
-  directory that replaces `dist` in one rename, and only if it succeeded.
-  While serving, a failed build keeps the last good page up and shows
-  cargo's diagnostics in an overlay on it. The page reloads only after a
-  build that worked.
-- **No toolchain to assemble.** trug is a single binary. Sass compiles
-  in-process with [sasso](https://crates.io/crates/sasso), a pure-Rust
-  compiler, so you need neither Node nor dart-sass. trug fetches
-  wasm-bindgen at the exact version in your `Cargo.lock`, and wasm-opt for
-  release builds, and caches them so later builds work offline.
-- **A dev server for real apps.** It proxies HTTP and WebSocket routes to
-  your backend, adds custom headers, falls back to `index.html` for SPA
-  routes and serves under a public URL prefix.
-- **Sandboxed build modules.** Wasm modules generate files into `dist`, such
-  as an `install.sh` or a site's manual, seeing only the files you grant
-  them.
+- **Crates can ship their own styles.** A UI crate can keep its Sass next to
+  its Rust code, and your app imports it with `@use "pkg:<crate>"`. trug
+  discovers those crates through `cargo metadata`, so styles follow your
+  dependency graph and its versions without npm or copied files. Stylesheets
+  tied to a Cargo feature drop out when that feature is off.
+- **Failed builds leave your site intact.** Every build writes into a
+  temporary staging directory and replaces `dist` only after every step
+  succeeds. While serving, a failed build keeps the last working page up and
+  shows the build errors in an overlay, reloading only after a build
+  succeeds.
+- **One binary alongside Rust.** Sass compiles in-process with
+  [sasso](https://crates.io/crates/sasso), a pure-Rust compiler, so there is
+  no Node or dart-sass to install. trug downloads `wasm-bindgen` at the
+  exact version in your `Cargo.lock` and `wasm-opt` for release builds,
+  caching both so later builds work offline.
+- **Built-in dev server.** Rebuilds and reloads the browser on change,
+  proxies HTTP and WebSocket routes to your backend, adds custom response
+  headers, falls back to `index.html` for single-page app routes, and serves
+  under a public URL prefix.
+- **Sandboxed build modules.** WebAssembly modules can generate extra files
+  into `dist` or pass files into your app's build (such as an `install.sh`
+  or a site's manual), seeing only the files and environment variables you
+  grant them.
 
 <br>
 
@@ -103,8 +106,8 @@ The app's Sass then loads it with a `pkg:` URL, and can ask which of the
 crate's features this build enabled:
 
 ```scss
-@use "pkg:sockel" as sockel;
-@use "pkg:sockel/features" as f;
+@use "pkg:widgets" as widgets;
+@use "pkg:widgets/features" as f;
 
 @if f.enabled("table") {
   .table { ... }
@@ -120,7 +123,8 @@ Rust.
 
 ## Moving from trunk
 
-Three renames, and only these; trug does not read the `data-trunk` forms:
+For projects using the shared config keys and HTML directives, moving over
+starts with three renames (trug does not read the `data-trunk` forms):
 
 | trunk | trug |
 | --- | --- |

@@ -1,23 +1,27 @@
 # The trug manual
 
-trug builds Rust frontend apps for the browser. Point it at an `index.html`
-and it compiles your crate to WebAssembly, runs wasm-bindgen, compiles your
-Sass and the Sass your dependencies ship, and writes a ready-to-serve `dist`
-with content-hashed files. A failed build never replaces the last good one,
-and `trug serve` rebuilds and reloads the page as you edit. It is one binary:
-no Node, no dart-sass, and the tools it needs are fetched and cached for you.
+trug is a build tool and dev server for Rust web apps. Point it at an
+`index.html` and it compiles your Rust crate to WebAssembly, generates the
+JavaScript loader with `wasm-bindgen`, compiles your Sass stylesheets (including
+Sass shipped by your crate dependencies), and writes a ready-to-serve `dist`
+directory with content-hashed filenames.
 
-This manual teaches trug one task at a time. Each chapter says what you will
-do, walks you through it with small examples, and points you to where to go
-next. Read it in order the first time; later, jump to the chapter for the task
-at hand, or look the detail up in the reference.
+A failed build never overwrites your last working `dist`, and `trug serve`
+rebuilds and reloads open browser tabs as you edit. trug is a single binary:
+Sass compiles in-process with no Node or dart-sass to install, and the
+WebAssembly tools it needs are downloaded and cached automatically.
+
+This manual introduces trug one task at a time. Each chapter explains what you
+are building, walks through small examples, and links to the next step. Read the
+guide in order the first time; later, jump directly to a chapter or look up
+exact options in the reference.
 
 ## Getting started
 
-1. [Installing](installing.md): get the `trug` binary and the wasm target, and
-   keep trug up to date.
-2. [A first app](first-app.md): a crate, an `index.html` and a stylesheet,
-   served with live reload.
+1. [Installing](installing.md): install the `trug` binary, add the WebAssembly
+   target, and keep trug up to date.
+2. [A first app](first-app.md): create a crate, an `index.html`, and a
+   stylesheet, then run it with live reload.
 
 ## Building apps
 
@@ -30,10 +34,11 @@ at hand, or look the detail up in the reference.
 
 ## Going further
 
-6. [Wasm modules](modules.md): generate files such as `install.sh` with
-   sandboxed modules, and write your own.
-7. [Moving from trunk](from-trunk.md): the three renames, and how trug's
-   output differs.
+6. [Wasm modules](modules.md): generate files during a build (such as
+   `install.sh` or compiled-in assets) with sandboxed WebAssembly modules, and
+   write your own.
+7. [Moving from trunk](from-trunk.md): the three renames to start, what carries
+   over, and how trug's output differs.
 
 ## Reference
 
@@ -43,7 +48,7 @@ at hand, or look the detail up in the reference.
 * [index.html directives](reference/directives.md): every `<link data-trug>`
   `rel` and its attributes, and the public URL.
 * [Crate metadata](reference/crate-metadata.md): `[package.metadata.trug]` for
-  styles, `gate` and module crates.
+  crate styles, feature-gated stylesheets (`gate`), and module crates.
 * [Sass: `pkg:` URLs and the features module](reference/sass.md): how URLs
   resolve and what the features module holds.
 * [The build and dist](reference/dist.md): the build's steps, the staging swap

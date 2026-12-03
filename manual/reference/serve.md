@@ -25,8 +25,8 @@ Each request is answered by the first of these that applies:
    page has a public URL other than `/`, a path under it is served as if the
    prefix were not there, and other paths are served from the `dist` root as
    usual. A directory serves its `index.html`.
-4. **The SPA fallback**: a path with no file and no extension gets
-   `dist/index.html`.
+4. **The single-page app (SPA) fallback**: a path with no file and no extension
+   gets `dist/index.html`.
 5. **No build yet**: while the first build has failed and there is no file to
    serve, a path with no extension gets a 503 page that shows the error
    overlay and reloads once a build succeeds.
@@ -47,10 +47,11 @@ answers itself, but not to proxied ones. The content type comes from the file ex
   - styles: each stylesheet, every file it loaded, `pkg:` ones included, and
     the directories its URLs were resolved in, so a new file that would
     change what a URL resolves to rebuilds;
-  - cargo: what its `.d` file lists for the app's wasm (the sources of path
-    packages, `include_str!` files and build scripts' `rerun-if-changed`
-    paths), less what is under the target directory and `$CARGO_HOME`, and
-    the whole directory of every path package with a build script;
+  - cargo: what Cargo's `.d` dependency file lists for the app's `.wasm` (the
+    sources of path packages, `include_str!` files, and build scripts'
+    `rerun-if-changed` paths), minus anything under the target directory or
+    `$CARGO_HOME`, plus the whole directory of every path package that has a
+    build script;
   - the sources of `copy-file`, `copy-dir` and `icon` directives;
   - for each module, the files it read and the leading literal path of each
     `read` grant (`docs` for `docs/**/*.md`), under its `root`.
@@ -93,8 +94,9 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 
 ## Reload and the error overlay
 
-Every HTML response gets a script, inserted before the last `</body>` (or at
-the end), that opens an `EventSource` on `/_trug/reload`:
+Every HTML response gets a small script inserted before the last `</body>` (or
+at the end) that opens an `EventSource` (Server-Sent Events) connection on
+`/_trug/reload`:
 
 - after a build succeeds and is swapped in, the server sends a reload and the
   page reloads;
@@ -119,13 +121,13 @@ path.
 | `http://127.0.0.1:3000/v2/` | `/api` | `/api/users` | `http://127.0.0.1:3000/v2/users` |
 | `ws://127.0.0.1:3000/events` | `/ws` | `/ws` | `ws://127.0.0.1:3000/events` |
 
-**HTTP** proxies forward the method, body and headers, minus hop-by-hop
-headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade` and the
-like). `Host` is set to the backend's, and the client's goes in
-`X-Forwarded-Host` with `X-Forwarded-Proto: http`. The response is streamed
-back with its status and headers. Redirects are followed (up to 10) unless
-`no_redirect`. Only `http://` backends are supported, and system proxy
-settings are not used.
+**HTTP** proxies forward the method, body, and headers, minus hop-by-hop
+(connection-specific) headers such as `Connection`, `Keep-Alive`,
+`Transfer-Encoding`, and `Upgrade`. `Host` is set to the backend's host, and
+the client's original host goes in `X-Forwarded-Host` alongside
+`X-Forwarded-Proto: http`. The response is streamed back with its status and
+headers. Redirects are followed (up to 10) unless `no_redirect` is set. Only
+`http://` backends are supported, and system proxy settings are not used.
 
 **WebSocket** proxies (`ws = true`) connect to the `ws://` backend with the
 client's headers (cookies, `Origin`, ...) and, once it accepts, upgrade the

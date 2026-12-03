@@ -47,7 +47,8 @@ it was built from the source beside it. The build report says `prebuilt` or
 
 ## Shape checks
 
-Before it runs, a module must be a core wasm module (not a component) that:
+Before it runs, a module must be a core WebAssembly module (not a WebAssembly
+Component Model binary) that:
 
 - exports `memory`, and `trug_abi`, `trug_alloc` and `trug_run` with the
   signatures below;
@@ -79,7 +80,7 @@ it: `trug_module::export!(run, abi = (1, 0))`.
 | Export | Signature | |
 | --- | --- | --- |
 | `memory` | memory | |
-| `trug_abi` | `() -> i32` | The ABI version, `(major << 16) \| minor`: `0x10000` for `1.0`. |
+| `trug_abi` | `() -> i32` | The ABI version encoded as `(major << 16) \| minor` (for example, `0x10000` for `1.0` and `0x10001` for `1.1`). |
 | `trug_alloc` | `(len: i32) -> i32` | A guest buffer of `len` bytes, for the host to write call results into. |
 | `trug_run` | `(ptr: i32, len: i32) -> i32` | Runs with the input JSON at `ptr..ptr+len`. `0` is success; anything else fails the build with the message given to `fail`. |
 
@@ -110,7 +111,7 @@ negative result is an error code, and `last_error` returns its message.
 | Import | Signature | Does |
 | --- | --- | --- |
 | `read` | `(path_ptr, path_len) -> i64` | The bytes of a file. |
-| `list` | `(path_ptr, path_len) -> i64` | A directory's entries as a JSON array of `{"name", "kind"}`, sorted by name. Only entries the grants cover are listed. `""` is the project root. |
+| `list` | `(path_ptr, path_len) -> i64` | A directory's entries as a JSON array of `{"name", "kind"}`, sorted by name. Only entries the grants cover are listed. `""` is the module's root directory. |
 | `stat` | `(path_ptr, path_len) -> i64` | `{"kind", "len"}` as JSON; `kind` is `"file"`, `"dir"` or `"other"`. |
 | `env` | `(name_ptr, name_len) -> i64` | The value of a granted environment variable; `-2` when it is unset. |
 | `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | Adds a file to the module's output. `0` on success. |
@@ -175,9 +176,9 @@ bytes did not change is not rewritten, so its modification time stays, and a
 file no module includes any more is removed. Without a Rust app the include
 sets are checked but written nowhere.
 
-The cargo step's key holds the include set's hash. cargo's own dep-info leaves
-out paths under the target dir, so a changed include reruns cargo through this
-key; `trug serve` rebuilds the app when an include changes.
+Cargo's own dependency tracking omits paths inside the target directory, so
+trug folds a hash of the include set into the cargo step's cache key. Because
+of that, `trug serve` rebuilds the app whenever any included file changes.
 
 The app reads a file from its `build.rs` with the
 [trug-include](https://docs.rs/trug-include) crate:
@@ -194,12 +195,12 @@ that prints its own `rerun-if-changed` lines.
 | set, file missing | fails: no module included it |
 | unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` and prints a `cargo::warning` |
 
-[trug-manual](https://docs.rs/trug-manual) delivers its manual this way by
-default (`deliver = "include"`), as a `manual.rs` of Rust statics, so the app
-decodes nothing at runtime: the app's `build.rs` calls
+[`trug-manual`](https://docs.rs/trug-manual) delivers its manual this way by
+default (`deliver = "include"`), emitting a `manual.rs` of Rust statics so the
+app needs no runtime JSON decoding: the app's `build.rs` calls
 `trug_include::include("manual.rs", b"")` and the app reads the manual with
-`trug_manual::include!()`. With `deliver = "dist"` it writes `manual.json` to
-`dist` for the app to fetch instead.
+`trug_manual::include!()`. With `deliver = "dist"`, it writes `manual.json` to
+`dist` for the app to fetch at runtime instead.
 
 ## Caching
 
