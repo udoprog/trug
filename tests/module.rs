@@ -240,6 +240,85 @@ fn runs_trug_manual() {
 }
 
 #[test]
+fn trug_manual_reads_pages_with_headers() {
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = build_manual_module(&runtime);
+    let root = work_dir().join("manual-headers");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("help")).unwrap();
+    std::fs::create_dir_all(root.join("icons")).unwrap();
+    std::fs::write(
+        root.join("help/00-intro.md"),
+        "id: intro\ntitle: Welcome\nkind: tutorial\n\nPress ![Save](icon:check), then read [the mixer](mixer).\n\n```app\nfaders\n```\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("help/10-mixer.md"),
+        "id: mixer\ntitle: The mixer\nkind: reference\n\nBack to [the start](intro).\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("icons/check.svg"), "<svg/>").unwrap();
+
+    let sandbox = Arc::new(
+        Sandbox::new(
+            &root,
+            &Grants {
+                read: vec!["help/**".into(), "icons/**".into()],
+                env: Vec::new(),
+            },
+        )
+        .unwrap(),
+    );
+
+    const HEADER: &str = r#"{"group":"kind"}"#;
+    const FENCES: &str = r#"{"app":{"html":"<aside data-demo=\"{name}\"></aside>"}}"#;
+    let input = |header: &str, fences: &str| {
+        format!(
+            r#"{{"config":{{"source":"help","deliver":"dist","blob":"https://example.com/blob/main/","header":{header},"groups":[{{"value":"tutorial","title":"Getting started"}},{{"value":"reference","title":"Reference"}}],"fences":{fences},"schemes":{{"icon":{{"html":"<i>{{file}}</i>","file":"icons/{{name}}.svg"}}}}}},"package":null,"release":true}}"#
+        )
+    };
+
+    let outcome = runtime
+        .run(&loaded, &sandbox, input(HEADER, FENCES).as_bytes())
+        .unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
+    assert_eq!(manual["navigation"][0]["title"], "Getting started");
+    assert_eq!(manual["navigation"][0]["items"][0]["route"], "intro");
+    assert_eq!(manual["navigation"][0]["items"][0]["label"], "Welcome");
+    assert_eq!(manual["navigation"][1]["items"][0]["route"], "mixer");
+    let intro = &manual["pages"][0];
+    assert_eq!(intro["route"], "intro");
+    assert_eq!(intro["title"], "Welcome");
+    let html = intro["html"].as_str().unwrap();
+    assert!(html.contains("Press <i><svg/></i>, then"), "{html}");
+    assert!(html.contains(r##"href="#/manual/mixer""##), "{html}");
+    assert!(
+        html.contains(r#"<aside data-demo="faders"></aside>"#),
+        "{html}"
+    );
+
+    for (header, fences, expected) in [
+        (
+            r#"{"group":"kind","id":"x"}"#,
+            FENCES,
+            "bad config: unknown key `id` in header, expected one of `route`, `title`, `group`",
+        ),
+        (
+            HEADER,
+            r#"{"app":{"htm":"x"}}"#,
+            "bad config: unknown key `htm` in fences.app, expected one of `html`, `file`",
+        ),
+        ("{}", FENCES, "bad config: `groups` needs `header.group`"),
+    ] {
+        let error = runtime
+            .run(&loaded, &sandbox, input(header, fences).as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn trug_manual_ships_images() {
     let runtime = Runtime::new(None).unwrap();
     let loaded = build_manual_module(&runtime);

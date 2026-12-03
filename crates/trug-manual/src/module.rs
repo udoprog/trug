@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use musli::Decode;
 use trug_module::{Context, Error, Input, Kind};
 
-use crate::render::{self, Options};
+use crate::render::{self, Header, Options, Template};
 
 #[derive(Decode)]
 struct Config {
@@ -17,6 +19,48 @@ struct Config {
     more: Option<String>,
     #[musli(default)]
     deliver: Option<String>,
+    #[musli(default)]
+    header: Option<BTreeMap<String, String>>,
+    #[musli(default)]
+    groups: Option<Vec<BTreeMap<String, String>>>,
+    #[musli(default)]
+    fences: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[musli(default)]
+    schemes: Option<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+/// `table`'s value for each of `keys`, failing on any other key, so a
+/// misspelt one is not ignored.
+fn fields<const N: usize>(
+    what: &str,
+    table: &BTreeMap<String, String>,
+    keys: [&str; N],
+) -> Result<[Option<String>; N], String> {
+    if let Some(key) = table.keys().find(|key| !keys.contains(&key.as_str())) {
+        let expected = keys.map(|key| format!("`{key}`")).join(", ");
+        return Err(format!(
+            "bad config: unknown key `{key}` in {what}, expected one of {expected}"
+        ));
+    }
+
+    Ok(keys.map(|key| table.get(key).cloned()))
+}
+
+/// The templates of `fences` or `schemes`.
+fn templates(
+    what: &str,
+    tables: Option<BTreeMap<String, BTreeMap<String, String>>>,
+) -> Result<BTreeMap<String, Template>, String> {
+    let mut out = BTreeMap::new();
+
+    for (key, table) in tables.unwrap_or_default() {
+        let what = format!("{what}.{key}");
+        let [html, file] = fields(&what, &table, ["html", "file"])?;
+        let html = html.ok_or_else(|| format!("bad config: {what} needs `html`"))?;
+        out.insert(key, Template { html, file });
+    }
+
+    Ok(out)
 }
 
 /// Where the manual goes.
@@ -59,11 +103,47 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         Some(blob_of(repository))
     });
 
+    let header = match &config.header {
+        Some(table) => {
+            let [route, title, group] = fields("header", table, ["route", "title", "group"])?;
+            Some((
+                route.unwrap_or_else(|| String::from("id")),
+                title.unwrap_or_else(|| String::from("title")),
+                group,
+            ))
+        }
+        None => None,
+    };
+
+    let mut groups = Vec::new();
+
+    for table in config.groups.iter().flatten() {
+        let [value, title] = fields("groups", table, ["value", "title"])?;
+        let value = value.ok_or("bad config: each of `groups` needs `value`")?;
+        let title = title.unwrap_or_else(|| value.clone());
+        groups.push((value, title));
+    }
+
+    if !groups.is_empty() && header.as_ref().is_none_or(|(.., group)| group.is_none()) {
+        return Err("bad config: `groups` needs `header.group`".into());
+    }
+
+    let fences = templates("fences", config.fences)?;
+    let schemes = templates("schemes", config.schemes)?;
+
     let options = Options {
         prefix: config.route.as_deref().unwrap_or("#/manual/"),
         source,
         blob: blob.as_deref(),
         more: config.more.as_deref().unwrap_or("More pages"),
+        header: header.as_ref().map(|(route, title, group)| Header {
+            route,
+            title,
+            group: group.as_deref(),
+        }),
+        groups: &groups,
+        fences: &fences,
+        schemes: &schemes,
     };
 
     let render::Rendered { manual, files } =

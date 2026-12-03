@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pulldown_cmark::{
-    CowStr, Event, HeadingLevel, LinkType, Options as Markdown, Parser, Tag, TagEnd,
+    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options as Markdown, Parser, Tag, TagEnd,
 };
 
 use crate::{Group, Item, Manual, Page};
@@ -19,6 +19,148 @@ pub(crate) struct Options<'a> {
     pub(crate) blob: Option<&'a str>,
     /// The title of the group of pages the contents don't reach.
     pub(crate) more: &'a str,
+    /// The header fields each page starts with, when its pages have one.
+    pub(crate) header: Option<Header<'a>>,
+    /// The navigation's groups, by the value of the header's group field,
+    /// in order, with their titles.
+    pub(crate) groups: &'a [(String, String)],
+    /// HTML for fenced blocks, by the block's language.
+    pub(crate) fences: &'a BTreeMap<String, Template>,
+    /// HTML for images, by the scheme of their URL.
+    pub(crate) schemes: &'a BTreeMap<String, Template>,
+}
+
+/// The header fields that carry a page's route, title and group.
+pub(crate) struct Header<'a> {
+    pub(crate) route: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) group: Option<&'a str>,
+}
+
+/// HTML put in place of a fenced block or an image. `{name}` is the block's
+/// text or what follows the image URL's scheme, `{alt}` the image's text,
+/// both escaped, and `{file}` the contents of `file`, with `{name}` in its
+/// path, below the module root.
+pub(crate) struct Template {
+    pub(crate) html: String,
+    pub(crate) file: Option<String>,
+}
+
+/// What a page's header says, or what its path gives without one.
+struct Meta {
+    route: String,
+    title: Option<String>,
+    group: Option<String>,
+}
+
+/// Takes `source` apart into its header's fields and its body: `key: value`
+/// lines up to the first blank line.
+fn split_header<'s>(header: &Header<'_>, source: &'s str) -> Result<(Meta, &'s str), String> {
+    let mut rest = source;
+    let mut fields = Vec::new();
+    let mut number = 0usize;
+
+    while !rest.is_empty() {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = after;
+        number = number.saturating_add(1);
+
+        if line.trim().is_empty() {
+            break;
+        }
+
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("header line {number} is not `key: value`"))?;
+        fields.push((key.trim(), value.trim()));
+    }
+
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+    };
+
+    let route = field(header.route)
+        .filter(|route| !route.is_empty())
+        .ok_or_else(|| format!("the header has no `{}`", header.route))?;
+    let meta = Meta {
+        route,
+        title: field(header.title).filter(|title| !title.is_empty()),
+        group: header
+            .group
+            .and_then(field)
+            .filter(|group| !group.is_empty()),
+    };
+    Ok((meta, rest))
+}
+
+/// `text` with HTML's special characters escaped.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+
+    out
+}
+
+/// `template` for `name` and `alt`, reading its file through `read`.
+fn expand(
+    template: &Template,
+    name: &str,
+    alt: &str,
+    read: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let file = match &template.file {
+        Some(file) => {
+            let named = !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+
+            if !named {
+                return Err(format!("`{name}` can't name a file"));
+            }
+
+            read(&file.replace("{name}", name))?
+        }
+        None => String::new(),
+    };
+
+    let mut out = String::with_capacity(template.html.len());
+    let mut rest = template.html.as_str();
+
+    while let Some(at) = rest.find('{') {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+
+        let (value, len) = if from.starts_with("{name}") {
+            (escape(name), 6)
+        } else if from.starts_with("{alt}") {
+            (escape(alt), 5)
+        } else if from.starts_with("{file}") {
+            (file.clone(), 6)
+        } else {
+            (String::from("{"), 1)
+        };
+
+        out.push_str(&value);
+        rest = from.get(len..).unwrap_or_default();
+    }
+
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn markdown() -> Markdown {
@@ -162,9 +304,21 @@ struct Located<'a> {
 struct Site<'a> {
     options: &'a Options<'a>,
     pages: BTreeMap<&'a str, Parsed<'a>>,
+    /// Each page's route and header, by path.
+    meta: BTreeMap<&'a str, Meta>,
+    /// Each page's path, by route.
+    paths: HashMap<String, &'a str>,
 }
 
 impl Site<'_> {
+    /// The route of the page at `path`.
+    fn route_of(&self, path: &str) -> String {
+        match self.meta.get(path) {
+            Some(meta) => meta.route.clone(),
+            None => route(path),
+        }
+    }
+
     /// The page `target` (relative to the manual) names, itself or its
     /// directory's `README.md`.
     fn find(&self, target: &str) -> Option<&str> {
@@ -180,6 +334,26 @@ impl Site<'_> {
     /// Where `path`, relative to the manual page `page`, leads.
     fn locate(&self, page: &str, path: &str) -> Option<Located<'_>> {
         let source = self.options.source;
+
+        // With headers, a link may name a page by its route.
+        if self.options.header.is_some() {
+            if let Some(target) = self.paths.get(path.trim_end_matches('/')) {
+                return Some(Located {
+                    file: join(source, target),
+                    page: Some(target),
+                    missing: false,
+                });
+            }
+
+            if !path.contains(['/', '.']) {
+                return Some(Located {
+                    file: path.to_owned(),
+                    page: None,
+                    missing: true,
+                });
+            }
+        }
+
         let file = resolve(&join(source, page), path)?;
 
         let inside = match source {
@@ -243,7 +417,11 @@ impl Site<'_> {
                 ));
             }
 
-            return Ok(format!("{}{}{suffix}", self.options.prefix, route(target)));
+            return Ok(format!(
+                "{}{}{suffix}",
+                self.options.prefix,
+                self.route_of(target)
+            ));
         }
 
         if located.missing {
@@ -330,7 +508,7 @@ impl Site<'_> {
                 }) => {
                     label = self
                         .whole_page(README, &dest_url)
-                        .map(|target| item(route(target), ""));
+                        .map(|target| item(self.route_of(target), ""));
                 }
                 Event::End(TagEnd::Link) => {
                     if let (Some(item), Some(group)) = (label.take(), groups.last_mut()) {
@@ -355,15 +533,62 @@ impl Site<'_> {
 
     /// The page a route names.
     fn page_of(&self, route: &str) -> Option<&str> {
-        let path = if route.is_empty() || route.ends_with('/') {
-            format!("{route}{README}")
-        } else {
-            format!("{route}.md")
-        };
+        self.paths.get(route).copied()
+    }
 
-        self.pages
-            .get_key_value(path.as_str())
-            .map(|(path, _)| *path)
+    /// The navigation of pages with headers: a group for each value of the
+    /// group field, with its pages in path order. Pages without one go last,
+    /// in the `more` group.
+    fn grouped(&self) -> Result<Vec<Group>, String> {
+        let mut groups = self
+            .options
+            .groups
+            .iter()
+            .map(|(value, title)| (value.clone(), title.clone(), Vec::new()))
+            .collect::<Vec<_>>();
+        let mut more = Vec::new();
+
+        for (path, meta) in &self.meta {
+            let label = meta
+                .title
+                .clone()
+                .or_else(|| self.pages.get(path).and_then(|parsed| parsed.title.clone()))
+                .unwrap_or_else(|| (*path).to_owned());
+            let entry = item(meta.route.clone(), &label);
+
+            let Some(value) = &meta.group else {
+                more.push(entry);
+                continue;
+            };
+
+            match groups.iter_mut().find(|(v, ..)| v == value) {
+                Some((.., items)) => items.push(entry),
+                None if self.options.groups.is_empty() => {
+                    groups.push((value.clone(), value.clone(), vec![entry]));
+                }
+                None => {
+                    return Err(format!(
+                        "{}: its group {value:?} is not one of `groups`",
+                        join(self.options.source, path)
+                    ));
+                }
+            }
+        }
+
+        let mut navigation = groups
+            .into_iter()
+            .filter(|(.., items)| !items.is_empty())
+            .map(|(_, title, items)| Group { title, items })
+            .collect::<Vec<_>>();
+
+        if !more.is_empty() {
+            navigation.push(Group {
+                title: self.options.more.to_owned(),
+                items: more,
+            });
+        }
+
+        Ok(navigation)
     }
 
     /// The page named for the directory `path` is in, if there is one.
@@ -375,6 +600,21 @@ impl Site<'_> {
             .find_map(|page| self.pages.get_key_value(page.as_str()))
             .map(|(page, _)| *page)
     }
+}
+
+/// The text of `file` below the module root, read once.
+fn read_text(
+    texts: &mut BTreeMap<String, Result<String, String>>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    file: &str,
+) -> Result<String, String> {
+    texts
+        .entry(file.to_owned())
+        .or_insert_with(|| {
+            let data = read(file)?;
+            String::from_utf8(data).map_err(|_| format!("{file}: not UTF-8"))
+        })
+        .clone()
 }
 
 fn item(route: String, label: &str) -> Item {
@@ -448,7 +688,8 @@ impl Tree<'_> {
                             .labels
                             .get(target)
                             .map_or(target.as_str(), String::as_str);
-                        item.children.push(self::item(route(target), label));
+                        item.children
+                            .push(self::item(self.site.route_of(target), label));
                     }
                 }
 
@@ -482,31 +723,75 @@ pub(crate) fn manual(
     options: &Options<'_>,
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Rendered, String> {
-    let pages = files
+    let mut bodies = Vec::with_capacity(files.len());
+    let mut meta = BTreeMap::new();
+    let mut paths = HashMap::new();
+
+    for (path, source) in files {
+        let (page, body) = match &options.header {
+            Some(header) => split_header(header, source)
+                .map_err(|error| format!("{}: {error}", join(options.source, path)))?,
+            None => (
+                Meta {
+                    route: route(path),
+                    title: None,
+                    group: None,
+                },
+                source.as_str(),
+            ),
+        };
+
+        if let Some(other) = paths.insert(page.route.clone(), path.as_str()) {
+            return Err(format!(
+                "{} and {}: both have the route {:?}",
+                join(options.source, other),
+                join(options.source, path),
+                page.route
+            ));
+        }
+
+        meta.insert(path.as_str(), page);
+        bodies.push((path.as_str(), body));
+    }
+
+    let pages = bodies
         .iter()
-        .map(|(path, source)| (path.as_str(), parse(source)))
+        .map(|(path, body)| (*path, parse(body)))
         .collect();
-    let mut site = Site { options, pages };
+    let mut site = Site {
+        options,
+        pages,
+        meta,
+        paths,
+    };
 
-    let readme = files
+    let links = bodies
         .iter()
-        .find(|(path, _)| path == README)
-        .map(|(_, source)| source.as_str())
-        .ok_or_else(|| format!("{}: there is no README.md", join(options.source, "")))?;
-
-    let links = files
-        .iter()
-        .map(|(path, source)| (path.as_str(), site.labels(path, source)))
+        .map(|(path, body)| (*path, site.labels(path, body)))
         .collect::<BTreeMap<_, _>>();
     let labels = page_labels(&links);
 
-    let mut navigation = site.navigation(readme);
+    let mut navigation;
     let mut tree = Tree {
         site: &site,
         links: &links,
         labels: &labels,
-        placed: BTreeSet::from([README.to_owned()]),
+        placed: BTreeSet::new(),
     };
+
+    if options.header.is_some() {
+        navigation = site.grouped()?;
+        tree.placed
+            .extend(site.pages.keys().map(|path| (*path).to_owned()));
+    } else {
+        let readme = bodies
+            .iter()
+            .find(|(path, _)| *path == README)
+            .map(|(_, body)| *body)
+            .ok_or_else(|| format!("{}: there is no README.md", join(options.source, "")))?;
+        navigation = site.navigation(readme);
+        tree.placed.insert(README.to_owned());
+    }
 
     for item in navigation.iter().flat_map(|g| &g.items) {
         if let Some(path) = site.page_of(&item.route) {
@@ -534,7 +819,7 @@ pub(crate) fn manual(
     for (path, parsed) in roots.into_iter().chain(rest) {
         if tree.placed.insert((*path).to_owned()) {
             let label = parsed.title.as_deref().unwrap_or(path);
-            let mut item = item(route(path), label);
+            let mut item = item(site.route_of(path), label);
             tree.grow(&mut item, false);
             more.push(item);
         }
@@ -550,6 +835,7 @@ pub(crate) fn manual(
     let mut broken = Vec::new();
     let mut rewritten = BTreeMap::new();
     let mut images = BTreeMap::<String, Result<Image, String>>::new();
+    let mut texts = BTreeMap::<String, Result<String, String>>::new();
 
     for (path, parsed) in &site.pages {
         let broken_link = |dest: &str, reason: &str| {
@@ -564,6 +850,69 @@ pub(crate) fn manual(
 
         while let Some(mut event) = source.next() {
             match &mut event {
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                    let lang = info.split_whitespace().next().unwrap_or_default();
+
+                    if let Some(template) = options.fences.get(lang) {
+                        let lang = lang.to_owned();
+                        let mut text = String::new();
+
+                        for event in source.by_ref() {
+                            match event {
+                                Event::End(TagEnd::CodeBlock) => break,
+                                Event::Text(t) => text.push_str(&t),
+                                _ => {}
+                            }
+                        }
+
+                        let name = text.trim();
+                        let html = expand(template, name, "", &mut |file| {
+                            read_text(&mut texts, read, file)
+                        })
+                        .unwrap_or_else(|reason| {
+                            broken.push(format!(
+                                "{}: broken `{lang}` block `{name}`: {reason}",
+                                join(options.source, path)
+                            ));
+                            String::new()
+                        });
+
+                        events.push(Event::Html(CowStr::from(html)));
+                        continue;
+                    }
+                }
+                Event::Start(Tag::Image { dest_url, .. })
+                    if let Some((scheme, name)) = dest_url.split_once(':')
+                        && let Some(template) = options.schemes.get(scheme) =>
+                {
+                    let dest = dest_url.to_string();
+                    let name = name.to_owned();
+                    let mut alt = String::new();
+                    let mut depth = 0usize;
+
+                    for event in source.by_ref() {
+                        match event {
+                            Event::Start(Tag::Image { .. }) => depth = depth.saturating_add(1),
+                            Event::End(TagEnd::Image) => match depth.checked_sub(1) {
+                                Some(outer) => depth = outer,
+                                None => break,
+                            },
+                            Event::Text(t) | Event::Code(t) => alt.push_str(&t),
+                            _ => {}
+                        }
+                    }
+
+                    let html = expand(template, &name, &alt, &mut |file| {
+                        read_text(&mut texts, read, file)
+                    })
+                    .unwrap_or_else(|reason| {
+                        broken.push(broken_link(&dest, &reason));
+                        String::new()
+                    });
+
+                    events.push(Event::InlineHtml(CowStr::from(html)));
+                    continue;
+                }
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     let embedded = match site.image(path, dest_url) {
                         Ok(embedded) => embedded,
@@ -654,8 +1003,14 @@ pub(crate) fn manual(
             .pages
             .get_mut(path)
             .and_then(|parsed| parsed.title.take());
-        let heading = title.is_some();
-        let title = title
+        let header = site.meta.get(path).and_then(|meta| meta.title.clone());
+        // The header's title wins; the html has it as a heading only when
+        // its first top-level heading says the same.
+        let heading = title
+            .as_ref()
+            .is_some_and(|title| header.as_ref().is_none_or(|header| header == title));
+        let title = header
+            .or(title)
             .or_else(|| labels.get(path).cloned())
             .unwrap_or_else(|| path.to_owned());
 
@@ -663,7 +1018,7 @@ pub(crate) fn manual(
         pulldown_cmark::html::push_html(&mut html, events.into_iter());
 
         pages.push(Page {
-            route: route(path),
+            route: site.route_of(path),
             path: path.to_owned(),
             title,
             heading,

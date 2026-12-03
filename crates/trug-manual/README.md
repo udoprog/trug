@@ -74,6 +74,70 @@ to its blob URL like any other file.
 
 <br>
 
+## Pages with headers
+
+An app's built-in help often keeps its pages as files that start with
+their own `key: value` lines, up to the first blank line, with no contents
+page:
+
+```text
+id: mixer
+title: The mixer
+kind: reference
+
+The mixer has a strip for each input. See [concepts](concepts).
+```
+
+`header` reads such pages as they are:
+
+```toml
+[[module]]
+package = "trug-manual"
+version = "0.3"
+root = ".."
+read = ["app/help/**", "app/icons/**"]
+
+[module.config]
+source = "app/help"
+header = { group = "kind" }
+groups = [
+    { value = "tutorial", title = "Getting started" },
+    { value = "reference", title = "Reference" },
+]
+fences = { demo = { html = "<aside data-demo=\"{name}\">Try it in the app.</aside>" } }
+schemes = { icon = { html = "<span role=\"img\" aria-label=\"{alt}\">{file}</span>", file = "app/icons/{name}.svg" } }
+```
+
+| key | default | |
+|---|---|---|
+| `header.route` | `"id"` | the field holding the page's route, which every page must have |
+| `header.title` | `"title"` | the field holding its title, else its first top-level heading |
+| `header.group` | none | the field naming its navigation group |
+| `groups` | each value in the order pages have it | the navigation's groups: their `value` and `title`, in order. A value not listed fails the build |
+| `fences` | none | the HTML put in place of a fenced block, by its language |
+| `schemes` | none | the HTML put in place of an image, by the scheme of its URL |
+
+Every other field is left for the app. The header is not part of the
+page's HTML, and there is no `README.md` contents page: the navigation has
+a group for each value of the group field, with its pages in the order of
+their paths, so `00-intro.md`, `10-mixer.md` keeps the app's order. Pages
+without one go last, under `more`. A page whose first top-level heading is
+not its title has `heading` off.
+
+A link may name a page by its route, `[concepts](concepts#flow)`, as well
+as by its file. A link that is neither, with no `/` or `.` in it, is taken
+for a misspelt route and fails the build.
+
+A `fences` or `schemes` entry is a template. Its `html` replaces the
+block or the image, where `{name}` is the block's text, or the URL after
+its scheme (`check` in `![Save](icon:check)`), `{alt}` the image's text,
+both escaped, and `{file}` the contents of `file` below the module's root,
+with `{name}` in its path. A name with characters other than letters,
+digits, `-`, `_` and `.` can't name a file, and a missing file fails the
+build. These two work with or without `header`.
+
+<br>
+
 ## The app
 
 By default the module includes the manual in the app's build (module ABI

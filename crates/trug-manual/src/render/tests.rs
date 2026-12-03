@@ -32,11 +32,16 @@ fn render_reading(
         .iter()
         .map(|(path, source)| ((*path).to_owned(), (*source).to_owned()))
         .collect::<Vec<_>>();
+    let empty = BTreeMap::new();
     let options = Options {
         prefix: "#/manual/",
         source: "manual",
         blob,
         more: "More",
+        header: None,
+        groups: &[],
+        fences: &empty,
+        schemes: &empty,
     };
     let mut read = |path: &str| {
         reads.push(path.to_owned());
@@ -588,4 +593,291 @@ fn images_of_an_unknown_format_ship_without_a_size() {
         "{html}"
     );
     assert_eq!(rendered.files.len(), 1);
+}
+
+/// Renders `files` as pages with headers: `id`, `title` and the group in `kind`.
+fn render_headers(
+    files: &[(&str, &str)],
+    repo: &[(&str, &[u8])],
+    groups: &[(&str, &str)],
+    fences: &[(&str, &str, Option<&str>)],
+    schemes: &[(&str, &str, Option<&str>)],
+) -> Result<Rendered, String> {
+    let files = files
+        .iter()
+        .map(|(path, source)| ((*path).to_owned(), (*source).to_owned()))
+        .collect::<Vec<_>>();
+    let groups = groups
+        .iter()
+        .map(|(value, title)| ((*value).to_owned(), (*title).to_owned()))
+        .collect::<Vec<_>>();
+    let templates = |list: &[(&str, &str, Option<&str>)]| {
+        list.iter()
+            .map(|(key, html, file)| {
+                let template = Template {
+                    html: (*html).to_owned(),
+                    file: file.map(str::to_owned),
+                };
+                ((*key).to_owned(), template)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let fences = templates(fences);
+    let schemes = templates(schemes);
+    let options = Options {
+        prefix: "#/manual/",
+        source: "help",
+        blob: Some(BLOB),
+        more: "Other",
+        header: Some(Header {
+            route: "id",
+            title: "title",
+            group: Some("kind"),
+        }),
+        groups: &groups,
+        fences: &fences,
+        schemes: &schemes,
+    };
+    let mut reads = Vec::new();
+    let mut read = |path: &str| {
+        reads.push(path.to_owned());
+        repo.iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, data)| data.to_vec())
+            .ok_or_else(|| format!("{path}: not found"))
+    };
+    let rendered = manual(&files, &options, &mut read)?;
+    let before = reads.len();
+    reads.sort();
+    reads.dedup();
+    assert_eq!(before, reads.len(), "a file was read twice: {reads:?}");
+    Ok(rendered)
+}
+
+const HELP: &[(&str, &str)] = &[
+    (
+        "00-intro.md",
+        "id: intro\ntitle: Welcome\nkind: tutorial\nversion: 1\n\nSee [the mixer](mixer#sends) and [concepts](concepts).\n\n![A shot](shot.webp)\n",
+    ),
+    (
+        "10-mixer.md",
+        "id: mixer\r\ntitle: The mixer\r\nkind: reference\r\n\r\n## Sends\n\nBack to [the start](intro).\n",
+    ),
+    (
+        "05-concepts.md",
+        "id: concepts\ntitle: Concepts\nkind: reference\n\n# Concepts\n\nWords.\n",
+    ),
+    ("20-loose.md", "id: loose\n\nNo title, no group.\n"),
+];
+
+const GROUPS: &[(&str, &str)] = &[("tutorial", "Getting started"), ("reference", "Reference")];
+
+#[test]
+fn headers_give_route_title_and_group() {
+    let rendered = render_headers(HELP, &[("help/shot.webp", b"RIFF")], GROUPS, &[], &[]).unwrap();
+    let manual = &rendered.manual;
+
+    let intro = page(manual, "intro");
+    assert_eq!(intro.title, "Welcome");
+    assert_eq!(intro.path, "00-intro.md");
+    assert!(!intro.heading);
+    assert_eq!(
+        intro.blob.as_deref(),
+        Some(&*format!("{BLOB}help/00-intro.md"))
+    );
+    assert!(!intro.html.contains("version"), "{}", intro.html);
+    assert!(
+        intro.html.contains(r##"<a href="#/manual/mixer#sends">"##),
+        "{}",
+        intro.html
+    );
+    assert!(
+        intro.html.contains(r##"<a href="#/manual/concepts">"##),
+        "{}",
+        intro.html
+    );
+    assert!(
+        intro.html.contains(r#"<img src="help/shot.webp""#),
+        "{}",
+        intro.html
+    );
+    assert!(
+        page(manual, "mixer")
+            .html
+            .contains(r##"<a href="#/manual/intro">"##)
+    );
+
+    // The header's title matches the page's own heading.
+    assert!(page(manual, "concepts").heading);
+    // Without a title, the page is named for its path.
+    assert_eq!(page(manual, "loose").title, "20-loose.md");
+
+    assert_eq!(
+        tree(manual),
+        [
+            ("Getting started", vec![node("intro", "Welcome", vec![])]),
+            (
+                "Reference",
+                vec![
+                    node("concepts", "Concepts", vec![]),
+                    node("mixer", "The mixer", vec![]),
+                ]
+            ),
+            ("Other", vec![node("loose", "20-loose.md", vec![])]),
+        ]
+    );
+}
+
+#[test]
+fn groups_default_to_their_values_in_order() {
+    let manual = render_headers(HELP, &[("help/shot.webp", b"")], &[], &[], &[])
+        .unwrap()
+        .manual;
+    let titles = manual
+        .navigation
+        .iter()
+        .map(|group| group.title.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["tutorial", "reference", "Other"]);
+}
+
+#[test]
+fn header_errors_name_the_page() {
+    let error = |files: &[(&str, &str)]| {
+        render_headers(files, &[], GROUPS, &[], &[])
+            .map(|_| ())
+            .unwrap_err()
+    };
+
+    assert_eq!(
+        error(&[("a.md", "title: A\n\nBody\n")]),
+        "help/a.md: the header has no `id`"
+    );
+    assert_eq!(
+        error(&[("a.md", "id: a\nnot a field\n\nBody\n")]),
+        "help/a.md: header line 2 is not `key: value`"
+    );
+    assert_eq!(
+        error(&[("a.md", "id: a\n\n"), ("b.md", "id: a\n\n")]),
+        "help/a.md and help/b.md: both have the route \"a\""
+    );
+    assert_eq!(
+        error(&[("a.md", "id: a\nkind: hint\n\n")]),
+        "help/a.md: its group \"hint\" is not one of `groups`"
+    );
+    assert_eq!(
+        error(&[("a.md", "id: a\n\n[x](nowhere) [y](a#nope)\n")]),
+        "help/a.md: broken link `nowhere`: there is no such page in the manual\n\
+         help/a.md: broken link `a#nope`: a.md has no heading with the anchor #nope"
+    );
+}
+
+#[test]
+fn headers_keep_links_to_files_and_the_repository() {
+    let manual = render_headers(
+        &[
+            (
+                "a.md",
+                "id: a\n\n[b](b.md) [src](../src/lib.rs) [web](https://example.com)\n",
+            ),
+            ("b.md", "id: bee\n\n"),
+        ],
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap()
+    .manual;
+    let html = &page(&manual, "a").html;
+    assert!(html.contains(r##"href="#/manual/bee""##), "{html}");
+    assert!(
+        html.contains(&format!(r#"href="{BLOB}src/lib.rs""#)),
+        "{html}"
+    );
+    assert!(html.contains(r#"href="https://example.com""#), "{html}");
+}
+
+#[test]
+fn fences_and_schemes_become_their_templates() {
+    let rendered = render_headers(
+        &[(
+            "a.md",
+            "id: a\n\n```demo\nmix<er>\n```\n\n```demo-file\nmeter\n```\n\nPress ![Save & close](icon:check) now, then ![x](icon:check).\n\n```rust\nfn main() {}\n```\n",
+        )],
+        &[("icons/check.svg", b"<svg/>"), ("demos/meter.html", b"<b>meter</b>")],
+        &[],
+        &[
+            ("demo", "<aside data-demo=\"{name}\">{not a placeholder}</aside>", None),
+            ("demo-file", "<div>{file}</div>", Some("demos/{name}.html")),
+        ],
+        &[(
+            "icon",
+            "<span aria-label=\"{alt}\">{file}</span>",
+            Some("icons/{name}.svg"),
+        )],
+    )
+    .unwrap();
+    let html = &page(&rendered.manual, "a").html;
+    assert!(
+        html.contains("<aside data-demo=\"mix&lt;er&gt;\">{not a placeholder}</aside>"),
+        "{html}"
+    );
+    assert!(html.contains("<div><b>meter</b></div>"), "{html}");
+    assert!(
+        html.contains("Press <span aria-label=\"Save &amp; close\"><svg/></span> now"),
+        "{html}"
+    );
+    assert!(html.contains("<code class=\"language-rust\">"), "{html}");
+    // Template files are not images: nothing is written to the site.
+    assert!(rendered.files.is_empty());
+
+    let error = render_headers(
+        &[(
+            "a.md",
+            "id: a\n\n![x](icon:gone) ![y](icon:../up)\n\n```demo-file\nnone\n```\n",
+        )],
+        &[],
+        &[],
+        &[("demo-file", "{file}", Some("demos/{name}.html"))],
+        &[("icon", "{file}", Some("icons/{name}.svg"))],
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "help/a.md: broken link `icon:gone`: icons/gone.svg: not found\n\
+         help/a.md: broken link `icon:../up`: `../up` can't name a file\n\
+         help/a.md: broken `demo-file` block `none`: demos/none.html: not found"
+    );
+}
+
+#[test]
+fn without_headers_schemes_and_fences_still_apply() {
+    let empty = BTreeMap::new();
+    let fences = BTreeMap::from([(
+        String::from("x"),
+        Template {
+            html: String::from("<i>{name}</i>"),
+            file: None,
+        },
+    )]);
+    let options = Options {
+        prefix: "#/manual/",
+        source: "manual",
+        blob: None,
+        more: "More",
+        header: None,
+        groups: &[],
+        fences: &fences,
+        schemes: &empty,
+    };
+    let files = [(
+        String::from("README.md"),
+        String::from("# M\n\n```x\ny\n```\n"),
+    )];
+    let manual = manual(&files, &options, &mut |path| Err(path.to_owned()))
+        .unwrap()
+        .manual;
+    assert!(page(&manual, "").html.contains("<i>y</i>"));
 }
