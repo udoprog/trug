@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cargo_metadata::diagnostic::DiagnosticLevel;
-use cargo_metadata::{Message, Metadata};
+use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Hook, Paths, Stage};
@@ -279,7 +279,7 @@ struct Records {
     styles: Vec<Slot<Outputs>>,
     modules: Slot<Vec<Outputs>>,
     statics: Vec<Slot<Outputs>>,
-    cargo: Slot<PathBuf>,
+    cargo: Slot<Built>,
     bindgen: Slot<Bindgen>,
     wasm_opt: Slot<Optimized>,
 }
@@ -740,6 +740,7 @@ impl Pipeline {
             steps.push((id, outputs));
         }
 
+        let mut cargo_built = None;
         if let Some((metadata, metadata_hash)) = &metadata {
             // A hook that does not declare what it reads may write anywhere, so cargo's own
             // fingerprints are the check. A declared hook's outputs that the crate reads are
@@ -766,16 +767,22 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let wasm = cargo_build(&query, request, &include_dir);
-                                let (inputs, found) = cargo_inputs(metadata, wasm.as_ref().ok());
+                                let built = cargo_build(&query, request, &include_dir);
+                                let (inputs, found) =
+                                    cargo_inputs(metadata, built.as_ref().ok().map(|b| &b.wasm));
                                 seen.inputs = inputs;
                                 seen.inputs.extend(metadata_inputs);
                                 seen.unknown = hooks || !found;
-                                let wasm = wasm?;
-                                seen.guards.push(wasm.clone());
-                                Ok(wasm)
+                                let built = built?;
+                                seen.guards.push(built.wasm.clone());
+                                Ok(built)
                             },
-                            |wasm| Key::new("wasm").path(wasm).stat(wasm).finish(),
+                            |built| {
+                                Key::new("wasm")
+                                    .path(&built.wasm)
+                                    .stat(&built.wasm)
+                                    .finish()
+                            },
                         )
                     })?
                 }
@@ -796,7 +803,7 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let built = run_bindgen(metadata, &wasm.0, reporter)?;
+                                let built = run_bindgen(metadata, &wasm.0.wasm, reporter)?;
                                 seen.guards.push(built.dir.join(&built.wasm));
                                 seen.guards
                                     .push(built.dir.join(format!("{}.js", built.name)));
@@ -856,12 +863,21 @@ impl Pipeline {
             timer.report.wasm_opt = optimized.ran;
             timer.report.wasm_unoptimized = optimized.unoptimized;
             steps.push((StepId::WasmOpt, optimized.outputs));
+            cargo_built = Some(wasm.0);
         } else {
             timer.report.wasm_opt = WasmOpt::NoApp;
         }
 
         timer.report.ran.push(StepId::Output);
         let files = timer.step("output", false, || {
+            // Read on every build, after cargo, so a build script's new output is linked even
+            // when nothing trug watches changed.
+            if let (Some(built), Some((metadata, _))) = (&cargo_built, &metadata) {
+                for style in &plan.cargo_styles {
+                    let dir = cargo_out_dir(style, metadata, &plan.manifest, built)?;
+                    steps.push((StepId::Cargo, cargo_style_outputs(style, dir, &public_url)?));
+                }
+            }
             let assets = steps.iter().find_map(|(_, outputs)| match &outputs.value {
                 Value::Assets(assets) => Some(assets),
                 _ => None,
@@ -1070,8 +1086,21 @@ struct Plan {
     /// The rust link's index in the directives, if the document has one.
     rust: Option<usize>,
     styles: Vec<Style>,
+    /// The `rel="css"` links to a file a build script wrote, linked after cargo has run.
+    cargo_styles: Vec<CargoStyle>,
     /// Directive index and what to do for each copy-dir, copy-file and icon link.
     statics: Vec<(usize, Static)>,
+}
+
+/// A `rel="css"` link with `data-cargo-out`: a file in a package's build-script output
+/// directory (`OUT_DIR`).
+#[derive(Debug)]
+struct CargoStyle {
+    at: usize,
+    /// `data-cargo-package`; the app's own package when absent.
+    package: Option<String>,
+    /// Relative to the package's `OUT_DIR`.
+    path: PathBuf,
 }
 
 /// A `rel="scss"` or `rel="css"` link: the directive's index and the source file.
@@ -1185,6 +1214,21 @@ fn copy_file_target(href: &str) -> Result<PathBuf, Error> {
     Ok(to)
 }
 
+/// A `data-cargo-out` path: relative to `OUT_DIR`, of plain segments.
+fn relative_out(path: &str) -> Result<PathBuf, Error> {
+    let path = Path::new(path);
+    let ok = path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !ok || path.as_os_str().is_empty() {
+        return Err(Error::Html(format!(
+            "data-cargo-out {:?} must be a relative path inside the build script's OUT_DIR",
+            path.display()
+        )));
+    }
+    Ok(path.to_owned())
+}
+
 fn relative_target(path: &str) -> Result<PathBuf, Error> {
     let path = Path::new(path);
     let ok = path
@@ -1204,9 +1248,37 @@ impl Plan {
         let dir = paths.target.parent().unwrap_or(&paths.root);
         let mut rust = None;
         let mut styles = Vec::new();
+        let mut cargo_styles = Vec::new();
         let mut statics = Vec::new();
         for (at, directive) in directives.iter().enumerate() {
-            match directive.attr("rel") {
+            let rel = directive.attr("rel");
+            if rel != Some("css") && directive.attr("data-cargo-out").is_some() {
+                return Err(Error::Html(format!(
+                    "data-cargo-out is only for rel=\"css\" links, not rel={:?}",
+                    rel.unwrap_or("")
+                )));
+            }
+            if directive.attr("data-cargo-package").is_some()
+                && directive.attr("data-cargo-out").is_none()
+            {
+                return Err(Error::Html(
+                    "data-cargo-package needs data-cargo-out, the file to link".into(),
+                ));
+            }
+            if let Some(out) = directive.attr("data-cargo-out") {
+                if directive.attr("href").is_some() {
+                    return Err(Error::Html(
+                        "rel=\"css\" link has both href and data-cargo-out; keep one".into(),
+                    ));
+                }
+                cargo_styles.push(CargoStyle {
+                    at,
+                    package: directive.attr("data-cargo-package").map(str::to_owned),
+                    path: relative_out(out)?,
+                });
+                continue;
+            }
+            match rel {
                 Some("rust") => {
                     if rust.replace(at).is_some() {
                         return Err(Error::Html("more than one rel=\"rust\" link".into()));
@@ -1284,11 +1356,19 @@ impl Plan {
         if manifest.is_dir() {
             manifest.push("Cargo.toml");
         }
+        let rust_app = rust.is_some() || manifest.is_file();
+        if !rust_app && !cargo_styles.is_empty() {
+            return Err(Error::Html(format!(
+                "data-cargo-out needs a Rust app, a rel=\"rust\" link or {} beside the page",
+                manifest.display()
+            )));
+        }
         Ok(Self {
-            rust_app: rust.is_some() || manifest.is_file(),
+            rust_app,
             manifest,
             rust,
             styles,
+            cargo_styles,
             statics,
         })
     }
@@ -1430,11 +1510,15 @@ fn include_dir(metadata: &Metadata) -> PathBuf {
 /// The environment variable that names the include dir to the app's build scripts.
 pub const INCLUDE_DIR_ENV: &str = "TRUG_INCLUDE_DIR";
 
-fn cargo_build(
-    query: &Query,
-    request: &BuildRequest,
-    include_dir: &Path,
-) -> Result<PathBuf, Error> {
+/// What cargo built: the app's wasm, and the `OUT_DIR` of every build script that ran (or
+/// was fresh) in the build, by package.
+#[derive(Clone, Debug)]
+struct Built {
+    wasm: PathBuf,
+    out_dirs: Vec<(PackageId, PathBuf)>,
+}
+
+fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Result<Built, Error> {
     let manifest = query
         .manifest_path
         .as_ref()
@@ -1497,6 +1581,7 @@ fn cargo_build(
     let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
     let mut wasm = None;
     let mut found_cdylib = false;
+    let mut out_dirs = Vec::new();
     for message in Message::parse_stream(stdout).flatten() {
         let artifact = match message {
             Message::CompilerMessage(m) => {
@@ -1516,6 +1601,10 @@ fn cargo_build(
                 continue;
             }
             Message::CompilerArtifact(artifact) => artifact,
+            Message::BuildScriptExecuted(script) => {
+                out_dirs.push((script.package_id, script.out_dir.into_std_path_buf()));
+                continue;
+            }
             _ => continue,
         };
         let same = std::fs::canonicalize(&artifact.manifest_path).is_ok_and(|path| path == wanted);
@@ -1543,12 +1632,104 @@ fn cargo_build(
             output: errors,
         });
     }
-    wasm.ok_or_else(|| {
+    let wasm = wasm.ok_or_else(|| {
         cargo_error(format!(
             "{} builds no wasm cdylib or bin; add crate-type = [\"cdylib\"] to its [lib]",
             manifest.display()
         ))
-    })
+    })?;
+    Ok(Built { wasm, out_dirs })
+}
+
+/// The `OUT_DIR` a `data-cargo-out` link reads from: its `data-cargo-package`'s, else the app's
+/// own package's. A package built both for the host and the wasm target has two; the wasm
+/// one is taken.
+fn cargo_out_dir<'a>(
+    style: &CargoStyle,
+    metadata: &Metadata,
+    manifest: &Path,
+    built: &'a Built,
+) -> Result<&'a Path, Error> {
+    let error = |message: String| {
+        Error::Css(format!(
+            "data-cargo-out {:?}: {message}",
+            style.path.display()
+        ))
+    };
+    let ids: Vec<&PackageId> = match &style.package {
+        Some(name) => metadata
+            .packages
+            .iter()
+            .filter(|p| p.name.as_str() == name)
+            .map(|p| &p.id)
+            .collect(),
+        None => {
+            let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
+            metadata
+                .packages
+                .iter()
+                .filter(|p| {
+                    std::fs::canonicalize(&p.manifest_path).is_ok_and(|path| path == wanted)
+                })
+                .map(|p| &p.id)
+                .collect()
+        }
+    };
+    let package = || match &style.package {
+        Some(name) => format!("package `{name}`"),
+        None => format!("the app's package ({})", manifest.display()),
+    };
+    if ids.is_empty() {
+        return Err(error(format!("{} is not in the build", package())));
+    }
+    let wasm_dir = metadata.target_directory.as_std_path().join(WASM_TARGET);
+    let mut found: Vec<&Path> = built
+        .out_dirs
+        .iter()
+        .filter(|(id, _)| ids.contains(&id))
+        .map(|(_, dir)| dir.as_path())
+        .collect();
+    if found.len() > 1 {
+        found.retain(|dir| dir.starts_with(&wasm_dir));
+    }
+    match found.as_slice() {
+        [dir] => Ok(dir),
+        [] => Err(error(format!(
+            "{} ran no build script in this build",
+            package()
+        ))),
+        _ => Err(error(format!(
+            "{} is in the build more than once ({}); data-cargo-out cannot tell which",
+            package(),
+            ids.iter()
+                .map(|id| id.repr.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// The stylesheet a `data-cargo-out` link names, read from `dir` and staged under a hashed
+/// name, with the link replacing its directive.
+fn cargo_style_outputs(style: &CargoStyle, dir: &Path, public_url: &str) -> Result<Outputs, Error> {
+    let from = dir.join(&style.path);
+    let bytes = std::fs::read(&from).map_err(|e| {
+        Error::Css(format!(
+            "data-cargo-out {:?}: {}: {e}; does the build script write it?",
+            style.path.display(),
+            from.display()
+        ))
+    })?;
+    let stem = style
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = hashed_name(&stem, "css", &bytes);
+    let link = format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">");
+    let mut outputs = Outputs::default().file(name, Blob::Bytes(bytes.into()), OutputKind::Style);
+    outputs.links.push((style.at, link));
+    Ok(outputs)
 }
 
 /// What cargo read for `wasm`: the dep-info file beside it, less what is under the target dir and
@@ -2130,6 +2311,79 @@ mod tests {
         assert!(Plan::new(&d, &paths).is_err());
         let d = html::directives("<link data-trug rel=\"rust\"><link data-trug rel=\"rust\">");
         assert!(Plan::new(&d, &paths).is_err());
+    }
+
+    #[test]
+    fn cargo_out_links_are_planned_and_checked() {
+        let root = std::env::temp_dir().join(format!("trug-cargo-out-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let paths = Config::default().paths(&root);
+        let plan = |html: &str| Plan::new(&html::directives(html), &paths);
+        let ok = plan(
+            "<link data-trug rel=\"css\" data-cargo-out=\"style.css\">\
+             <link data-trug rel=\"css\" data-cargo-package=\"dep\" data-cargo-out=\"a/b.css\">",
+        )
+        .unwrap();
+        assert!(ok.styles.is_empty());
+        let planned: Vec<_> = ok
+            .cargo_styles
+            .iter()
+            .map(|s| (s.at, s.package.as_deref(), s.path.clone()))
+            .collect();
+        assert_eq!(
+            planned,
+            [
+                (0, None, PathBuf::from("style.css")),
+                (1, Some("dep"), PathBuf::from("a/b.css")),
+            ]
+        );
+        for bad in [
+            "<link data-trug rel=\"css\" href=\"x.css\" data-cargo-out=\"style.css\">",
+            "<link data-trug rel=\"scss\" data-cargo-out=\"style.css\">",
+            "<link data-trug rel=\"css\" data-cargo-out=\"../style.css\">",
+            "<link data-trug rel=\"css\" data-cargo-out=\"/style.css\">",
+            "<link data-trug rel=\"css\" data-cargo-out=\"\">",
+            "<link data-trug rel=\"css\" href=\"x.css\" data-cargo-package=\"dep\">",
+        ] {
+            assert!(plan(bad).is_err(), "{bad}");
+        }
+        // A static site has no build scripts to read.
+        let paths = Config::default().paths(Path::new("/nowhere"));
+        let html = "<link data-trug rel=\"css\" data-cargo-out=\"style.css\">";
+        let error = Plan::new(&html::directives(html), &paths).err().unwrap();
+        assert!(error.to_string().contains("needs a Rust app"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cargo_out_styles_are_hashed_and_linked() {
+        let root = std::env::temp_dir().join(format!("trug-cargo-out-css-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sheets")).unwrap();
+        std::fs::write(root.join("sheets/app.css"), "a { b: c }\n").unwrap();
+        let style = CargoStyle {
+            at: 3,
+            package: None,
+            path: PathBuf::from("sheets/app.css"),
+        };
+        let outputs = cargo_style_outputs(&style, &root, "/pub/").unwrap();
+        let name = hashed_name("app", "css", b"a { b: c }\n");
+        assert_eq!(outputs.files.len(), 1);
+        assert_eq!(outputs.files[0].path, PathBuf::from(&name));
+        assert_eq!(
+            outputs.links,
+            [(3, format!("<link rel=\"stylesheet\" href=\"/pub/{name}\">"))]
+        );
+        let missing = CargoStyle {
+            path: PathBuf::from("gone.css"),
+            ..style
+        };
+        let error = cargo_style_outputs(&missing, &root, "/").err().unwrap();
+        assert!(
+            error.to_string().contains("does the build script write it"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -16,7 +16,7 @@ was.
 | --- | --- | --- |
 | [`rust`](#rust) | a crate directory or `Cargo.toml`; default `Cargo.toml` | the script that loads the app |
 | [`scss`](#scss) | a Sass stylesheet; required | a `<link rel="stylesheet">` to the compiled CSS |
-| [`css`](#css) | a CSS file; required | a `<link rel="stylesheet">` to a copy |
+| [`css`](#css) | a CSS file; required, unless `data-cargo-out` names a build script's output | a `<link rel="stylesheet">` to a copy |
 | [`icon`](#icon) | an image; required | the same `<link>` pointing at a hashed copy |
 | [`copy-dir`](#copy-dir) | a directory; required | nothing (the directory is copied) |
 | [`copy-file`](#copy-file) | a file; required | nothing (the file is copied) |
@@ -69,6 +69,42 @@ directive are not carried over. A page without a Rust app compiles plain Sass;
 ```
 
 Copies a plain stylesheet as `<stem>-<hash>.css` and links it like `scss`.
+
+### A stylesheet a build script writes
+
+```html
+<link data-trug rel="css" data-cargo-out="style.css">
+<link data-trug rel="css" data-cargo-package="some-dep" data-cargo-out="sheets/theme.css">
+```
+
+With `data-cargo-out` in place of `href`, the stylesheet is a file a cargo build script
+wrote into its `OUT_DIR`. The page then loads it as its own cached file before the wasm
+runs, so the app doesn't compile it in with `include_str!` and inject it.
+
+| Attribute | Default | Does |
+| --- | --- | --- |
+| `data-cargo-out` | required | The file, relative to the build script's `OUT_DIR`. A relative path of plain segments: no `/` prefix, `.` or `..`. |
+| `data-cargo-package` | the app's own package | The package whose build script wrote it, by name, from anywhere in the app's dependency graph. |
+
+- The file is read after the `cargo` step, from the `OUT_DIR` cargo reports
+  (`build-script-executed`) for that package in that build. It is copied as
+  `<stem>-<hash>.css` and linked like any other `css`.
+- It is read on every build, so whatever the build script last wrote is what
+  `dist` gets. `trug serve` rebuilds when the build script's inputs change, as
+  for any change cargo would rebuild for: a path package with a build script is
+  watched as a whole, or by the files it names with `cargo::rerun-if-changed`.
+- The page must be an app (see [`rust`](#rust)). The build fails when the
+  package is not in the build, ran no build script, or did not write the file.
+  A package that is in the build twice under one name (two versions) is an
+  error. A package built both for the host and for the wasm target is not:
+  the wasm build's `OUT_DIR` is used.
+- `href` and `data-cargo-out` together, `data-cargo-package` without
+  `data-cargo-out`, and `data-cargo-out` on any `rel` but `css` are errors.
+
+For example, an app whose `build.rs` writes `OUT_DIR/style.css` links it with
+`<link data-trug rel="css" data-cargo-out="style.css">`. It then drops the
+`include_str!(concat!(env!("OUT_DIR"), "/style.css"))` and the code that puts
+that string into the page.
 
 ## icon
 

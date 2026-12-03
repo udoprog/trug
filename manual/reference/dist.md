@@ -13,7 +13,7 @@ it leaves in `dist`.
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |
 | `wasm-bindgen` | the page is an app | `wasm-bindgen --target web --no-typescript` on the wasm cargo built. |
 | `wasm-opt` | an app, `--release`, and `[build] wasm_opt` is not `false` | Runs `wasm-opt -Oz` on `wasm-bindgen`'s output. If `wasm-opt` is unavailable, trug prints a warning and stages the unoptimized `.wasm`. |
-| `output` | always | Copies the app's wasm and JS, the static files and icons into staging, writes `index.html` (and its `[build] not_found` copy), and writes the [manifest](#the-manifest). |
+| `output` | always | Copies the app's wasm and JS, the static files and icons into staging, reads the stylesheets `data-cargo-out` links name from the build scripts' `OUT_DIR`, writes `index.html` (and its `[build] not_found` copy), and writes the [manifest](#the-manifest). |
 | `swap` | always | Replaces `dist` with staging. |
 
 The page is an app when it has a `rel="rust"` directive or a `Cargo.toml`
@@ -43,7 +43,7 @@ are removed by the next build and by `trug clean`.
 | App JS | `<name>-<hash>.js` | wasm-bindgen |
 | App wasm | `<name>_bg-<hash>.wasm` | wasm-bindgen, optimized by wasm-opt on release builds |
 | JS snippets | `snippets/` | wasm-bindgen's `snippets` directory, when the app has inline JS |
-| Stylesheets | `<stem>-<hash>.css` | `scss` and `css` directives |
+| Stylesheets | `<stem>-<hash>.css` | `scss` and `css` directives, `data-cargo-out` ones included |
 | Icons | `<stem>-<hash>.<ext>` | `icon` directives |
 | Directories | their `data-target-path` | `copy-dir` directives |
 | Files | their `href` or `data-target-path` | `copy-file` directives |

@@ -556,3 +556,70 @@ fn rebuilds_read_the_trunk_toml_in_place_of_a_missing_trug_toml() {
 
     let _ = std::fs::remove_dir_all(&site);
 }
+
+/// The file in `dist` named `<prefix>-<hash>.css`, and its contents.
+fn hashed_css(dist: &Path, prefix: &str) -> (String, String) {
+    let names: Vec<_> = std::fs::read_dir(dist)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{prefix}-")) && n.ends_with(".css"))
+        .collect();
+    assert_eq!(names.len(), 1, "{prefix}-*.css: {names:?}");
+    let name = names.into_iter().next().unwrap();
+    let text = std::fs::read_to_string(dist.join(&name)).unwrap();
+    (name, text)
+}
+
+// `data-cargo-out` links what a build script wrote to `OUT_DIR`: the app's own, and a
+// dependency's by `data-cargo-package`. They are read after cargo on every build, so a reused
+// cargo step still links them and a rerun build script's new output replaces them.
+#[test]
+#[ignore]
+fn cargo_out_stylesheets_are_linked_and_follow_the_build_script() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    setup();
+    let root = work_dir().join("pipeline-cargo-out");
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(&fixture("cargo-out-dep"), &root.join("cargo-out-dep"));
+    let app = root.join("cargo-out-app");
+    copy_dir(&fixture("cargo-out-app"), &app);
+    // dist beside the package, not in it: dist's staging sibling, created as a build starts,
+    // would move the mtime of the package directory, a tree input of cargo since it has a
+    // build script, and make cargo's record racy (a separate stamp issue).
+    let mut config = Config::default();
+    config.build.dist = Some("../dist".into());
+    let mut builder = Builder::new(&app, config);
+    let dist = builder.request.config.paths(&app).dist;
+
+    builder.build();
+    let (generated, text) = hashed_css(&dist, "generated");
+    assert_eq!(text, ".generated { color: red }\n");
+    let (dep, text) = hashed_css(&dist, "dep");
+    assert_eq!(text, ".dep { color: blue }\n");
+    let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
+    for name in [&generated, &dep] {
+        let link = format!("<link rel=\"stylesheet\" href=\"/{name}\">");
+        assert!(index.contains(&link), "{link} in {index}");
+    }
+    assert!(!index.contains("data-cargo"), "{index}");
+
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"]);
+    assert_eq!(hashed_css(&dist, "generated").0, generated);
+    builder.assert_fresh();
+
+    let script = app.join("build.rs");
+    let source = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, source.replace("color: red", "color: green")).unwrap();
+    let edited = builder.build();
+    assert!(edited.started.contains(&"cargo"), "{:?}", edited.started);
+    let (renamed, text) = hashed_css(&dist, "generated");
+    assert_eq!(text, ".generated { color: green }\n");
+    assert_ne!(renamed, generated);
+    let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
+    assert!(index.contains(&renamed), "{renamed} in {index}");
+    assert_eq!(hashed_css(&dist, "dep").0, dep);
+    builder.assert_fresh();
+
+    let _ = std::fs::remove_dir_all(&root);
+}
