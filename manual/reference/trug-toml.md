@@ -27,8 +27,9 @@ wasm_opt = true
 
 [[hooks]]
 stage = "pre_build"
-command = "cargo"
-command_arguments = ["run", "-p", "codegen"]
+command = ["cargo", "run", "-p", "codegen"]
+inputs = ["codegen/src/**", "schema/*.json"]
+outputs = ["src/generated.rs"]
 
 [serve]
 addresses = ["127.0.0.1"]
@@ -66,8 +67,10 @@ config = { name = "app", repo = "me/app", platforms = ["x86_64-linux"] }
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
 | `stage` | string | required | When to run. `"pre_build"` is the only stage: before styles, modules and cargo. |
-| `command` | string | required | The program to run, found on `PATH`. It is not run through a shell. |
-| `command_arguments` | array of strings | `[]` | Its arguments. |
+| `command` | string or array of strings | required | The program to run, found on `PATH`, or a list of the program and its arguments. It is not run through a shell. |
+| `command_arguments` | array of strings | `[]` | The arguments, when `command` is a string. With `command` as a list it is an error. |
+| `inputs` | array of globs | none | The files the hook reads, relative to the project root. With `inputs` the hook runs only when it has to; without, on every build. See below. |
+| `outputs` | array of paths | `[]` | Files or directories the hook writes outside `dist`, relative to the project root. The watcher ignores them, and a missing one runs the hook again. |
 
 A hook runs in the project root, with stdin closed and `TRUG_STAGING_DIR` set
 to the staging directory that becomes `dist`. A hook that cannot start or exits
@@ -76,8 +79,42 @@ unsuccessfully fails the build.
 ```toml
 [[hooks]]
 stage = "pre_build"
-command = "sh"
-command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
+command = ["sh", "-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
+```
+
+### Declared inputs and outputs
+
+A hook without `inputs` runs on every build. trug can't tell what it reads or
+writes, so it also stops cargo's step being reused, and under `trug serve` any
+change that no step reads rebuilds everything.
+
+A hook with `inputs` runs only when one of these holds:
+
+- a file its globs match changed, appeared or went away;
+- one of its `outputs` is missing;
+- the hook's entry in `Trug.toml` changed;
+- it failed last time, or no build has run it yet.
+
+Otherwise it is skipped, and the files it wrote into `TRUG_STAGING_DIR` the last
+time it ran are written there again. Its inputs are watched like any step's,
+and its outputs are never watched or taken as its inputs. A step that reads an
+output, such as a stylesheet `@use`-ing a generated partial, reruns when the
+hook changes its contents. A declared hook does not keep cargo from being
+reused: what the crate reads, generated files included, is in cargo's own
+dependency info. `inputs = []` runs the hook only when an output is missing.
+
+Globs follow the usual syntax (`*`, `?`, `**`, `[abc]`, `{a,b}`). Unlike
+`[watch] ignore`, `*` does not match across `/`: use `**` for that. A path
+without glob syntax matches that file, or everything below that directory.
+Files under `dist`, its staging directories, `target` and `.git` are never
+matched.
+
+```toml
+[[hooks]]
+stage = "pre_build"
+command = ["cargo", "run", "-p", "tools", "--", "scss"]
+inputs = ["tools/src/**", "style/**/*.scss"]
+outputs = ["style/_generated.scss"]
 ```
 
 ## serve
@@ -103,7 +140,7 @@ command_arguments = ["-c", "date > \"$TRUG_STAGING_DIR/built.txt\""]
 When `watch` is omitted, only edits to files that a build step actually read
 trigger a rebuild. When `watch` is set, an edit under a listed path that no
 step read triggers a full rebuild—useful for inputs trug cannot track
-automatically, such as files read by a hook; see
+automatically, such as files read by a hook without `inputs`; see
 [Watching and rebuilding](serve.md#watching-and-rebuilding).
 
 Globs follow the usual syntax (`*`, `?`, `**`, `[abc]`, `{a,b}`); `*` also

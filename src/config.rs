@@ -141,13 +141,83 @@ pub enum Stage {
     PreBuild,
 }
 
+/// A `[[hooks]]` entry.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawHook")]
 pub struct Hook {
     pub stage: Stage,
+    /// The program, from `command` as a string or the first item of `command` as a list.
     pub command: String,
-    #[serde(default)]
+    /// Its arguments: `command_arguments`, or the rest of `command` as a list.
     pub command_arguments: Vec<String>,
+    /// Globs, relative to `Trug.toml`, of the files the hook reads. With them the hook runs
+    /// only when one of those files changed, appeared or went away, or an output is missing;
+    /// without them it runs on every build.
+    pub inputs: Option<Vec<String>>,
+    /// Paths, relative to `Trug.toml`, the hook writes outside dist: never watched, never
+    /// taken as its inputs, and the hook runs again when one is missing.
+    pub outputs: Vec<PathBuf>,
+}
+
+impl Hook {
+    /// Whether the hook says what it reads, so it can be skipped when that is unchanged.
+    pub fn declared(&self) -> bool {
+        self.inputs.is_some()
+    }
+}
+
+/// `[[hooks]] command`: a program name, or the program and its arguments.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a program name, or a list of the program and its arguments"
+)]
+enum CommandLine {
+    Program(String),
+    Line(Vec<String>),
+}
+
+/// A `[[hooks]]` entry as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHook {
+    stage: Stage,
+    command: CommandLine,
+    command_arguments: Option<Vec<String>>,
+    inputs: Option<Vec<String>>,
+    #[serde(default)]
+    outputs: Vec<PathBuf>,
+}
+
+impl TryFrom<RawHook> for Hook {
+    type Error = String;
+
+    fn try_from(raw: RawHook) -> Result<Self, Self::Error> {
+        let (command, command_arguments) = match (raw.command, raw.command_arguments) {
+            (CommandLine::Program(program), arguments) => (program, arguments.unwrap_or_default()),
+            (CommandLine::Line(_), Some(_)) => {
+                return Err(
+                    "`command_arguments` goes with `command` as a string; put the arguments in \
+                     the `command` list instead"
+                        .to_owned(),
+                );
+            }
+            (CommandLine::Line(line), None) => {
+                let mut line = line.into_iter();
+                let Some(program) = line.next() else {
+                    return Err("`command` is an empty list".to_owned());
+                };
+                (program, line.collect())
+            }
+        };
+        Ok(Hook {
+            stage: raw.stage,
+            command,
+            command_arguments,
+            inputs: raw.inputs,
+            outputs: raw.outputs,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -438,6 +508,49 @@ command = "true"
     }
 
     #[test]
+    fn hooks_take_a_command_list_inputs_and_outputs() {
+        let config = Config::parse(
+            r#"
+[[hooks]]
+stage = "pre_build"
+command = ["cargo", "run", "-p", "tools", "--", "scss"]
+inputs = ["style/**/*.scss", "tools/src/**"]
+outputs = ["style/_generated.scss"]
+"#,
+        )
+        .unwrap();
+        let [hook] = config.hooks.as_slice() else {
+            panic!("one hook");
+        };
+        assert_eq!(hook.command, "cargo");
+        assert_eq!(hook.command_arguments, ["run", "-p", "tools", "--", "scss"]);
+        assert_eq!(
+            hook.inputs.as_deref(),
+            Some(&["style/**/*.scss".to_owned(), "tools/src/**".to_owned()][..])
+        );
+        assert_eq!(hook.outputs, [PathBuf::from("style/_generated.scss")]);
+        assert!(hook.declared());
+        // An empty list of inputs is declared too: the hook runs only for missing outputs.
+        let config =
+            Config::parse("[[hooks]]\nstage = \"pre_build\"\ncommand = \"x\"\ninputs = []")
+                .unwrap();
+        assert!(config.hooks[0].declared());
+
+        let error = |text: &str| Config::parse(text).unwrap_err().to_string();
+        assert!(error("[[hooks]]\nstage = \"pre_build\"\ncommand = []").contains("empty list"),);
+        assert!(
+            error(
+                "[[hooks]]\nstage = \"pre_build\"\ncommand = [\"a\"]\ncommand_arguments = [\"b\"]"
+            )
+            .contains("command_arguments")
+        );
+        assert!(error("[[hooks]]\nstage = \"pre_build\"\ncommand = 1").contains("program name"));
+        assert!(
+            Config::parse("[[hooks]]\nstage = \"pre_build\"\ncommand = \"x\"\nshell = 1").is_err()
+        );
+    }
+
+    #[test]
     fn defaults_dist_beside_target() {
         let paths = Config::default().paths(Path::new("/app"));
         assert_eq!(paths.target, Path::new("/app/index.html"));
@@ -513,6 +626,10 @@ root = ".."
         assert!(!keys::<Config>().contains(&"modules"));
         assert_eq!(keys::<ModuleLimits>().len(), 5);
         assert!(keys::<Stage>().is_empty());
+        assert_eq!(
+            keys::<Hook>(),
+            ["stage", "command", "command_arguments", "inputs", "outputs"]
+        );
     }
 
     #[test]

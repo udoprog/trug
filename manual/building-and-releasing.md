@@ -72,13 +72,20 @@ run—for example, to generate code or data files your app needs:
 ```toml
 [[hooks]]
 stage = "pre_build"
-command = "cargo"
-command_arguments = ["run", "-p", "codegen"]
+command = ["cargo", "run", "-p", "codegen"]
+inputs = ["codegen/src/**", "schema/*.json"]
+outputs = ["src/generated.rs"]
 ```
 
 Hooks run in order in the directory of `Trug.toml`, and a failing hook stops
 the build. trug sets `TRUG_STAGING_DIR` to the build's staging directory, so a
 hook can also write files straight into the coming `dist`.
+
+`inputs` and `outputs` are optional, but worth giving: a hook with `inputs`
+runs only when those files change or an output is missing, and `trug serve`
+neither watches its outputs nor rebuilds everything on unrelated changes. A
+hook without them runs on every build. See
+[hooks](reference/trug-toml.md#hooks).
 
 ## Features and other cargo flags
 

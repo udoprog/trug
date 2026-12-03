@@ -447,7 +447,7 @@ without breaking anything.
   is under a watched path. No step reads it, so a change under the module's
   directory reruns every step, and cargo decides whether its wasm changed.
   Other changes no step reads build nothing unless they are under an explicit
-  `[watch] watch` path or there are hooks. A registry module only
+  `[watch] watch` path or there is a hook without `inputs`. A registry module only
   changes when `Trug.lock` or `Trug.toml` does. Both are watched, and each
   rebuild reads `Trug.toml` again, so an edited or added `[[module]]` entry
   runs on the next build and its grants are watched from then on.

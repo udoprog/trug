@@ -7,7 +7,7 @@ it leaves in `dist`.
 
 | Step | Runs when | Does |
 | --- | --- | --- |
-| `hooks` | `Trug.toml` has `[[hooks]]` | Each hook, in order, in the project root. |
+| `hooks` | `Trug.toml` has `[[hooks]]` | Each hook, in order, in the project root. A hook with `inputs` is skipped when they and its outputs are unchanged. |
 | `styles` | the page has `scss` or `css` directives | Compiles or copies each stylesheet into staging. |
 | `modules` | `Trug.toml` has `[[module]]` | Resolves, obtains and runs each module; writes their files. See [Modules](modules.md). |
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |

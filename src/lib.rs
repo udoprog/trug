@@ -158,6 +158,7 @@ pub mod build;
 pub mod config;
 mod depinfo;
 pub mod dist;
+pub mod hooks;
 pub mod html;
 pub mod importer;
 pub mod inputs;

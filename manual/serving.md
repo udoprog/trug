@@ -48,7 +48,8 @@ trug serve --ignore 'src/shaders/**'
 A write that leaves a file's contents unchanged does not trigger a rebuild, so
 a `pre_build` hook that regenerates identical output will not loop. A hook
 whose output changes on every run (for example, writing a timestamp) will
-rebuild continuously unless you ignore its output path.
+rebuild continuously unless its output path is ignored: list it in the hook's
+`outputs`, which the watcher never watches.
 
 Each rebuild reads `Trug.toml` again, so edits to `[build]`, `[[module]]`,
 `[[hooks]]`, and `[watch]` paths take effect on the next rebuild. `[serve]`,

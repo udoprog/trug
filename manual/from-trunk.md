@@ -20,7 +20,7 @@ them.
 
 `Trug.toml` keeps trunk's shape for what trug supports: `[build]` with
 `target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
-`command_arguments`, `[serve]` with `addresses`, `port` and `headers`,
+`command_arguments` (and trug's `inputs` and `outputs`), `[serve]` with `addresses`, `port` and `headers`,
 `[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend`,
 `rewrite`, `ws` and `no_redirect`. In a `Trug.toml`, any other key is an error,
 so trug tells you what it does not support instead of ignoring it. Once you

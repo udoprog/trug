@@ -563,18 +563,18 @@ impl WatchSettings {
         roots
     }
 
+    /// `[watch] ignore` and `--ignore`, the always-ignored directories and the hooks'
+    /// declared outputs.
     fn ignore(
         &self,
         watch: &trug::config::Watch,
+        hooks: &[trug::config::Hook],
     ) -> Result<trug::watch::Ignore, trug::watch::Error> {
         let mut patterns = watch.ignore.clone();
         patterns.extend(self.flags.iter().cloned());
-        trug::watch::Ignore::new(
-            &self.root,
-            &patterns,
-            self.ignored.clone(),
-            Some(&self.dist),
-        )
+        let mut ignored = self.ignored.clone();
+        ignored.extend(trug::hooks::all_outputs(hooks, &self.root));
+        trug::watch::Ignore::new(&self.root, &patterns, ignored, Some(&self.dist))
     }
 }
 
@@ -584,8 +584,8 @@ enum Rebuild {
     /// Runs the steps that are dirty.
     Dirty,
     /// Runs every step: something no step reads changed under an explicit `[watch] watch`
-    /// path or a path module's directory, or hooks are configured; each may stand for inputs
-    /// trug can't see.
+    /// path or a path module's directory, or a hook without `inputs` is configured; each may
+    /// stand for inputs trug can't see.
     Full,
     /// Builds nothing: no step reads any of these.
     Nothing(Vec<PathBuf>),
@@ -594,7 +594,8 @@ enum Rebuild {
 /// Decides what a change to `changed` (relative to `root`, or absolute) rebuilds. `full`
 /// holds the absolute paths under which an unread change runs every step: the explicit
 /// `[watch] watch` paths and path modules' directories. `reads` is whether a step reads an
-/// absolute path. A path that is gone and that no step read changes nothing.
+/// absolute path. `hooks` is whether a hook without `inputs` is configured, which makes any
+/// unread change a full rebuild. A path that is gone and that no step read changes nothing.
 fn rebuild_for(
     changed: &[PathBuf],
     root: &std::path::Path,
@@ -657,18 +658,23 @@ fn start_watch(
     let mut applied = pipeline
         .config_read()
         .map_or_else(|| request.config.watch.clone(), |c| c.watch.clone());
+    let mut applied_hooks = pipeline
+        .config_read()
+        .map_or_else(|| request.config.hooks.clone(), |c| c.hooks.clone());
     let mut watch = settings.roots(&applied);
-    let ignore = settings.ignore(&applied)?;
+    let ignore = settings.ignore(&applied, &applied_hooks)?;
     let debounce = applied.debounce_ms.map_or(
         trug::watch::DEFAULT_DEBOUNCE,
         std::time::Duration::from_millis,
     );
     // Trug.lock pins the modules, which may read what they are granted, whether or not they
-    // have run yet; the rest is what the last build's steps read.
+    // have run yet; declared hooks' inputs may appear under their globs' bases; the rest is
+    // what the last build's steps read.
     let lock = root.join(trug::modules::LOCK_FILE);
     let fixed_paths = move |config: &trug::config::Config| {
         let mut paths = vec![lock.clone()];
         paths.extend(trug::modules::step::grant_paths(&config.modules, &root));
+        paths.extend(trug::hooks::watch_paths(&config.hooks, &root));
         paths
     };
     let handle = trug::watch::WatchHandle::default();
@@ -704,7 +710,7 @@ fn start_watch(
                     changed,
                     &settings.root,
                     &full,
-                    !config.hooks.is_empty(),
+                    config.hooks.iter().any(|hook| !hook.declared()),
                     |path| pipeline.reads(path),
                 );
                 match rebuild {
@@ -722,11 +728,18 @@ fn start_watch(
                         || trug::config::FILE_NAME.to_owned(),
                         |path| shown_path(&settings.root, path),
                     );
-                    if read.watch.watch != applied.watch || read.watch.ignore != applied.ignore {
-                        match settings.ignore(&read.watch) {
+                    let outputs = |hooks: &[trug::config::Hook]| {
+                        trug::hooks::all_outputs(hooks, &settings.root)
+                    };
+                    if read.watch.watch != applied.watch
+                        || read.watch.ignore != applied.ignore
+                        || outputs(&read.hooks) != outputs(&applied_hooks)
+                    {
+                        match settings.ignore(&read.watch, &read.hooks) {
                             Ok(ignore) => {
                                 handle.set(&settings.roots(&read.watch), ignore);
                                 applied = read.watch.clone();
+                                applied_hooks = read.hooks.clone();
                             }
                             Err(error) => term.warning(&format!("{file}: {error}")),
                         }
@@ -810,7 +823,7 @@ mod tests {
             decide(&["tools/old.py"], &explicit, false),
             Rebuild::Nothing(paths(&["tools/old.py"]))
         );
-        // Hooks are the catch-all.
+        // Hooks without `inputs` are the catch-all.
         assert_eq!(decide(&["notes.md"], &[], true), Rebuild::Full);
         let _ = std::fs::remove_dir_all(&root);
     }

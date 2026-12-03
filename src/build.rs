@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Hook, Paths, Stage};
 use crate::dist::Staging;
+use crate::hooks::Declared;
 use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
 use crate::packages::{Query, StylePackage};
@@ -270,6 +271,10 @@ impl ConfigFile {
 struct Records {
     /// The target html.
     plan: Inputs,
+    /// One per `[[hooks]]` entry: the files it wrote into staging.
+    hooks: Vec<Slot<HookRun>>,
+    /// The declared hooks' inputs and outputs, as the last build resolved them.
+    declared: Vec<Declared>,
     metadata: Slot<Arc<Metadata>>,
     styles: Vec<Slot<Outputs>>,
     modules: Slot<Vec<Outputs>>,
@@ -278,6 +283,9 @@ struct Records {
     bindgen: Slot<Bindgen>,
     wasm_opt: Slot<Optimized>,
 }
+
+/// What one hook wrote into staging, relative to it: written again when the hook is skipped.
+type HookRun = Arc<[(PathBuf, Arc<[u8]>)]>;
 
 /// The wasm-bindgen files after wasm-opt, as the html loads them.
 #[derive(Clone)]
@@ -342,6 +350,9 @@ impl Pipeline {
     pub fn inputs(&self) -> Inputs {
         let records = &self.records;
         let mut inputs = records.plan.clone();
+        for slot in &records.hooks {
+            slot.add_inputs(&mut inputs);
+        }
         records.metadata.add_inputs(&mut inputs);
         for slot in records.styles.iter().chain(&records.statics) {
             slot.add_inputs(&mut inputs);
@@ -360,6 +371,7 @@ impl Pipeline {
             || inputs.dirs.contains(path)
             || path.parent().is_some_and(|dir| inputs.dirs.contains(dir))
             || inputs.trees.iter().any(|tree| path.starts_with(tree))
+            || self.records.declared.iter().any(|d| d.matches(path))
     }
 
     /// Drops every record, so the next build runs every step.
@@ -428,13 +440,79 @@ impl Pipeline {
         let mut steps: Vec<(StepId, Outputs)> = Vec::new();
 
         if !request.config.hooks.is_empty() {
-            timer.step("hooks", true, || {
-                for hook in &request.config.hooks {
-                    run_hook(hook, &paths, staging.path(), reporter)?;
+            let hooks = &request.config.hooks;
+            records.hooks.resize_with(hooks.len(), Slot::default);
+            let mut declared = Vec::with_capacity(hooks.len());
+            for hook in hooks {
+                declared.push(
+                    Declared::new(hook, &paths.root)
+                        .map_err(|e| Error::Hook(format!("hook `{}`: {e}", hook.command)))?,
+                );
+            }
+            records.declared = declared.iter().flatten().cloned().collect();
+            // A declared hook is skipped when its inputs and configuration are as they were
+            // and its outputs exist; the rest always run.
+            let mut planned: Vec<_> = hooks
+                .iter()
+                .zip(&declared)
+                .zip(&mut records.hooks)
+                .map(|((hook, declared), slot)| {
+                    let files = declared.as_ref().map(|d| d.files(&walk));
+                    let key = Key::new("hook").debug(hook).debug(&files).finish();
+                    let reused = declared
+                        .as_ref()
+                        .filter(|d| d.outputs_exist())
+                        .and_then(|_| slot.reuse(&key, &walk))
+                        .map(|(run, _)| run);
+                    (hook, files, slot, key, reused)
+                })
+                .collect();
+            let restore = |run: &HookRun| -> Result<(), Error> {
+                for (path, bytes) in run.iter() {
+                    let to = staging.path().join(path);
+                    if let Some(parent) = to.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| Error::Io(to.clone(), e))?;
+                    }
+                    std::fs::write(&to, bytes).map_err(|e| Error::Io(to.clone(), e))?;
                 }
                 Ok(())
-            })?;
-            timer.report.ran.push(StepId::Hooks);
+            };
+            if planned.iter().all(|(.., reused)| reused.is_some()) {
+                for (.., reused) in &planned {
+                    if let Some(run) = reused {
+                        restore(run)?;
+                    }
+                }
+                timer.report.reused.push(StepId::Hooks);
+            } else {
+                timer.step("hooks", true, || {
+                    for (hook, files, slot, key, reused) in &mut planned {
+                        if let Some(run) = reused {
+                            restore(run)?;
+                            continue;
+                        }
+                        slot.run(
+                            *key,
+                            &walk,
+                            |seen| {
+                                match files {
+                                    Some(files) => seen.inputs.files.extend(files.iter().cloned()),
+                                    None => seen.unknown = true,
+                                }
+                                run_hook(hook, &paths, staging.path(), reporter)
+                            },
+                            |_| [0; 32],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                timer.report.ran.push(StepId::Hooks);
+                // The steps after read what the hooks wrote; written within the racy margin of
+                // their start, it would count as changed while they ran and rerun them next time.
+                if hooks.iter().any(|hook| !hook.outputs.is_empty()) {
+                    std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
+                }
+            }
             steps.push((StepId::Hooks, hook_outputs(staging.path())?));
         }
 
@@ -663,8 +741,10 @@ impl Pipeline {
         }
 
         if let Some((metadata, metadata_hash)) = &metadata {
-            // A hook can write anywhere, so cargo's own fingerprints are the check.
-            let hooks = !request.config.hooks.is_empty();
+            // A hook that does not declare what it reads may write anywhere, so cargo's own
+            // fingerprints are the check. A declared hook's outputs that the crate reads are
+            // in cargo's dep-info like any other source.
+            let hooks = request.config.hooks.iter().any(|hook| !hook.declared());
             // Under the target dir, which cargo's dep-info inputs leave out: the key holds it.
             let include_dir = include_dir(metadata);
             let include_hash = crate::stage::stage_includes(&includes, &include_dir)?;
@@ -1253,7 +1333,14 @@ fn run_style(
     }
 }
 
-fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> Result<(), Error> {
+/// Runs `hook`, returning what it wrote into staging: the files it added or changed.
+fn run_hook(
+    hook: &Hook,
+    paths: &Paths,
+    staging: &Path,
+    reporter: &Reporter,
+) -> Result<HookRun, Error> {
+    let before = staged(staging)?;
     match hook.stage {
         Stage::PreBuild => {}
     }
@@ -1267,11 +1354,47 @@ fn run_hook(hook: &Hook, paths: &Paths, staging: &Path, reporter: &Reporter) -> 
         .stdin(Stdio::null())
         .status()
         .map_err(|e| Error::Hook(format!("hook `{line}`: {e}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::Hook(format!("hook `{line}` failed: {status}")))
+    if !status.success() {
+        return Err(Error::Hook(format!("hook `{line}` failed: {status}")));
     }
+    let mut wrote = Vec::new();
+    for file in staged_files(staging)? {
+        if before.get(&file.path) != Some(&file.hash) {
+            wrote.push((file.path, file.bytes));
+        }
+    }
+    Ok(wrote.into())
+}
+
+/// A file in staging.
+struct StagedFile {
+    /// Relative to staging.
+    path: PathBuf,
+    hash: Hash,
+    bytes: Arc<[u8]>,
+}
+
+/// The files in staging, relative to it, by content hash.
+fn staged(staging: &Path) -> Result<HashMap<PathBuf, Hash>, Error> {
+    Ok(staged_files(staging)?
+        .into_iter()
+        .map(|file| (file.path, file.hash))
+        .collect())
+}
+
+/// The files in staging with their contents.
+fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
+    let mut out = Vec::new();
+    for path in crate::stage::files_under(staging)? {
+        let from = staging.join(&path);
+        let bytes = std::fs::read(&from).map_err(|e| Error::Io(from, e))?;
+        out.push(StagedFile {
+            path,
+            hash: Sha256::digest(&bytes).into(),
+            bytes: bytes.into(),
+        });
+    }
+    Ok(out)
 }
 
 /// Where the modules' include set is staged for the app's build: `<target>/trug/include`,

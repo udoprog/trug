@@ -189,6 +189,82 @@ fn rustless_page_reruns_only_what_an_edit_reaches() {
     let _ = std::fs::remove_dir_all(&site);
 }
 
+#[cfg(unix)]
+#[test]
+fn declared_hooks_run_only_when_their_inputs_change_or_outputs_are_missing() {
+    setup();
+    let site = work_dir().join("pipeline-declared-hooks");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(site.join("gen")).unwrap();
+    std::fs::write(site.join("gen/colour.txt"), "red").unwrap();
+    std::fs::write(site.join("notes.md"), "").unwrap();
+    std::fs::write(site.join("main.scss"), "@use \"gen\";\n").unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<!DOCTYPE html>\n<html><head>\
+         <link data-trug rel=\"scss\" href=\"main.scss\">\
+         </head><body>hi</body></html>\n",
+    )
+    .unwrap();
+    // Writes a stylesheet beside the page and a file into dist, both from its one input.
+    let script = "printf 'p { color: %s; }\\n' \"$(cat gen/colour.txt)\" > _gen.scss && \
+                  cp gen/colour.txt \"$TRUG_STAGING_DIR/colour.txt\"";
+    let toml = format!(
+        "[[hooks]]\nstage = \"pre_build\"\ncommand = [\"sh\", \"-c\", {script:?}]\n\
+         inputs = [\"gen/*.txt\"]\noutputs = [\"_gen.scss\"]\n"
+    );
+    std::fs::write(site.join("Trug.toml"), &toml).unwrap();
+    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let dist = site.join("dist");
+    let mut builder = Builder::new(&site, config);
+
+    let first = builder.build();
+    assert_eq!(first.started, ["hooks", "styles", "output", "swap"]);
+
+    // Nothing it reads changed: skipped, and what it put in dist is put there again.
+    std::fs::write(site.join("notes.md"), "edited").unwrap();
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"]);
+    assert_eq!(again.reused, [StepId::Hooks, StepId::Style(0)]);
+    assert_eq!(
+        std::fs::read_to_string(dist.join("colour.txt")).unwrap(),
+        "red"
+    );
+    builder.assert_fresh();
+
+    // An input changed: the hook runs, and the style that reads its output with it.
+    std::fs::write(site.join("gen/colour.txt"), "blue").unwrap();
+    let edited = builder.build();
+    assert_eq!(edited.started, ["hooks", "styles", "output", "swap"]);
+    assert_eq!(
+        std::fs::read_to_string(dist.join("colour.txt")).unwrap(),
+        "blue"
+    );
+    let css = snapshot(&dist)
+        .into_iter()
+        .find(|(path, _)| path.extension().is_some_and(|e| e == "css"))
+        .map(|(_, bytes)| String::from_utf8(bytes).unwrap())
+        .unwrap();
+    assert!(css.contains("blue"), "{css}");
+
+    // A new input appears.
+    std::fs::write(site.join("gen/other.txt"), "").unwrap();
+    assert_eq!(builder.build().ran.first(), Some(&StepId::Hooks));
+    // An output goes missing.
+    std::fs::remove_file(site.join("_gen.scss")).unwrap();
+    assert_eq!(builder.build().ran.first(), Some(&StepId::Hooks));
+    assert!(site.join("_gen.scss").exists());
+    assert_eq!(builder.build().reused.first(), Some(&StepId::Hooks));
+    // The watcher's view: the inputs are read, the outputs and the rest are not.
+    assert!(builder.pipeline.reads(&site.join("gen/new.txt")));
+    assert!(!builder.pipeline.reads(&site.join("docs/notes.md")));
+    // The style reads the output, though the watcher ignores it: the hook rewriting it is not
+    // a change of its own, and the style sees the new contents by its fingerprint.
+    assert!(builder.pipeline.reads(&site.join("_gen.scss")));
+
+    let _ = std::fs::remove_dir_all(&site);
+}
+
 /// Held by each full-app test: their copies build the same package into one target dir, so
 /// one's cargo would replace the other's wasm.
 static FULL_APP: Mutex<()> = Mutex::new(());
@@ -278,6 +354,33 @@ fn hooks_always_run_and_so_does_cargo() {
     );
     assert!(again.reused.contains(&StepId::Bindgen));
     assert!(again.reused.contains(&StepId::Style(0)));
+    builder.assert_fresh();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore]
+fn declared_hooks_leave_cargo_reused() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let toml = "[[hooks]]\nstage = \"pre_build\"\n\
+                command = [\"sh\", \"-c\", \"cp hook-in.txt hook-ran\"]\n\
+                inputs = [\"hook-in.txt\"]\noutputs = [\"hook-ran\"]\n";
+    let (root, mut builder) = full_app_with("pipeline-declared-hooks", Some(toml), |app| {
+        std::fs::write(app.join("hook-in.txt"), "a").unwrap();
+    });
+    builder.build();
+    let again = builder.build();
+    assert_eq!(again.started, ["output", "swap"], "{:?}", again.ran);
+    assert!(again.reused.contains(&StepId::Hooks));
+    assert!(again.reused.contains(&StepId::Cargo));
+    std::fs::write(builder.request.root.join("hook-in.txt"), "b").unwrap();
+    let edited = builder.build();
+    assert_eq!(
+        edited.started,
+        ["hooks", "output", "swap"],
+        "{:?}",
+        edited.ran
+    );
     builder.assert_fresh();
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -66,8 +66,8 @@ answers itself, but not to proxied ones. The content type comes from the file ex
   a file are seen. A path that does not exist yet is watched through its
   nearest existing directory, so creating it rebuilds.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
-  in the project root, the app's cargo target directory, and paths matching
-  `[watch] ignore` or `--ignore`.
+  in the project root, the app's cargo target directory, the `outputs` of
+  `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`.
 - **What counts as a change:** a file whose content differs from what was last
   seen. Rewriting a file with the same bytes is not a change.
 - **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.
@@ -75,15 +75,18 @@ answers itself, but not to proxied ones. The content type comes from the file ex
   however many there were.
 - **What a rebuild runs:** only the steps whose inputs (the list above, by
   content), configuration or upstream output changed; the rest reuse their
-  last output, listed on a `Reused` line. Hooks always run, and so does cargo
-  when there are hooks. `dist` is still replaced whole, and is the same as a
-  fresh build's.
+  last output, listed on a `Reused` line. A hook with `inputs` runs only when
+  they changed or an output is missing; a hook without `inputs` always runs,
+  and while there is one, so does cargo. `dist` is still replaced whole, and
+  is the same as a fresh build's.
 - **A change no step reads:** with no `[watch] watch` key, nothing is built:
   editing `notes.md` prints a `Skipped` line ("no step reads") naming it, and
   the page is not reloaded. Every step runs instead when the file is under a path
-  `[watch] watch` lists, under a path module's directory, or when there are
-  hooks. List a directory in `[watch] watch` for inputs trug can't see, such as
-  files a hook reads or a `build.rs` without `rerun-if-changed`.
+  `[watch] watch` lists, under a path module's directory, or when there is a
+  hook without `inputs`. Give hooks `inputs` and `outputs` (see
+  [hooks](trug-toml.md#declared-inputs-and-outputs)) so their files are tracked
+  like any step's. List a directory in `[watch] watch` for other inputs trug
+  can't see, such as a `build.rs` without `rerun-if-changed`.
 - **Editing `Trug.toml`:** every rebuild reads it again, so `[build]`,
   `[[module]]` and hook changes apply to the next build, and `[watch] watch`
   and `ignore` change what is watched. A few settings are fixed once the

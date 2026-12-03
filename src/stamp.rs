@@ -82,7 +82,7 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
-    fn skipped(&self, path: &Path) -> bool {
+    pub(crate) fn skipped(&self, path: &Path) -> bool {
         let name = path.file_name().map(|n| n.to_string_lossy());
         self.skip.iter().any(|dir| path.starts_with(dir))
             || name.is_some_and(|n| n == ".git" || n.starts_with(&self.staging_prefix))
@@ -238,7 +238,7 @@ impl Stamps {
     }
 }
 
-const RACY_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
+pub(crate) const RACY_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// What a step saw while it ran.
 #[derive(Debug, Default)]
