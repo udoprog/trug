@@ -1738,6 +1738,11 @@ pub(crate) struct Scanned {
     pub stylesheets: Vec<Stylesheet>,
     /// With `[style] prune`, the library classes it dropped from every stylesheet.
     pub pruned: std::collections::BTreeSet<String>,
+    /// Each stylesheet's compiled CSS, by the file its link names (relative to the project
+    /// root when below it).
+    pub css: Vec<(PathBuf, String)>,
+    /// The Sass and CSS files the stylesheets were compiled from.
+    pub sources: std::collections::BTreeSet<PathBuf>,
 }
 
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
@@ -1791,6 +1796,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
     let mut pruned = std::collections::BTreeSet::new();
     let mut inputs = Inputs::new();
     let mut stylesheets = Vec::new();
+    let mut css = Vec::new();
     for style in &plan.styles {
         let compiled = compile_style(
             style,
@@ -1812,7 +1818,20 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         }
         classes.extend(compiled.own);
         styled.extend(compiled.styled);
+        let shown = style
+            .path
+            .strip_prefix(absolute(&paths.root))
+            .unwrap_or(&style.path);
+        css.push((shown.to_owned(), compiled.css));
     }
+    let sources = inputs
+        .files
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "scss" || ext == "sass" || ext == "css")
+        })
+        .collect();
     // A class one stylesheet prunes and another styles is not left out.
     pruned.retain(|class| !styled.contains(class));
     Ok(Scanned {
@@ -1824,6 +1843,8 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         metadata,
         stylesheets,
         pruned,
+        css,
+        sources,
     })
 }
 

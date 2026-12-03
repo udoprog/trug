@@ -63,6 +63,9 @@ pub struct Report {
     pub unprefixed: BTreeMap<String, Vec<PathBuf>>,
     /// With `[style] prefix`, the app's classes without it that are not foreign.
     pub without_prefix: Vec<String>,
+    /// Custom properties a `var()` uses without a fallback that no stylesheet declares, no Rust
+    /// source writes and no `[style] properties` pattern allows.
+    pub undefined: Vec<properties::Undefined>,
     /// `[style]` patterns (the key, then the pattern) that match nothing.
     pub stale: Vec<(&'static str, String)>,
     /// The `[style] classes` file, when it is out of date with the stylesheets.
@@ -108,6 +111,14 @@ impl Report {
                 paths(files)
             ));
         }
+        for undefined in &self.undefined {
+            let name = &undefined.name;
+            out.push(format!(
+                "undefined: var({name}) has no fallback and no stylesheet or Rust source \
+                 defines {name} ({}); define it, or allow it with [style] properties",
+                undefined.at.join(", ")
+            ));
+        }
         let prefix = self.prefix.as_deref().unwrap_or_default();
         for class in &self.without_prefix {
             out.push(format!(
@@ -118,10 +129,10 @@ impl Report {
         for (key, pattern) in &self.stale {
             out.push(format!(
                 "stale: [style] {key} `{pattern}` matches no {}",
-                if *key == "unprefixed" {
-                    "prefixed class's stem"
-                } else {
-                    "class"
+                match *key {
+                    "unprefixed" => "prefixed class's stem",
+                    "properties" => "custom property a var() uses without a fallback",
+                    _ => "class",
                 }
             ));
         }
@@ -257,6 +268,26 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         omitted.pruned = scanned.pruned.contains(&omitted.class);
     }
     report.pruned = scanned.pruned.iter().cloned().collect();
+    let root = canonical(&request.root);
+    let mut sass = Vec::new();
+    for path in &scanned.sources {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(path.clone(), e))?;
+        let shown = path
+            .strip_prefix(&root)
+            .or_else(|_| path.strip_prefix(crate::inputs::absolute(&request.root)))
+            .map(Path::to_owned)
+            .unwrap_or_else(|_| path.clone());
+        sass.push((shown, text));
+    }
+    let codes: Vec<(PathBuf, String)> = files
+        .iter()
+        .map(|(path, text)| (path.clone(), code(text)))
+        .collect();
+    let (undefined, stale) = properties::undefined(&scanned.css, &sass, &codes, style);
+    report.undefined = undefined;
+    report
+        .stale
+        .extend(stale.into_iter().map(|pattern| ("properties", pattern)));
     if let Some(budget) = style.budget {
         report.over_budget = scanned
             .stylesheets
@@ -519,6 +550,7 @@ pub(crate) fn analyze(
         unknown: collect(unknown),
         unprefixed: collect(unprefixed),
         without_prefix,
+        undefined: Vec::new(),
         stale,
         stale_file: None,
         over_budget: Vec::new(),
@@ -1279,6 +1311,7 @@ fn statement_of(head: &str) -> &str {
 }
 
 pub mod library;
+pub mod properties;
 
 #[cfg(test)]
 mod tests;

@@ -147,6 +147,53 @@ fn sources_and_crates_add_to_what_is_read() {
 }
 
 #[test]
+fn custom_properties_used_without_a_definition_are_undefined() {
+    let app = app(
+        "properties",
+        Some(
+            "[style]\nprefix = \"app-\"\ndynamic = [\"app-tone-*\"]\n\
+             foreign = [\"app-dead\", \"app-button\"]\nunprefixed = [\"button\"]\n\
+             properties = [\"--popover-*\", \"--gone\"]\n",
+        ),
+    );
+    let root = app.parent().unwrap();
+    let base = root.join("dep-a/style/_base.scss");
+    let mut sass = std::fs::read_to_string(&base).unwrap();
+    sass.push_str(".a-base { --a-gap: 1px; top: var(--popover-max-height); }\n");
+    std::fs::write(&base, sass).unwrap();
+    let entry = app.join("style/app.scss");
+    let mut sass = std::fs::read_to_string(&entry).unwrap();
+    sass.push_str(
+        ".app-live {\n  --app-own: 1;\n  margin: var(--a-gap) var(--app-own) var(--fallback, 0);\n  \
+         // var(--commented)\n  padding: var(--a-gapp);\n  width: var(--inline);\n}\n",
+    );
+    std::fs::write(&entry, sass).unwrap();
+    let lib = app.join("src/lib.rs");
+    let mut rust = std::fs::read_to_string(&lib).unwrap();
+    rust.push_str("pub const INLINE: &str = \"--inline: 2px\";\n// --a-gapp\n");
+    std::fs::write(&lib, rust).unwrap();
+
+    let report = check(&request(&app)).unwrap();
+    let undefined: Vec<_> = report
+        .undefined
+        .iter()
+        .map(|u| (u.name.as_str(), u.at.clone()))
+        .collect();
+    assert_eq!(
+        undefined,
+        [("--a-gapp", vec!["style/app.scss:13".to_owned()])]
+    );
+    assert_eq!(report.stale, [("properties", "--gone".to_owned())]);
+    let findings = report.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("undefined: var(--a-gapp)") && f.contains("style/app.scss:13")),
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn a_stylesheet_over_budget_is_a_finding() {
     let app = app("budget", None);
     let mut request = request(&app);

@@ -85,6 +85,10 @@ pub struct Style {
     /// and the word is one (`"button"` beside `.app-button`).
     #[serde(default)]
     pub unprefixed: Vec<String>,
+    /// Patterns of custom properties (`"--popover-*"`) something else sets, such as a
+    /// dependency's JavaScript: never undefined in `trug check`.
+    #[serde(default)]
+    pub properties: Vec<String>,
     /// Files or directories, relative to the project root, that `trug check` also reads for
     /// the classes the app writes.
     #[serde(default)]

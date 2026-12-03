@@ -164,8 +164,14 @@ It fails on:
 - **unprefixed**: a class's name without its prefix written as a class
   (`"side-bar"`);
 - **prefix**: one of the app's classes without the prefix;
-- **stale**: a `foreign`, `dynamic` or `unprefixed` pattern that matches
-  nothing, or a `src/style.rs` out of date with the stylesheets;
+- **undefined**: a custom property used in a `var()` without a fallback
+  (`var(--muted-text)`) that no rule of the compiled stylesheets, the crates'
+  included, declares, and that no Rust source writes as `--muted-text` (a
+  `style` attribute's `--muted-text: ..`, `set_property("--muted-text", ..)`);
+  the finding names each Sass line using it. List ones set elsewhere, as by a
+  dependency's JavaScript, in `[style] properties`;
+- **stale**: a `foreign`, `dynamic`, `unprefixed` or `properties` pattern that
+  matches nothing, or a `src/style.rs` out of date with the stylesheets;
 - **budget**: a `scss` stylesheet over
   [`[style] budget`](reference/trug-toml.md#style) bytes;
 - **omitted**: a crate's class written as its constant (`lib::class::BUSY`)

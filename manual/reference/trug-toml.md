@@ -177,6 +177,7 @@ outputs = ["style/_generated.scss"]
 | `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
 | `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. |
 | `unprefixed` | array of patterns | `[]` | Words `trug check` should not report as a class written without its prefix: `"button"` beside `.app-button`, when the word is no class. |
+| `properties` | array of patterns | `[]` | Custom properties something else sets, such as a dependency's JavaScript (`["--popover-*"]`): `trug check` never reports them undefined. A pattern no bare `var()` uses is stale. |
 | `sources` | array of paths | `[]` | Rust files or directories, relative to the project root, that `trug check` reads besides the app's own. |
 | `crates` | array of crate names | `[]` | Crates whose library sources `trug check` (and `prune`) also reads, such as one that renders the app's markup. Each must be in the app's dependency graph. |
 | `prune` | bool | `false` | Drop the rules a crate's stylesheets ship for classes no code the app reaches writes; see [Pruning](#pruning). Only crates declaring a [class module](crate-metadata.md#classes) are pruned. |
