@@ -2,15 +2,19 @@
 
 trug uses the same configuration layout and HTML directive style as
 [trunk](https://trunkrs.dev). For projects that use the shared features, moving
-over starts with three renames:
+over starts with two renames in `index.html`:
 
 | trunk | trug |
 | --- | --- |
-| `Trunk.toml` | `Trug.toml` |
 | `<link data-trunk rel="...">` | `<link data-trug rel="...">` |
 | `<base data-trunk-public-url>` | `<base data-trug-public-url>` |
 
 trug does not read the `data-trunk` forms, so rename every occurrence.
+
+Renaming `Trunk.toml` to `Trug.toml` can wait. Without a `Trug.toml`, trug
+reads `Trunk.toml` and warns on every run until you rename it. It skips the
+keys trug does not support, with a warning naming each, instead of failing on
+them.
 
 ## What carries over
 
@@ -18,8 +22,9 @@ trug does not read the `data-trunk` forms, so rename every occurrence.
 `target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
 `command_arguments`, `[serve]` with `addresses`, `port` and `headers`,
 `[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend`,
-`rewrite`, `ws` and `no_redirect`. Any other key is an error, so trug tells you
-what it does not support instead of ignoring it. All keys are in
+`rewrite`, `ws` and `no_redirect`. In a `Trug.toml`, any other key is an error,
+so trug tells you what it does not support instead of ignoring it. Once you
+rename the file, remove the keys trug warned about. All keys are in
 [Trug.toml](reference/trug-toml.md).
 
 The directives trug supports are `rust`, `scss`, `css`, `copy-dir`,

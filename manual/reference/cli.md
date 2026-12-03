@@ -52,7 +52,7 @@ result in for `dist`. A failure at any step leaves `dist` as it was. See
 
 | Flag | Default | Does |
 | --- | --- | --- |
-| `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` to build with. Without `-c` and without the file, the defaults are used, with the current directory as the project root. A file named with `-c` that does not exist is an error. |
+| `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` to build with. Without `-c`, a missing `Trug.toml` falls back to a `Trunk.toml` in the current directory (see [Trug.toml](trug-toml.md)); without either, the defaults are used, with the current directory as the project root. A file named with `-c` that does not exist is an error. |
 | `-d`, `--dist DIR` | `[build] dist` | The output directory, relative to the current directory. Overrides `[build] dist`. |
 | `--release` | off | cargo's release profile, wasm-opt, and no Sass source maps. |
 | `-j`, `--jobs N` | cargo's | Passed to cargo as `--jobs`, for the app and for modules built from source. |

@@ -1,11 +1,17 @@
 //! `Trug.toml`: what to build and where it goes.
+//!
+//! A trunk project's `Trunk.toml` is read too, when there is no `Trug.toml`: see [`read`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 pub const FILE_NAME: &str = "Trug.toml";
+
+/// trunk's config file, read in place of a missing `Trug.toml` with a warning.
+pub const TRUNK_FILE_NAME: &str = "Trunk.toml";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,13 +168,208 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Config {
+    /// Parses a `Trug.toml`: any key trug does not know is an error.
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
     }
 
+    /// Parses a `Trunk.toml`: the keys and tables trug does not support, and `[[hooks]]` with a
+    /// stage it does not run, are left out rather than errors. Returns them too, by their
+    /// paths (such as `build.public_url` or `hooks[1]`). The keys it supports mean what they
+    /// do in a `Trug.toml`.
+    pub fn parse_trunk(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        let mut skipped = Vec::new();
+        retain_known(&mut table, "", keys::<Config>(), &mut skipped);
+        for (name, known) in [
+            ("build", keys::<Build>()),
+            ("serve", keys::<Serve>()),
+            ("watch", keys::<Watch>()),
+        ] {
+            if let Some(toml::Value::Table(inner)) = table.get_mut(name) {
+                retain_known(inner, name, known, &mut skipped);
+            }
+        }
+        for (name, known) in [
+            ("hooks", keys::<Hook>()),
+            ("proxy", keys::<Proxy>()),
+            ("module", keys::<Module>()),
+        ] {
+            let Some(toml::Value::Array(items)) = table.get_mut(name) else {
+                continue;
+            };
+            let mut kept = Vec::with_capacity(items.len());
+            for (index, mut item) in std::mem::take(items).into_iter().enumerate() {
+                let path = format!("{name}[{index}]");
+                if name == "hooks"
+                    && let Some(stage @ toml::Value::String(text)) = item.get("stage")
+                    && Stage::deserialize(stage.clone()).is_err()
+                {
+                    skipped.push(format!("{path} (stage `{text}`)"));
+                    continue;
+                }
+                if let toml::Value::Table(inner) = &mut item {
+                    retain_known(inner, &path, known, &mut skipped);
+                    if let Some(toml::Value::Table(limits)) = inner.get_mut("limits") {
+                        retain_known(
+                            limits,
+                            &format!("{path}.limits"),
+                            keys::<ModuleLimits>(),
+                            &mut skipped,
+                        );
+                    }
+                }
+                kept.push(item);
+            }
+            *items = kept;
+        }
+        let config = toml::Value::Table(table).try_into()?;
+        Ok((config, skipped))
+    }
+
+    /// Loads a `Trug.toml`, strictly as [`Config::parse`] does whatever the file is called.
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_owned(), e))?;
         Self::parse(&text).map_err(|e| Error::Parse(path.to_owned(), e))
+    }
+}
+
+/// A config file as [`read`] found it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub config: Config,
+    /// The file it came from; `None` for the default configuration.
+    pub path: Option<PathBuf>,
+    /// What the user should hear about it: a `Trunk.toml` read or ignored, and the keys a
+    /// `Trunk.toml` has that trug left out.
+    pub warnings: Vec<String>,
+}
+
+/// Whether `path` is named like trunk's config file, and so is read as [`Config::parse_trunk`]
+/// does.
+pub fn is_trunk(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new(TRUNK_FILE_NAME))
+}
+
+/// The files [`read`] may read for `path` and `default`: `path`, and with `default` the
+/// `Trunk.toml` beside it. All of them are worth watching, existing or not.
+pub fn candidates(path: &Path, default: bool) -> Vec<PathBuf> {
+    let mut files = vec![path.to_owned()];
+    if default && !is_trunk(path) {
+        files.push(path.with_file_name(TRUNK_FILE_NAME));
+    }
+    files
+}
+
+/// Reads the configuration at `path`.
+///
+/// With `default` (no `-c`), `path` is where `Trug.toml` is looked for: without it a
+/// `Trunk.toml` beside it is read instead, and without either the configuration is the
+/// default. Without `default` the file at `path` must exist.
+///
+/// A file named `Trunk.toml` is read as [`Config::parse_trunk`] does, with a warning to rename
+/// it and one per key left out; any other file as [`Config::parse`] does.
+pub fn read(path: &Path, default: bool) -> Result<Loaded, Error> {
+    let mut warnings = Vec::new();
+    let file = if default && !path.exists() {
+        let trunk = path.with_file_name(TRUNK_FILE_NAME);
+        if is_trunk(path) || !trunk.exists() {
+            return Ok(Loaded::default());
+        }
+        trunk
+    } else {
+        if default && !is_trunk(path) {
+            let trunk = path.with_file_name(TRUNK_FILE_NAME);
+            if trunk.exists() {
+                warnings.push(format!(
+                    "ignoring {}: {} is used instead",
+                    shown(&trunk),
+                    shown(path)
+                ));
+            }
+        }
+        path.to_owned()
+    };
+    let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
+    let config = if is_trunk(&file) {
+        let shown = shown(&file);
+        warnings.push(format!(
+            "reading trunk's {shown}; rename it to {FILE_NAME} to silence this warning"
+        ));
+        let (config, skipped) =
+            Config::parse_trunk(&text).map_err(|e| Error::Parse(file.clone(), e))?;
+        warnings.extend(
+            skipped
+                .into_iter()
+                .map(|key| format!("{shown}: `{key}` is not supported by trug; ignored")),
+        );
+        config
+    } else {
+        Config::parse(&text).map_err(|e| Error::Parse(file.clone(), e))?
+    };
+    Ok(Loaded {
+        config,
+        path: Some(file),
+        warnings,
+    })
+}
+
+/// `path` relative to the current directory when below it, for messages.
+fn shown(path: &Path) -> String {
+    let relative = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_owned));
+    relative.as_deref().unwrap_or(path).display().to_string()
+}
+
+/// Removes the keys of `table` not in `known`, adding their paths below `prefix` to `skipped`.
+fn retain_known(table: &mut toml::Table, prefix: &str, known: &[&str], skipped: &mut Vec<String>) {
+    table.retain(|key, _| {
+        let keep = known.contains(&key);
+        if !keep {
+            skipped.push(if prefix.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{prefix}.{key}")
+            });
+        }
+        keep
+    });
+}
+
+/// The keys the table `T` deserializes from, as serde names them; empty for a type that is
+/// not a struct.
+fn keys<T: DeserializeOwned>() -> &'static [&'static str] {
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Keys(&mut fields));
+    fields
+}
+
+/// A deserializer that only records the fields a struct asks for, then gives up.
+struct Keys<'a>(&'a mut &'static [&'static str]);
+
+impl<'de> serde::Deserializer<'de> for Keys<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("not a struct"))
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        *self.0 = fields;
+        Err(serde::de::Error::custom("fields recorded"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+        ignored_any
     }
 }
 
@@ -303,5 +504,164 @@ root = ".."
         assert!(Config::parse("[serve]\nspeed = 1").is_err());
         assert!(Config::parse("[build]\nminify = true").is_err());
         assert!(Config::parse("[[hooks]]\nstage = \"post_build\"\ncommand = \"x\"").is_err());
+    }
+
+    #[test]
+    fn keys_are_serdes_field_names() {
+        assert_eq!(keys::<Build>(), ["target", "dist", "wasm_opt"]);
+        assert!(keys::<Config>().contains(&"module"));
+        assert!(!keys::<Config>().contains(&"modules"));
+        assert_eq!(keys::<ModuleLimits>().len(), 5);
+        assert!(keys::<Stage>().is_empty());
+    }
+
+    #[test]
+    fn trunk_files_drop_what_trug_does_not_support() {
+        let (config, skipped) = Config::parse_trunk(
+            r#"
+trunk-version = "^0.21"
+
+[build]
+target = "web/index.html"
+dist = "out"
+public_url = "/app/"
+release = true
+
+[serve]
+port = 9000
+open = true
+
+[clean]
+cargo = true
+
+[[hooks]]
+stage = "build"
+command = "make"
+
+[[hooks]]
+stage = "pre_build"
+command = "true"
+shell = "bash"
+
+[[proxy]]
+backend = "http://localhost:3000/api/"
+insecure = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            skipped,
+            [
+                "clean",
+                "trunk-version",
+                "build.public_url",
+                "build.release",
+                "serve.open",
+                "hooks[0] (stage `build`)",
+                "hooks[1].shell",
+                "proxy[0].insecure",
+            ]
+        );
+        assert_eq!(
+            config.build.target.as_deref(),
+            Some(Path::new("web/index.html"))
+        );
+        assert_eq!(config.build.dist.as_deref(), Some(Path::new("out")));
+        assert_eq!(config.serve.port, Some(9000));
+        let [hook] = config.hooks.as_slice() else {
+            panic!("one hook");
+        };
+        assert_eq!(hook.command, "true");
+        assert_eq!(config.proxy[0].backend, "http://localhost:3000/api/");
+    }
+
+    #[test]
+    fn trunk_files_with_only_shared_keys_parse_as_trug_toml_does() {
+        let text = "[build]\ntarget = \"index.html\"\n\n[watch]\nignore = [\"gen\"]\n";
+        let (config, skipped) = Config::parse_trunk(text).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(config, Config::parse(text).unwrap());
+        // A supported key with a bad value is still an error.
+        assert!(Config::parse_trunk("[serve]\nport = \"x\"").is_err());
+    }
+
+    /// A fresh directory holding `files`.
+    fn dir_with(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trug-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn reads_trunk_toml_without_trug_toml() {
+        let dir = dir_with(
+            "trunk-only",
+            &[(
+                "Trunk.toml",
+                "[build]\ndist = \"out\"\npublic_url = \"/\"\n",
+            )],
+        );
+        let loaded = read(&dir.join(FILE_NAME), true).unwrap();
+        let trunk = dir.join(TRUNK_FILE_NAME);
+        assert_eq!(loaded.path.as_deref(), Some(trunk.as_path()));
+        assert_eq!(loaded.config.build.dist.as_deref(), Some(Path::new("out")));
+        let [rename, skipped] = loaded.warnings.as_slice() else {
+            panic!("{:?}", loaded.warnings);
+        };
+        assert!(rename.contains("rename it to Trug.toml"), "{rename}");
+        assert!(rename.contains("Trunk.toml"), "{rename}");
+        assert!(skipped.contains("`build.public_url`"), "{skipped}");
+        // Named with `-c`, it is read the same way.
+        assert_eq!(read(&trunk, false).unwrap(), loaded);
+        assert_eq!(
+            candidates(&dir.join(FILE_NAME), true),
+            [dir.join(FILE_NAME), trunk.clone()]
+        );
+        assert_eq!(
+            candidates(&dir.join(FILE_NAME), false),
+            [dir.join(FILE_NAME)]
+        );
+        assert_eq!(candidates(&trunk, true), [trunk]);
+    }
+
+    #[test]
+    fn trug_toml_wins_over_trunk_toml_and_stays_strict() {
+        let dir = dir_with(
+            "both",
+            &[
+                ("Trug.toml", "[build]\ndist = \"trug\"\n"),
+                ("Trunk.toml", "[build]\ndist = \"trunk\"\n"),
+            ],
+        );
+        let path = dir.join(FILE_NAME);
+        let loaded = read(&path, true).unwrap();
+        assert_eq!(loaded.path.as_deref(), Some(path.as_path()));
+        assert_eq!(loaded.config.build.dist.as_deref(), Some(Path::new("trug")));
+        let [ignored] = loaded.warnings.as_slice() else {
+            panic!("{:?}", loaded.warnings);
+        };
+        assert!(
+            ignored.contains("ignoring") && ignored.contains("Trunk.toml"),
+            "{ignored}"
+        );
+        // Named with `-c`, the Trunk.toml beside it is not looked at.
+        assert!(read(&path, false).unwrap().warnings.is_empty());
+
+        std::fs::write(&path, "[build]\npublic_url = \"/\"\n").unwrap();
+        assert!(matches!(read(&path, true), Err(Error::Parse(..))));
+    }
+
+    #[test]
+    fn reads_the_defaults_without_either_file() {
+        let dir = dir_with("neither", &[]);
+        assert_eq!(read(&dir.join(FILE_NAME), true).unwrap(), Loaded::default());
+        assert!(matches!(
+            read(&dir.join(FILE_NAME), false),
+            Err(Error::Io(..))
+        ));
     }
 }

@@ -50,8 +50,8 @@ enum Command {
     },
     /// Build the app into dist: hooks, cargo, wasm-bindgen, index.html; dist is replaced only on success.
     Build {
-        /// The Trug.toml to build with; `Trug.toml` in the current directory by default, and
-        /// without one the defaults (`index.html`, `dist` beside it).
+        /// The Trug.toml to build with; `Trug.toml` in the current directory by default, else a
+        /// `Trunk.toml` there (with a warning), else the defaults (`index.html`, `dist` beside it).
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// The output directory, relative to the current directory; overrides `[build] dist`.
@@ -234,7 +234,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             public_url,
             cargo,
         } => {
-            let (config, root) = load_config(config, dist)?;
+            let (config, root) = load_config(config, dist, Some(term))?;
             let start = Instant::now();
             let report = trug::build::build(&trug::build::BuildRequest {
                 config,
@@ -267,7 +267,8 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 optional: config.is_none(),
             };
             let dist_flag = dist.is_some();
-            let (config, root) = load_config(config, dist)?;
+            // The first build reads the file again and gives its warnings.
+            let (config, root) = load_config(config, dist, None)?;
             let startup = config.clone();
             let serve = config.serve.clone();
             let proxies = config.proxy.clone();
@@ -379,7 +380,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             manifest_path,
             tools,
         } => {
-            let (config, root) = load_config(config, dist)?;
+            let (config, root) = load_config(config, dist, Some(term))?;
             let dist = config.paths(&root).dist;
             if let Ok(canonical) = dist.canonicalize() {
                 let cwd = std::env::current_dir()?.canonicalize()?;
@@ -434,7 +435,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                     offline,
                 },
         } => {
-            let (config, root) = load_config(config, None)?;
+            let (config, root) = load_config(config, None, Some(term))?;
             let query = Query {
                 manifest_path,
                 offline,
@@ -461,31 +462,40 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// The Trug.toml `config` names, else the one in the current directory.
+/// The Trug.toml `config` names, else the one in the current directory, which
+/// [`trug::config::read`] falls back from to a `Trunk.toml`.
 fn config_path(config: Option<&PathBuf>) -> PathBuf {
     config
         .cloned()
         .unwrap_or_else(|| PathBuf::from(trug::config::FILE_NAME))
 }
 
+/// Reads the config file and returns it with the project root, the file's directory. Its
+/// warnings go to `term` when given.
 fn load_config(
     config: Option<PathBuf>,
     dist: Option<PathBuf>,
+    term: Option<&Term>,
 ) -> Result<(trug::config::Config, PathBuf), Box<dyn std::error::Error>> {
     let explicit = config.is_some();
     let path = config_path(config.as_ref());
     if explicit && !path.exists() {
         return Err(format!("config file not found: {}", path.display()).into());
     }
-    let (mut config, root) = if path.exists() {
-        let root = std::path::absolute(&path)?
+    let loaded = trug::config::read(&path, !explicit)?;
+    if let Some(term) = term {
+        for warning in &loaded.warnings {
+            term.warning(warning);
+        }
+    }
+    let root = match &loaded.path {
+        Some(path) => std::path::absolute(path)?
             .parent()
             .map(PathBuf::from)
-            .unwrap_or_default();
-        (trug::config::Config::load(&path)?, root)
-    } else {
-        (trug::config::Config::default(), std::env::current_dir()?)
+            .unwrap_or_default(),
+        None => std::env::current_dir()?,
     };
+    let mut config = loaded.config;
     if let Some(dist) = dist {
         config.build.dist = Some(std::path::absolute(dist)?);
     }
@@ -708,13 +718,17 @@ fn start_watch(
                 term.reporter().emit(&trug::Event::Changed(changed));
                 let result = pipeline.build();
                 if let Some(read) = pipeline.config_read() {
+                    let file = pipeline.config_read_path().map_or_else(
+                        || trug::config::FILE_NAME.to_owned(),
+                        |path| shown_path(&settings.root, path),
+                    );
                     if read.watch.watch != applied.watch || read.watch.ignore != applied.ignore {
                         match settings.ignore(&read.watch) {
                             Ok(ignore) => {
                                 handle.set(&settings.roots(&read.watch), ignore);
                                 applied = read.watch.clone();
                             }
-                            Err(error) => term.warning(&format!("Trug.toml: {error}")),
+                            Err(error) => term.warning(&format!("{file}: {error}")),
                         }
                     }
                     if let Ok(report) = &result {
@@ -723,7 +737,7 @@ fn start_watch(
                     let mut restart: Vec<String> = fixed
                         .changed(read, &settings.root)
                         .into_iter()
-                        .map(|key| format!("`{key}` changed in Trug.toml"))
+                        .map(|key| format!("`{key}` changed in {file}"))
                         .collect();
                     if url_changed {
                         restart.push("the public URL changed".to_owned());

@@ -96,3 +96,95 @@ fn missing_explicit_config_keeps_dist_on_clean() {
     assert!(!output.status.success());
     assert!(dir.join("dist/keep.txt").exists());
 }
+
+/// A fresh directory holding `files` and a `dist` and `out` to clean.
+fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("trug-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for out in ["dist", "out"] {
+        std::fs::create_dir_all(dir.join(out)).unwrap();
+    }
+    for (file, text) in files {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn clean_reads_trunk_toml_with_warnings() {
+    let dir = project(
+        "trunk",
+        &[(
+            "Trunk.toml",
+            "[build]\ndist = \"out\"\npublic_url = \"/app/\"\n\n[tools]\nsass = \"1.0\"\n",
+        )],
+    );
+    let output = trug()
+        .current_dir(&dir)
+        .args(["--color", "never", "clean"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: reading trunk's Trunk.toml; rename it to Trug.toml"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: Trunk.toml: `build.public_url` is not supported by trug"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`tools`"), "{stderr}");
+    // `[build] dist` kept its meaning.
+    assert!(!dir.join("out").exists());
+    assert!(dir.join("dist").exists());
+
+    // Named with `-c`, it is read the same way.
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let output = trug()
+        .current_dir(&dir)
+        .args(["--color", "never", "clean", "-c", "Trunk.toml"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rename it to Trug.toml"), "{stderr}");
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
+fn clean_prefers_trug_toml_and_warns_trunk_toml_is_ignored() {
+    let dir = project(
+        "both",
+        &[
+            ("Trug.toml", "[build]\ndist = \"out\"\n"),
+            ("Trunk.toml", "[build]\ndist = \"dist\"\n"),
+        ],
+    );
+    let output = trug()
+        .current_dir(&dir)
+        .args(["--color", "never", "clean"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: ignoring Trunk.toml: Trug.toml is used instead"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    assert!(dir.join("dist").exists());
+}
+
+#[test]
+fn trug_toml_still_rejects_unknown_keys() {
+    let dir = project(
+        "strict",
+        &[("Trug.toml", "[build]\ndist = \"out\"\npublic_url = \"/\"\n")],
+    );
+    let output = trug().current_dir(&dir).arg("clean").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("public_url"), "{stderr}");
+    assert!(dir.join("out").exists());
+}

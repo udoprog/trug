@@ -42,7 +42,8 @@ answers itself, but not to proxied ones. The content type comes from the file ex
 ## Watching and rebuilding
 
 - **What is watched:** each `[watch] watch` path (the project root by
-  default), `Trug.toml`, the `index.html` it names, `Trug.lock`, and what
+  default), `Trug.toml` (and, without `-c`, the `Trunk.toml` beside it, which
+  is read when there is no `Trug.toml`), the `index.html` it names, `Trug.lock`, and what
   each build step read (its inputs):
   - styles: each stylesheet, every file it loaded, `pkg:` ones included, and
     the directories its URLs were resolved in, so a new file that would

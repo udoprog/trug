@@ -237,24 +237,32 @@ pub struct Pipeline {
     config_file: Option<ConfigFile>,
     /// `Trug.toml` as the last build read it, before `dist` was applied.
     read: Option<Config>,
+    /// The file the last build read its config from.
+    read_path: Option<PathBuf>,
+    /// The config file's warnings the last build gave, so a rebuild repeats none of them.
+    warned: Vec<String>,
 }
 
-/// The `Trug.toml` a [`Pipeline`] reads again before each build.
+/// The `Trug.toml` a [`Pipeline`] reads again before each build, as
+/// [`crate::config::read`] reads it.
 #[derive(Clone, Debug)]
 pub struct ConfigFile {
     pub path: PathBuf,
     /// Overrides its `[build] dist`.
     pub dist: Option<PathBuf>,
-    /// A missing file is the default configuration rather than an error.
+    /// A missing file is the default configuration rather than an error, and a `Trunk.toml`
+    /// beside it is read in its place.
     pub optional: bool,
 }
 
 impl ConfigFile {
-    fn load(&self) -> Result<Config, crate::config::Error> {
-        if self.optional && !self.path.exists() {
-            return Ok(Config::default());
-        }
-        Config::load(&self.path)
+    fn load(&self) -> Result<crate::config::Loaded, crate::config::Error> {
+        crate::config::read(&self.path, self.optional)
+    }
+
+    /// Every file whose change may change what [`ConfigFile::load`] reads.
+    fn candidates(&self) -> Vec<PathBuf> {
+        crate::config::candidates(&self.path, self.optional)
     }
 }
 
@@ -286,6 +294,8 @@ impl Pipeline {
             records: Records::default(),
             config_file: None,
             read: None,
+            read_path: None,
+            warned: Vec::new(),
         }
     }
 
@@ -305,6 +315,12 @@ impl Pipeline {
     /// without a config file or before a build has read it.
     pub fn config_read(&self) -> Option<&Config> {
         self.read.as_ref()
+    }
+
+    /// The file [`Pipeline::config_read`] came from: the config file, or the `Trunk.toml` read
+    /// in its place. `None` when it was the default configuration.
+    pub fn config_read_path(&self) -> Option<&Path> {
+        self.read_path.as_deref()
     }
 
     /// Runs the steps that are dirty, then stages every step's outputs and swaps them over
@@ -359,16 +375,25 @@ impl Pipeline {
             records,
             config_file,
             read,
+            read_path,
+            warned,
         } = self;
         if let Some(file) = config_file {
             // Until it loads, what the last good plan read is still watched.
-            records.plan.files.insert(absolute(&file.path));
-            let config = file.load().map_err(Error::Config)?;
-            request.config = config.clone();
+            for path in file.candidates() {
+                records.plan.files.insert(absolute(&path));
+            }
+            let loaded = file.load().map_err(Error::Config)?;
+            for warning in loaded.warnings.iter().filter(|w| !warned.contains(w)) {
+                request.reporter.emit(&Event::Warning(warning));
+            }
+            *warned = loaded.warnings;
+            request.config = loaded.config.clone();
             if let Some(dist) = &file.dist {
                 request.config.build.dist = Some(dist.clone());
             }
-            *read = Some(config);
+            *read = Some(loaded.config);
+            *read_path = loaded.path;
         }
         let paths = request.config.paths(&request.root);
         let mut report = Report {
@@ -382,7 +407,9 @@ impl Pipeline {
         };
         records.plan = Inputs::new();
         if let Some(file) = config_file {
-            records.plan.files.insert(absolute(&file.path));
+            for path in file.candidates() {
+                records.plan.files.insert(absolute(&path));
+            }
         }
         records.plan.files.insert(absolute(&paths.target));
         let html = std::fs::read_to_string(&paths.target)

@@ -124,13 +124,16 @@ Rust.
 ## Moving from trunk
 
 For projects using the shared config keys and HTML directives, moving over
-starts with three renames (trug does not read the `data-trunk` forms):
+starts with two renames in `index.html` (trug does not read the `data-trunk`
+forms):
 
 | trunk | trug |
 | --- | --- |
-| `Trunk.toml` | `Trug.toml` |
 | `<link data-trunk rel="...">` | `<link data-trug rel="...">` |
 | `<base data-trunk-public-url>` | `<base data-trug-public-url>` |
+
+Without a `Trug.toml`, trug reads `Trunk.toml` instead and warns until it is
+renamed. It skips the keys trug does not support, with a warning naming each.
 
 [Moving from trunk](https://udoprog.github.io/trug/#/manual/from-trunk) lists how trug's output differs.
 

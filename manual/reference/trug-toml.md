@@ -5,8 +5,16 @@
 
 - trug reads `Trug.toml` from the current directory, or the file `-c` names.
   Its directory is the *project root*.
-- Every key is optional. Unknown keys and tables are errors, so a typo or a
-  trunk-only key is reported rather than ignored.
+- Without a `Trug.toml`, trug reads trunk's `Trunk.toml` from the same
+  directory, with a warning to rename it. When both exist, `Trug.toml` is used
+  and trug warns that `Trunk.toml` is ignored. A file named `Trunk.toml` given
+  with `-c` is read the same way, with the same warning.
+- Every key is optional. In `Trug.toml`, unknown keys and tables are errors,
+  so a typo or a trunk-only key is reported rather than ignored.
+- A `Trunk.toml` is read more leniently: each key or table trug does not
+  support, such as `build.public_url` or `[tools]`, is skipped with a warning
+  that names it, and so is a `[[hooks]]` entry whose `stage` is not
+  `pre_build`. The keys trug supports mean what they do in `Trug.toml`.
 - Paths are relative to the project root.
 
 A complete example:

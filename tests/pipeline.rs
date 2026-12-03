@@ -355,3 +355,72 @@ fn module_includes_reach_the_app_build() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rebuilds_read_the_trunk_toml_in_place_of_a_missing_trug_toml() {
+    setup();
+    let site = work_dir().join("pipeline-trunk-toml");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<!DOCTYPE html>\n<html><head></head><body>hi</body></html>\n",
+    )
+    .unwrap();
+    let trunk = site.join("Trunk.toml");
+    let trug = site.join("Trug.toml");
+    std::fs::write(&trunk, "[build]\ndist = \"out\"\npublic_url = \"/\"\n").unwrap();
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let reporter = Reporter::new({
+        let warnings = warnings.clone();
+        move |event| {
+            if let Event::Warning(text) = event {
+                warnings.lock().unwrap().push(text.to_string());
+            }
+        }
+    });
+    let request = BuildRequest {
+        config: Config::default(),
+        root: site.clone(),
+        query: Query {
+            offline: true,
+            ..Query::default()
+        },
+        release: false,
+        jobs: None,
+        public_url: None,
+        quiet: true,
+        color: false,
+        reporter,
+    };
+    let mut pipeline = Pipeline::new(request).with_config_file(trug::build::ConfigFile {
+        path: trug.clone(),
+        dist: None,
+        optional: true,
+    });
+    let take = || std::mem::take(&mut *warnings.lock().unwrap());
+
+    pipeline.build().unwrap();
+    assert!(site.join("out/index.html").is_file());
+    assert_eq!(pipeline.config_read_path(), Some(trunk.as_path()));
+    let first = take();
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first[0].contains("rename it to Trug.toml"), "{first:?}");
+    assert!(first[1].contains("`build.public_url`"), "{first:?}");
+    // Both files are watched: an edit to either is a change to the config.
+    assert!(pipeline.reads(&trunk) && pipeline.reads(&trug));
+
+    // A rebuild repeats no warning.
+    pipeline.build().unwrap();
+    assert!(take().is_empty());
+
+    // Renamed, it is read as Trug.toml, strictly.
+    std::fs::write(&trug, "[build]\ndist = \"out\"\n").unwrap();
+    std::fs::remove_file(&trunk).unwrap();
+    pipeline.build().unwrap();
+    assert_eq!(pipeline.config_read_path(), Some(trug.as_path()));
+    assert!(take().is_empty());
+
+    let _ = std::fs::remove_dir_all(&site);
+}
