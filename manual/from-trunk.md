@@ -21,8 +21,10 @@ them.
 `Trug.toml` keeps trunk's shape for what trug supports: `[build]` with
 `target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
 `command_arguments` (and trug's `inputs` and `outputs`), `[serve]` with `addresses`, `port` and `headers`,
-`[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend`,
-`rewrite`, `ws` and `no_redirect`. In a `Trug.toml`, any other key is an error,
+`[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend` and
+`no_redirect`. trunk's `rewrite` is trug's `path`, and `ws` is not needed: any
+proxy forwards WebSocket upgrades. A `Trunk.toml` is translated for you; in a
+`Trug.toml`, `rewrite` and `ws` are errors that say so. Any other key is an error,
 so trug tells you what it does not support instead of ignoring it. Once you
 rename the file, remove the keys trug warned about. All keys are in
 [Trug.toml](reference/trug-toml.md).

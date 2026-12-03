@@ -8,7 +8,7 @@ error overlay, over the previous `dist` if there is one. It listens on every
 address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 `--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
 
-On start it prints the URLs it serves, each proxy's prefix and backend, and
+On start it prints the URLs it serves, each proxy prefix and the backend URL it goes to, and
 the paths it watches.
 
 ## Routing
@@ -37,7 +37,22 @@ the next request on. `[serve] headers` are added to every response trug
 answers itself, but not to proxied ones. The content type comes from the file extension (`html`, `css`, `js`,
 `mjs`, `json`, `map`, `wasm`, `svg`, `png`, `jpg`, `jpeg`, `gif`, `webp`,
 `ico`, `woff`, `woff2`, `ttf`, `txt`, `xml`; anything else is
-`application/octet-stream`). Responses carry no caching headers of their own.
+`application/octet-stream`).
+
+## Caching
+
+trug sets `Cache-Control` on every response it answers itself:
+
+- **Content-hashed files**, named `<stem>-<hash>.<ext>` with a 16-digit
+  lowercase hex `<hash>` ([dist](dist.md#what-dist-holds)), get
+  `public, max-age=31536000, immutable`: their name changes with their
+  contents, so the browser never asks again.
+- **Everything else**, `index.html`, the single-page app fallback, unhashed
+  files and errors, gets `no-cache`: the browser revalidates each load, so a
+  reload after a rebuild gets the new build.
+
+A `Cache-Control` in `[serve] headers` replaces both. Proxied responses keep
+the backend's headers.
 
 ## Watching and rebuilding
 
@@ -117,34 +132,43 @@ at the end) that opens an `EventSource` (Server-Sent Events) connection on
 
 ## Proxies
 
-Each `[[proxy]]` ([keys](trug-toml.md#proxy)) mounts a backend under a prefix:
-the `rewrite` if given, else the backend URL's path, without a trailing `/`. A
-request's path below the prefix, and its query, are appended to the backend's
-path.
+Each `[[proxy]]` ([keys](trug-toml.md#proxy)) mounts a backend under one or
+more prefixes, each without a trailing `/`:
 
-| `backend` | `rewrite` | Request | Forwarded to |
+- by default, the backend URL's path; a request's path below it, and its
+  query, are appended to the backend's path;
+- with `path`, that prefix instead, replaced by the backend's path in the same
+  way;
+- with `paths`, each of them, forwarded as they are: the request's whole path
+  is appended to the backend's path.
+
+| `backend` | Key | Request | Forwarded to |
 | --- | --- | --- | --- |
 | `http://127.0.0.1:3000/api` | | `/api/users?id=1` | `http://127.0.0.1:3000/api/users?id=1` |
-| `http://127.0.0.1:3000/v2/` | `/api` | `/api/users` | `http://127.0.0.1:3000/v2/users` |
-| `ws://127.0.0.1:3000/events` | `/ws` | `/ws` | `ws://127.0.0.1:3000/events` |
+| `http://127.0.0.1:3000/v2/` | `path = "/api"` | `/api/users` | `http://127.0.0.1:3000/v2/users` |
+| `ws://127.0.0.1:3000/events` | `path = "/ws"` | `/ws` (upgrade) | `ws://127.0.0.1:3000/events` |
+| `http://127.0.0.1:3000` | `paths = ["/api", "/ws"]` | `/api/users`, `/ws` (upgrade) | `http://127.0.0.1:3000/api/users`, `ws://127.0.0.1:3000/ws` |
+
+A request with `Upgrade: websocket` is proxied as a WebSocket, any other as
+HTTP, whatever the backend's scheme: `http://` and `ws://` are plain, `https://`
+and `wss://` are TLS, checked against the system's root certificates.
 
 **HTTP** proxies forward the method, body, and headers, minus hop-by-hop
 (connection-specific) headers such as `Connection`, `Keep-Alive`,
 `Transfer-Encoding`, and `Upgrade`. `Host` is set to the backend's host, and
 the client's original host goes in `X-Forwarded-Host` alongside
 `X-Forwarded-Proto: http`. The response is streamed back with its status and
-headers. Redirects are followed (up to 10) unless `no_redirect` is set. Only
-`http://` backends are supported, and system proxy settings are not used.
+headers. Redirects are followed (up to 10) unless `no_redirect` is set. System
+proxy settings are not used.
 
-**WebSocket** proxies (`ws = true`) connect to the `ws://` backend with the
-client's headers (cookies, `Origin`, ...) and, once it accepts, upgrade the
-client and pipe text, binary, ping, pong and close frames both ways. A backend
-that refuses the upgrade has its response passed to the client. Subprotocol
-negotiation (`Sec-WebSocket-Protocol`) is not forwarded, and there is no TLS
-(`wss://`).
+**WebSocket** upgrades connect to the backend with the client's headers
+(cookies, `Origin`, ...) and, once it accepts, upgrade the client and pipe
+text, binary, ping, pong and close frames both ways. A backend that refuses
+the upgrade has its response passed to the client. Subprotocol negotiation
+(`Sec-WebSocket-Protocol`) is not forwarded.
 
 With `change_origin`, a request's `Origin` header is replaced by the backend's
-origin (`ws://` backends as `http://`).
+origin (`ws://` backends as `http://`, `wss://` as `https://`).
 
 A backend that cannot be reached gives `502 Bad Gateway`, and the error is
 printed as a warning.

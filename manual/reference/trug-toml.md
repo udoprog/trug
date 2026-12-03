@@ -147,7 +147,7 @@ outputs = ["style/_generated.scss"]
 | --- | --- | --- | --- |
 | `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on. `--address` replaces the list. |
 | `port` | integer | `8080` | The port. `--port` overrides it. |
-| `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the single-page app fallback, 404s); not applied to proxied responses. An invalid name or value is an error at startup. |
+| `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the single-page app fallback, 404s); not applied to proxied responses. A `Cache-Control` here replaces trug's own ([caching](serve.md#caching)). An invalid name or value is an error at startup. |
 
 ## watch
 
@@ -195,18 +195,24 @@ the first entry whose prefix matches a request wins. See
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `backend` | URL | required | The backend: `http://` (no `https`), or `ws://` with `ws = true`. Its path is the prefix trug serves, unless `rewrite` is set. |
-| `rewrite` | string | the backend's path | The prefix trug serves, starting with `/`. A request's path under it is appended to the backend's path. |
-| `ws` | bool | `false` | Proxy WebSocket connections. `backend` must then be a `ws://` URL. |
+| `backend` | URL | required | The backend: `http://`, `https://`, `ws://` or `wss://`. `ws://` and `wss://` mean the same as `http://` and `https://`: every proxy forwards both HTTP requests and WebSocket upgrades. Its path is the prefix trug serves, unless `path` or `paths` is set. |
+| `path` | string | the backend's path | The prefix trug serves, starting with `/`. A request's path under it is appended to the backend's path. |
+| `paths` | array of strings | `[]` | Prefixes trug serves, each starting with `/`, forwarded as they are: a request's whole path is appended to the backend's path. Not with `path`. |
 | `no_redirect` | bool | `false` | Hand backend redirects to the client. By default trug follows up to 10 itself. |
 | `change_origin` | bool | `false` | Replace the request's `Origin` header, when it has one, with the backend's origin. |
 
-The prefix must not be empty: a backend without a path needs a `rewrite`.
+A prefix must not be empty: a backend without a path needs a `path` or
+`paths`. trug's earlier `rewrite` key is now `path`, and `ws` is gone; both
+are errors that say so.
 
 ```toml
 [[proxy]]
-rewrite = "/api"
+path = "/api"
 backend = "http://127.0.0.1:3000/v2"   # /api/users -> http://127.0.0.1:3000/v2/users
+
+[[proxy]]
+backend = "http://127.0.0.1:4000"      # /files/a -> http://127.0.0.1:4000/files/a
+paths = ["/files/", "/opensearch.xml", "/ws"]
 ```
 
 ## module

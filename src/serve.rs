@@ -236,6 +236,8 @@ pub async fn bind(addresses: &[String], port: u16) -> Result<Vec<TcpListener>, E
     Ok(listeners)
 }
 
+/// A response with `[serve] headers`, and `Cache-Control: no-cache` unless they set one; a
+/// file's response replaces that with [`IMMUTABLE`] when it is content-hashed.
 fn response(status: StatusCode, site: &Site, body: Body) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -245,6 +247,10 @@ fn response(status: StatusCode, site: &Site, body: Body) -> Response {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
+    response
+        .headers_mut()
+        .entry(CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static(NO_CACHE));
     response
 }
 
@@ -452,7 +458,31 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type(&path)));
     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    if is_hashed(&path) && !site.inner.headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
+    }
     response
+}
+
+/// For files whose name changes with their contents.
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// For everything else trug answers: revalidated on every load, so a reload after a rebuild
+/// gets the new build.
+const NO_CACHE: &str = "no-cache";
+
+/// Whether `path` is named `<stem>-<hash>.<ext>` as content-hashed outputs are, `<hash>`
+/// being 16 lowercase hex digits.
+fn is_hashed(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    path.extension().is_some()
+        && stem.rsplit_once('-').is_some_and(|(name, hash)| {
+            !name.is_empty()
+                && hash.len() == 16
+                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 #[cfg(test)]
@@ -491,5 +521,20 @@ mod tests {
         let out = inject_script(b"<body>x</BODY>".to_vec());
         assert_eq!(out, format!("<body>x{RELOAD_SCRIPT}</BODY>").into_bytes());
         assert!(inject_script(b"<p>".to_vec()).ends_with(RELOAD_SCRIPT.as_bytes()));
+    }
+
+    #[test]
+    fn hashed_names_are_recognised() {
+        assert!(is_hashed(Path::new("app-0123456789abcdef.js")));
+        assert!(is_hashed(Path::new("a/app_bg-0123456789abcdef.wasm")));
+        assert!(is_hashed(Path::new("my-style-0123456789abcdef.css")));
+        assert!(!is_hashed(Path::new("index.html")));
+        assert!(!is_hashed(Path::new("app-0123456789ABCDEF.js")));
+        assert!(!is_hashed(Path::new("app-0123456789abcde.js")));
+        assert!(!is_hashed(Path::new("-0123456789abcdef.js")));
+        assert!(!is_hashed(Path::new("app-0123456789abcdef")));
+        assert!(!is_hashed(Path::new(
+            "snippets/app-0123456789abcdef/inline0.js"
+        )));
     }
 }

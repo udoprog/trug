@@ -79,22 +79,87 @@ pub struct Watch {
     pub debounce_ms: Option<u64>,
 }
 
+/// A `[[proxy]]` entry; see `manual/reference/serve.md` §Proxies.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawProxy")]
 pub struct Proxy {
-    /// Backend URL; its path is the mount prefix unless `rewrite` is set.
+    /// Backend URL: `http`, `https`, `ws` or `wss`. A WebSocket upgrade is proxied as one
+    /// whatever the scheme; `ws` and `wss` mean the same as `http` and `https`.
     pub backend: String,
-    /// Path prefix served by trug that is replaced by the backend's path.
-    pub rewrite: Option<String>,
+    /// The prefix trug serves, replaced by the backend's path; the backend's path by default.
+    pub path: Option<String>,
+    /// Prefixes trug serves that are forwarded as they are, below the backend's path. Not
+    /// with `path`.
+    pub paths: Vec<String>,
     /// Hand backend redirects to the client instead of following them.
-    #[serde(default)]
     pub no_redirect: bool,
-    /// Proxy WebSocket connections; `backend` is then a `ws://` URL.
-    #[serde(default)]
-    pub ws: bool,
     /// Rewrite a request's `Origin` header to the backend's origin.
-    #[serde(default)]
     pub change_origin: bool,
+}
+
+impl Proxy {
+    /// A proxy to `backend` mounted at its own path.
+    pub fn new(backend: impl Into<String>) -> Self {
+        Self {
+            backend: backend.into(),
+            path: None,
+            paths: Vec::new(),
+            no_redirect: false,
+            change_origin: false,
+        }
+    }
+}
+
+/// `[[proxy]]` as written, with the keys that were removed so they can be named in the error.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProxy {
+    backend: String,
+    path: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    no_redirect: bool,
+    #[serde(default)]
+    change_origin: bool,
+    ws: Option<toml::Value>,
+    rewrite: Option<toml::Value>,
+}
+
+impl TryFrom<RawProxy> for Proxy {
+    type Error = String;
+
+    fn try_from(raw: RawProxy) -> Result<Self, String> {
+        if raw.ws.is_some() {
+            return Err(
+                "`ws` was removed: WebSocket upgrades are proxied by any entry, so \
+                 delete it"
+                    .into(),
+            );
+        }
+        if raw.rewrite.is_some() {
+            return Err(
+                "`rewrite` was renamed to `path`; delete it where it equals the \
+                 backend's path, which is the default"
+                    .into(),
+            );
+        }
+        if raw.path.is_some() && !raw.paths.is_empty() {
+            return Err("`path` and `paths` cannot both be set".into());
+        }
+        for path in raw.path.iter().chain(&raw.paths) {
+            if !path.starts_with('/') {
+                return Err(format!("proxy path `{path}` must start with `/`"));
+            }
+        }
+        Ok(Self {
+            backend: raw.backend,
+            path: raw.path,
+            paths: raw.paths,
+            no_redirect: raw.no_redirect,
+            change_origin: raw.change_origin,
+        })
+    }
 }
 
 /// A `[[module]]` entry; see `docs/wasm-modules.md` §4.
@@ -354,6 +419,9 @@ impl Config {
                     continue;
                 }
                 if let toml::Value::Table(inner) = &mut item {
+                    if name == "proxy" {
+                        trunk_proxy(inner);
+                    }
                     retain_known(inner, &path, known, &mut skipped);
                     if let Some(toml::Value::Table(limits)) = inner.get_mut("limits") {
                         retain_known(
@@ -466,6 +534,15 @@ fn shown(path: &Path) -> String {
         .ok()
         .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_owned));
     relative.as_deref().unwrap_or(path).display().to_string()
+}
+
+/// Translates a `Trunk.toml` `[[proxy]]` to trug's keys: trunk's `rewrite` is trug's `path`,
+/// and `ws` is implied by a WebSocket upgrade.
+fn trunk_proxy(table: &mut toml::Table) {
+    table.remove("ws");
+    if let Some(rewrite) = table.remove("rewrite") {
+        table.insert("path".to_owned(), rewrite);
+    }
 }
 
 /// Removes the keys of `table` not in `known`, adding their paths below `prefix` to `skipped`.
@@ -692,6 +769,43 @@ root = ".."
         assert!(Config::parse("[serve]\nspeed = 1").is_err());
         assert!(Config::parse("[build]\nminify = true").is_err());
         assert!(Config::parse("[[hooks]]\nstage = \"post_build\"\ncommand = \"x\"").is_err());
+    }
+
+    #[test]
+    fn proxy_keys() {
+        let config = Config::parse(
+            "[[proxy]]\nbackend = \"http://h:1\"\npaths = [\"/api/\", \"/ws\"]\n\n\
+             [[proxy]]\nbackend = \"wss://h/events\"\npath = \"/ws\"\nchange_origin = true\n",
+        )
+        .unwrap();
+        let [many, one] = config.proxy.as_slice() else {
+            panic!("two proxies");
+        };
+        assert_eq!(many.paths, ["/api/", "/ws"]);
+        assert_eq!(many.path, None);
+        assert_eq!(one.path.as_deref(), Some("/ws"));
+        assert!(one.change_origin && !one.no_redirect);
+
+        let error = |text: &str| Config::parse(text).unwrap_err().to_string();
+        let e = error("[[proxy]]\nbackend = \"ws://h/ws\"\nws = true");
+        assert!(e.contains("`ws` was removed"), "{e}");
+        let e = error("[[proxy]]\nbackend = \"http://h/v2\"\nrewrite = \"/api\"");
+        assert!(e.contains("`rewrite` was renamed to `path`"), "{e}");
+        let e = error("[[proxy]]\nbackend = \"http://h\"\npath = \"/a\"\npaths = [\"/b\"]");
+        assert!(e.contains("cannot both be set"), "{e}");
+        let e = error("[[proxy]]\nbackend = \"http://h\"\npaths = [\"b\"]");
+        assert!(e.contains("must start with `/`"), "{e}");
+        assert!(Config::parse("[[proxy]]\nbackend = \"http://h/a\"\nspeed = 1").is_err());
+    }
+
+    #[test]
+    fn trunk_proxies_are_translated() {
+        let (config, skipped) = Config::parse_trunk(
+            "[[proxy]]\nbackend = \"ws://h/events\"\nrewrite = \"/ws\"\nws = true\n",
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(config.proxy[0].path.as_deref(), Some("/ws"));
     }
 
     #[test]

@@ -331,13 +331,10 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             if let Some(detail) = &failed {
                 site.notify_error(detail);
             }
-            let proxied = proxies
-                .iter()
-                .map(|p| {
-                    let mount = trug::proxy::Proxy::new(p)?.mount().to_owned();
-                    Ok((mount, p.backend.clone()))
-                })
-                .collect::<Result<Vec<_>, trug::proxy::Error>>()?;
+            let mut proxied = Vec::new();
+            for proxy in &proxies {
+                proxied.extend(trug::proxy::Proxy::new(proxy)?.routes());
+            }
             let root = pipeline.request().root.clone();
             let watcher = if no_watch {
                 None

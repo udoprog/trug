@@ -5,7 +5,7 @@ use std::fmt;
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request};
-use axum::http::header::{HOST, HeaderName, HeaderValue, ORIGIN};
+use axum::http::header::{HOST, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 
@@ -30,7 +30,7 @@ const HOP_BY_HOP: [&str; 8] = [
 #[derive(Debug)]
 pub enum Error {
     Backend(String, &'static str),
-    Rewrite(String),
+    Path(String),
     Client(reqwest::Error),
 }
 
@@ -38,7 +38,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Backend(backend, why) => write!(f, "proxy backend `{backend}`: {why}"),
-            Error::Rewrite(rewrite) => write!(f, "proxy rewrite `{rewrite}` must start with `/`"),
+            Error::Path(path) => write!(f, "proxy path `{path}` must start with `/`"),
             Error::Client(error) => write!(f, "proxy client: {error}"),
         }
     }
@@ -46,14 +46,22 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A prefix trug serves and the backend path it stands for.
+#[derive(Clone, Debug)]
+struct Mount {
+    /// Without a trailing `/`; never empty.
+    prefix: String,
+    /// The backend path a request's path below `prefix` is appended to, without its leading `/`.
+    base: String,
+}
+
 #[derive(Clone)]
 pub struct Proxy {
-    mount: String,
-    ws: bool,
-    scheme: String,
+    mounts: Vec<Mount>,
+    /// `http` or `https`.
+    scheme: &'static str,
     authority: String,
     origin: Option<HeaderValue>,
-    base: String,
     client: reqwest::Client,
 }
 
@@ -61,26 +69,49 @@ impl Proxy {
     pub fn new(config: &config::Proxy) -> Result<Self, Error> {
         let bad = |why| Error::Backend(config.backend.clone(), why);
         let uri: Uri = config.backend.parse().map_err(|_| bad("not a URL"))?;
-        let scheme = uri.scheme_str().ok_or_else(|| bad("missing scheme"))?;
-        let expected = if config.ws { "ws" } else { "http" };
-        if scheme != expected {
-            return Err(bad(if config.ws {
-                "a `ws` proxy needs a ws:// backend"
-            } else {
-                "only http is supported"
-            }));
-        }
-        let authority = uri.authority().ok_or_else(|| bad("missing host"))?;
-        let mount = match &config.rewrite {
-            Some(rewrite) if !rewrite.starts_with('/') => {
-                return Err(Error::Rewrite(rewrite.clone()));
-            }
-            Some(rewrite) => rewrite.as_str(),
-            None => uri.path(),
+        let scheme = match uri.scheme_str().ok_or_else(|| bad("missing scheme"))? {
+            "http" | "ws" => "http",
+            "https" | "wss" => "https",
+            _ => return Err(bad("the scheme must be http, https, ws or wss")),
         };
-        let mount = mount.trim_end_matches('/');
-        if mount.is_empty() {
-            return Err(bad("needs a path, or a `rewrite` to mount at"));
+        let authority = uri.authority().ok_or_else(|| bad("missing host"))?;
+        let path = uri.path();
+        let base = path.trim_start_matches('/');
+        let mut mounts = Vec::new();
+        if config.paths.is_empty() {
+            let prefix = match &config.path {
+                Some(prefix) if !prefix.starts_with('/') => {
+                    return Err(Error::Path(prefix.clone()));
+                }
+                Some(prefix) => prefix.as_str(),
+                None => path,
+            };
+            let prefix = prefix.trim_end_matches('/');
+            if prefix.is_empty() {
+                return Err(bad("needs a path, or a `path` or `paths` to serve it at"));
+            }
+            mounts.push(Mount {
+                prefix: prefix.to_owned(),
+                base: base.to_owned(),
+            });
+        }
+        for prefix in &config.paths {
+            let Some(below) = prefix.strip_prefix('/') else {
+                return Err(Error::Path(prefix.clone()));
+            };
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(Error::Path(prefix.clone()));
+            }
+            let separator = if base.is_empty() || base.ends_with('/') {
+                ""
+            } else {
+                "/"
+            };
+            mounts.push(Mount {
+                prefix: trimmed.to_owned(),
+                base: format!("{base}{separator}{below}"),
+            });
         }
         let policy = if config.no_redirect {
             reqwest::redirect::Policy::none()
@@ -93,7 +124,6 @@ impl Proxy {
             .build()
             .map_err(Error::Client)?;
         let origin = if config.change_origin {
-            let scheme = if scheme == "ws" { "http" } else { scheme };
             Some(
                 HeaderValue::try_from(format!("{scheme}://{authority}"))
                     .map_err(|_| bad("not a valid origin"))?,
@@ -102,38 +132,52 @@ impl Proxy {
             None
         };
         Ok(Self {
-            mount: mount.to_owned(),
-            ws: config.ws,
-            scheme: scheme.to_owned(),
+            mounts,
+            scheme,
             authority: authority.to_string(),
             origin,
-            base: uri.path().trim_start_matches('/').to_owned(),
             client,
         })
     }
 
-    /// The URL on the backend for a request path, if it is under the mount.
+    /// The URL on the backend for a request path, if it is under a mount, with the HTTP
+    /// scheme; [`Proxy::forward`] uses the WebSocket one for an upgrade.
     pub fn target(&self, path: &str, query: Option<&str>) -> Option<String> {
-        let rest = path.strip_prefix(self.mount.as_str())?;
+        self.mounts
+            .iter()
+            .find_map(|mount| self.target_in(mount, path, query))
+    }
+
+    fn target_in(&self, mount: &Mount, path: &str, query: Option<&str>) -> Option<String> {
+        let rest = path.strip_prefix(mount.prefix.as_str())?;
         if !rest.is_empty() && !rest.starts_with('/') {
             return None;
         }
         let rest = rest.trim_start_matches('/');
-        let separator = if !self.base.is_empty() && !rest.is_empty() && !self.base.ends_with('/') {
+        let base = &mount.base;
+        let separator = if !base.is_empty() && !rest.is_empty() && !base.ends_with('/') {
             "/"
         } else {
             ""
         };
         let query = query.map(|q| format!("?{q}")).unwrap_or_default();
         Some(format!(
-            "{}://{}/{}{separator}{rest}{query}",
-            self.scheme, self.authority, self.base
+            "{}://{}/{base}{separator}{rest}{query}",
+            self.scheme, self.authority
         ))
     }
 
-    /// The path prefix it serves.
-    pub fn mount(&self) -> &str {
-        &self.mount
+    /// Each path prefix it serves, with the backend URL it goes to.
+    pub fn routes(&self) -> Vec<(String, String)> {
+        self.mounts
+            .iter()
+            .map(|mount| {
+                let target = self
+                    .target_in(mount, &mount.prefix, None)
+                    .unwrap_or_default();
+                (mount.prefix.clone(), target)
+            })
+            .collect()
     }
 
     pub fn matches(&self, path: &str) -> bool {
@@ -142,7 +186,7 @@ impl Proxy {
 
     /// Forwards `request`; a failure goes to `reporter` and the client gets a 502.
     pub async fn forward(&self, request: Request, reporter: &Reporter) -> Response {
-        let result = if self.ws {
+        let result = if is_upgrade(request.headers()) {
             self.try_upgrade(request).await
         } else {
             self.try_forward(request).await
@@ -162,6 +206,8 @@ impl Proxy {
         let url = self
             .target(request.uri().path(), request.uri().query())
             .ok_or("path outside the proxy mount")?;
+        // `http://` and `https://` become `ws://` and `wss://`.
+        let url = format!("ws{}", url.strip_prefix("http").unwrap_or(&url));
         let headers = request.headers().clone();
         let upgrade = WebSocketUpgrade::from_request(request, &())
             .await
@@ -219,6 +265,17 @@ impl Proxy {
         }
         out
     }
+}
+
+/// Whether `headers` ask to upgrade to a WebSocket.
+fn is_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("websocket"))
+        })
 }
 
 /// The client's headers for the backend: hop-by-hop ones dropped, `Host` moved
@@ -314,13 +371,18 @@ fn to_client(message: ts::Message) -> Option<Message> {
 mod tests {
     use super::*;
 
-    fn proxy(backend: &str, rewrite: Option<&str>) -> Proxy {
+    fn proxy(backend: &str, path: Option<&str>) -> Proxy {
         Proxy::new(&config::Proxy {
-            backend: backend.into(),
-            rewrite: rewrite.map(Into::into),
-            no_redirect: false,
-            ws: false,
-            change_origin: false,
+            path: path.map(Into::into),
+            ..config::Proxy::new(backend)
+        })
+        .unwrap()
+    }
+
+    fn many(backend: &str, paths: &[&str]) -> Proxy {
+        Proxy::new(&config::Proxy {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            ..config::Proxy::new(backend)
         })
         .unwrap()
     }
@@ -361,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_replaces_the_prefix() {
+    fn path_replaces_the_prefix() {
         let p = proxy("http://h:1/", Some("/api/"));
         assert_eq!(p.target("/api/users", None).unwrap(), "http://h:1/users");
         let p = proxy("http://h:1/v2", Some("/api"));
@@ -370,21 +432,92 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_forwarded_as_they_are() {
+        let p = many("http://h:1", &["/api/", "/jump", "/opensearch.xml", "/ws"]);
+        assert_eq!(p.target("/api/a", None).unwrap(), "http://h:1/api/a");
+        assert_eq!(p.target("/api", None).unwrap(), "http://h:1/api/");
+        assert_eq!(
+            p.target("/jump", Some("q=1")).unwrap(),
+            "http://h:1/jump?q=1"
+        );
+        assert_eq!(p.target("/jump/x", None).unwrap(), "http://h:1/jump/x");
+        assert_eq!(
+            p.target("/opensearch.xml", None).unwrap(),
+            "http://h:1/opensearch.xml"
+        );
+        assert_eq!(p.target("/ws", None).unwrap(), "http://h:1/ws");
+        assert_eq!(p.target("/jumps", None), None);
+        assert_eq!(p.target("/", None), None);
+        // Below the backend's own path.
+        let p = many("http://h:1/v2", &["/api"]);
+        assert_eq!(p.target("/api/a", None).unwrap(), "http://h:1/v2/api/a");
+        let p = many("http://h:1/v2/", &["/api"]);
+        assert_eq!(p.target("/api/a", None).unwrap(), "http://h:1/v2/api/a");
+    }
+
+    #[test]
+    fn routes_name_each_prefix_and_its_backend_url() {
+        let p = many("http://h:1", &["/api/", "/ws"]);
+        assert_eq!(
+            p.routes(),
+            [
+                ("/api".to_owned(), "http://h:1/api/".to_owned()),
+                ("/ws".to_owned(), "http://h:1/ws".to_owned()),
+            ]
+        );
+        let p = proxy("ws://h:1/events", Some("/ws"));
+        assert_eq!(
+            p.routes(),
+            [("/ws".to_owned(), "http://h:1/events".to_owned())]
+        );
+    }
+
+    #[test]
+    fn schemes_map_to_http_or_https() {
+        let p = proxy("ws://h:1/ws", None);
+        assert_eq!(p.target("/ws", None).unwrap(), "http://h:1/ws");
+        let p = proxy("wss://h/ws", None);
+        assert_eq!(p.target("/ws", None).unwrap(), "https://h/ws");
+        let p = proxy("https://h/api", None);
+        assert_eq!(p.target("/api/x", None).unwrap(), "https://h/api/x");
+    }
+
+    #[test]
+    fn upgrades_are_recognised() {
+        let headers = |value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(UPGRADE, HeaderValue::from_static(value));
+            h
+        };
+        assert!(is_upgrade(&headers("websocket")));
+        assert!(is_upgrade(&headers("WebSocket")));
+        assert!(is_upgrade(&headers("h2c, websocket")));
+        assert!(!is_upgrade(&headers("h2c")));
+        assert!(!is_upgrade(&HeaderMap::new()));
+    }
+
+    #[test]
     fn rejects_unusable_config() {
-        let bad = |backend: &str, rewrite: Option<&str>| {
+        let bad = |backend: &str, path: Option<&str>| {
             Proxy::new(&config::Proxy {
-                backend: backend.into(),
-                rewrite: rewrite.map(Into::into),
-                no_redirect: false,
-                ws: false,
-                change_origin: false,
+                path: path.map(Into::into),
+                ..config::Proxy::new(backend)
             })
             .is_err()
         };
         assert!(bad("http://h:1", None));
         assert!(bad("http://h:1/x", Some("api")));
-        assert!(bad("https://h/x", None));
+        assert!(bad("ftp://h/x", None));
         assert!(bad("/x", None));
-        assert!(bad("ws://h:1/x", None));
+        let bad_paths = |paths: &[&str]| {
+            Proxy::new(&config::Proxy {
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+                ..config::Proxy::new("http://h:1")
+            })
+            .is_err()
+        };
+        assert!(bad_paths(&["api"]));
+        assert!(bad_paths(&["/"]));
+        assert!(!bad_paths(&["/api"]));
     }
 }

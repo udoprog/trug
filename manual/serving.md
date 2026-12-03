@@ -77,6 +77,14 @@ WebAssembly threads:
 headers = { "Cross-Origin-Opener-Policy" = "same-origin", "Cross-Origin-Embedder-Policy" = "require-corp" }
 ```
 
+## Caching
+
+`trug serve` sends `Cache-Control: no-cache` on `index.html` and other files,
+so a reload after a rebuild always gets the new build, and marks the
+content-hashed files (`app-0a1b2c3d4e5f6a7b.css`) `immutable`, since their
+names change with their contents. A `Cache-Control` in `[serve] headers`
+replaces both.
+
 ## Proxying to a backend
 
 If your frontend talks to a local API server, `trug serve` can forward a path
@@ -92,24 +100,26 @@ Requests under `/api` now go to `http://127.0.0.1:3000/api`; `/api/users?id=1`
 becomes `http://127.0.0.1:3000/api/users?id=1`. Proxies are tried before
 files and the single-page fallback.
 
-To serve the backend under a different prefix, use `rewrite`. With
+To serve the backend under a different prefix, use `path`. With
 
 ```toml
 [[proxy]]
-rewrite = "/api"
+path = "/api"
 backend = "http://127.0.0.1:3000/v2"
 ```
 
 `/api/users` goes to `http://127.0.0.1:3000/v2/users`.
 
-WebSockets need their own entry with `ws = true` and a `ws://` backend:
+When several prefixes go to one backend as they are, list them in `paths`:
 
 ```toml
 [[proxy]]
-rewrite = "/ws"
-backend = "ws://127.0.0.1:3000/events"
-ws = true
+backend = "http://127.0.0.1:3000"
+paths = ["/api/", "/files/", "/opensearch.xml", "/ws"]
 ```
+
+Any proxy also forwards WebSocket upgrades, so `/ws` above needs no entry of
+its own. `https://` and `wss://` backends work too.
 
 The client's headers, cookies included, go to the backend. trug follows the
 backend's redirects itself unless `no_redirect = true`, and rewrites the

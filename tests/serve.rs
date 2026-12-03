@@ -59,6 +59,43 @@ fn serves_files_with_headers_and_types() {
 }
 
 #[test]
+fn caching_defaults_to_no_cache_and_immutable_for_hashed_files() {
+    let dir = dist("cache");
+    std::fs::write(dir.join("app-0123456789abcdef.js"), "let b;").unwrap();
+    let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    let site = Site::new(dir, &BTreeMap::new()).unwrap();
+    let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    rt.spawn(async move { site.serve(listeners).await });
+    for path in ["/", "/app.js", "/users/42", "/missing.js"] {
+        let res = request(addr, "GET", path).to_lowercase();
+        assert!(res.contains("cache-control: no-cache\r\n"), "{path}: {res}");
+    }
+    let res = request(addr, "GET", "/app-0123456789abcdef.js").to_lowercase();
+    assert!(
+        res.contains("cache-control: public, max-age=31536000, immutable\r\n"),
+        "{res}"
+    );
+}
+
+#[test]
+fn serve_headers_override_caching() {
+    let dir = dist("cache-override");
+    std::fs::write(dir.join("app-0123456789abcdef.js"), "let b;").unwrap();
+    let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    let headers = BTreeMap::from([("Cache-Control".to_string(), "no-store".to_string())]);
+    let site = Site::new(dir, &headers).unwrap();
+    let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    rt.spawn(async move { site.serve(listeners).await });
+    for path in ["/", "/app-0123456789abcdef.js"] {
+        let res = request(addr, "GET", path).to_lowercase();
+        assert!(res.contains("cache-control: no-store\r\n"), "{path}: {res}");
+        assert_eq!(res.matches("cache-control").count(), 1, "{path}: {res}");
+    }
+}
+
+#[test]
 fn spa_fallback_and_missing_files() {
     let dir = dist("spa");
     let (addr, _site) = start(&dir);
@@ -174,13 +211,11 @@ mod proxy {
         out
     }
 
-    fn proxy(backend: String, rewrite: Option<&str>, no_redirect: bool) -> Proxy {
+    fn proxy(backend: String, path: Option<&str>, no_redirect: bool) -> Proxy {
         Proxy {
-            backend,
-            rewrite: rewrite.map(Into::into),
+            path: path.map(Into::into),
             no_redirect,
-            ws: false,
-            change_origin: false,
+            ..Proxy::new(backend)
         }
     }
 
@@ -222,11 +257,65 @@ mod proxy {
     }
 
     #[test]
-    fn rewrite_replaces_the_prefix() {
+    fn path_replaces_the_prefix() {
         let b = backend();
         let addr = start(&[proxy(format!("http://{b}/v2/"), Some("/api/"), false)]);
         assert!(get(addr, "/api/users").contains("\r\n\r\n/v2/users host="));
         assert!(get(addr, "/v2/users").ends_with("<p>index</p>"));
+    }
+
+    #[test]
+    fn paths_share_one_backend() {
+        let b = backend();
+        let addr = start(&[Proxy {
+            paths: vec!["/api/".into(), "/jump".into()],
+            ..Proxy::new(format!("http://{b}"))
+        }]);
+        assert!(get(addr, "/api/users").contains("\r\n\r\n/api/users host="));
+        assert!(get(addr, "/jump?q=1").contains("\r\n\r\n/jump?q=1 host="));
+        assert!(get(addr, "/other").ends_with("<p>index</p>"));
+    }
+
+    /// An `http://` entry proxies WebSocket upgrades too.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn http_backend_upgrades_websockets() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let b = std_listener.local_addr().unwrap();
+        let addr = start(&[Proxy {
+            paths: vec!["/api".into(), "/ws".into()],
+            ..Proxy::new(format!("http://{b}"))
+        }]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
+                        assert_eq!(req.uri().path(), "/ws");
+                        Ok(res)
+                    },
+                )
+                .await
+                .unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    if message.is_text() {
+                        ws.send(message).await.unwrap();
+                    }
+                }
+            });
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                .await
+                .unwrap();
+            ws.send(Message::text("hi")).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("hi"));
+        });
     }
 
     #[test]
@@ -271,7 +360,6 @@ mod proxy {
         std_listener.set_nonblocking(true).unwrap();
         let b = std_listener.local_addr().unwrap();
         let mut p = proxy(format!("ws://{b}/ws"), Some("/socket"), false);
-        p.ws = true;
         p.change_origin = change_origin;
         let addr = start(&[p]);
         let expected_origin = expected_origin.replace("BACKEND", &b.to_string());
@@ -338,8 +426,7 @@ mod proxy {
                 .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 4\r\n\r\nnope")
                 .unwrap();
         });
-        let mut p = proxy(format!("ws://{b}/ws"), None, false);
-        p.ws = true;
+        let p = proxy(format!("ws://{b}/ws"), None, false);
         let addr = start(&[p]);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let error = rt
@@ -352,13 +439,46 @@ mod proxy {
         assert_eq!(response.body().as_deref(), Some(&b"nope"[..]));
     }
 
+    /// TLS backends get a TLS handshake: a backend that is not one gives a 502, both for
+    /// HTTP and WebSocket requests.
+    #[test]
+    fn tls_backends_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = listener.local_addr().unwrap();
+        let hellos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hellos.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut first = [0u8; 1];
+                // 0x16: a TLS handshake record.
+                if stream.read_exact(&mut first).is_ok() && first[0] == 0x16 {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let addr = start(&[
+            proxy(format!("https://{b}/api"), None, false),
+            proxy(format!("wss://{b}/ws"), None, false),
+        ]);
+        assert!(get(addr, "/api/x").starts_with("HTTP/1.1 502"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let error = rt
+            .block_on(tokio_tungstenite::connect_async(format!("ws://{addr}/ws")))
+            .unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(response.status(), 502);
+        assert_eq!(hellos.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn websocket_backend_down_is_bad_gateway() {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let b = free.local_addr().unwrap();
         drop(free);
-        let mut p = proxy(format!("ws://{b}/ws"), None, false);
-        p.ws = true;
+        let p = proxy(format!("ws://{b}/ws"), None, false);
         let addr = start(&[p]);
         let out = get(addr, "/ws");
         assert!(out.starts_with("HTTP/1.1 502"), "{out}");
