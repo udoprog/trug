@@ -173,7 +173,11 @@ outputs = ["style/_generated.scss"]
 | --- | --- | --- | --- |
 | `classes` | bool or path | `false` | Generate a Rust constant for each of the app's own CSS classes. `true` writes `src/style.rs`; a path, such as `"src/ui/style.rs"`, writes there. Relative to the app's package directory (the one holding the `Cargo.toml` the `rel="rust"` link names), not the project root. |
 | `prefix` | string | none | Stripped from each constant's name: with `"app-"`, `.app-side-bar` is `SIDE_BAR`. An app class without the prefix is an error. |
-| `exclude` | array of patterns | `[]` | Classes that get no constant, such as `["auth-*"]`; `*` matches any run of characters. |
+| `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
+| `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. |
+| `unprefixed` | array of patterns | `[]` | Words `trug check` should not report as a class written without its prefix: `"button"` beside `.app-button`, when the word is no class. |
+| `sources` | array of paths | `[]` | Rust files or directories, relative to the project root, that `trug check` reads besides the app's own. |
+| `crates` | array of crate names | `[]` | Crates whose library sources `trug check` also reads, such as one that renders the app's markup. Each must be in the app's dependency graph. |
 
 With `classes` on, the build turns the classes in its `scss` and `css`
 stylesheets' selectors into constants in the file, before cargo runs:
@@ -190,7 +194,7 @@ pub const SIDE_BAR: &str = "app-side-bar";
   app's Sass also styles it (`.app-bar .lib-button`) or the crate's feature
   gate leaves the file out. Its constant belongs in the crate. A class the
   crate builds by interpolation (`.#{$p}-button`) is not recognized as the
-  crate's; leave it out with `exclude`.
+  crate's; leave it out with `foreign`.
 - **Names.** `kebab-case` becomes `SCREAMING_SNAKE_CASE`, sorted by name. A
   class that gives no Rust identifier (such as `.sm\:p-4`), or two classes
   with the same name (`.a-b` and `.a_b`), fail the build, naming the class.
@@ -202,6 +206,9 @@ pub const SIDE_BAR: &str = "app-side-bar";
   is stale, for CI. See [Class constants](../sass-from-crates.md#class-constants).
 
 `classes` needs a Rust app: a page without one fails the build.
+
+`trug check` uses the same table: see [trug check](cli.md#trug-check) and
+[Checking classes in CI](../sass-from-crates.md#checking-classes-in-ci).
 
 ## watch
 

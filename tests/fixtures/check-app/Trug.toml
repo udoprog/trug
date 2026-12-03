@@ -1,0 +1,4 @@
+[style]
+classes = true
+prefix = "app-"
+dynamic = ["app-tone-*"]

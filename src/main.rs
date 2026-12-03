@@ -97,6 +97,17 @@ enum Command {
         #[command(flatten)]
         cargo: CargoArgs,
     },
+    /// Check the app's classes against its Rust: compiles the stylesheets as `build` does, without
+    /// cargo or wasm, and fails on dead, unknown or unprefixed classes and stale `[style]` entries.
+    Check {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Write `class<TAB>uses` lines for every app class to this file.
+        #[arg(long, value_name = "FILE")]
+        inventory: Option<PathBuf>,
+        #[command(flatten)]
+        cargo: CargoArgs,
+    },
     /// Remove dist, trug's leftover staging directories and the modules' hidden workspace; optionally
     /// also cargo's target and trug's tool cache.
     Clean {
@@ -255,6 +266,57 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             term.finished(&report, release, start.elapsed(), true);
             // The one line on stdout, for scripts: `dist=$(trug build | tail -n 1)`.
             println!("{}", report.dist.display());
+        }
+        Command::Check {
+            config,
+            inventory,
+            cargo,
+        } => {
+            let (config, root) = load_config(config, None, Some(term))?;
+            let report = trug::check::check(&trug::build::BuildRequest {
+                config,
+                root,
+                query: cargo.into(),
+                release: false,
+                jobs: None,
+                public_url: None,
+                quiet,
+                color: term.options().color,
+                reporter: term.reporter(),
+            })?;
+            if let Some(path) = inventory {
+                trug::write_atomic(&path, &report.inventory())?;
+            }
+            if term.options().verbose {
+                for (class, uses) in &report.uses {
+                    term.status("Uses", &format!("{uses:>4} .{class}"));
+                }
+                for class in report.single_use() {
+                    term.status("Single-use", &format!(".{class}"));
+                }
+            }
+            let findings = report.findings();
+            for finding in &findings {
+                term.error(finding);
+            }
+            if !findings.is_empty() {
+                return Err(format!(
+                    "trug check: {} finding{} in {} classes",
+                    findings.len(),
+                    if findings.len() == 1 { "" } else { "s" },
+                    report.uses.len()
+                )
+                .into());
+            }
+            term.status(
+                "Checked",
+                &format!(
+                    "{} classes against {} Rust files, {} single-use",
+                    report.uses.len(),
+                    report.files.len(),
+                    report.single_use().len()
+                ),
+            );
         }
         Command::Serve {
             config,

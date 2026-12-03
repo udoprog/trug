@@ -5,6 +5,7 @@ trug [OUTPUT FLAGS] <COMMAND>
 
 trug build    [-c FILE] [-d DIR] [--release] [-j N] [--public-url URL] [CARGO FLAGS]
 trug serve    [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [BUILD FLAGS]
+trug check    [-c FILE] [--inventory FILE] [CARGO FLAGS]
 trug clean    [-c FILE] [-d DIR] [--cargo [--manifest-path FILE]] [--tools]
 trug css      ENTRY [-o FILE] [-I DIR]... [--style STYLE] [--embed-source-map] [CARGO FLAGS]
 trug packages [CARGO FLAGS]
@@ -32,7 +33,7 @@ stdout.
 
 ## Cargo flags
 
-`build`, `serve`, `css` and `packages` take the flags the app is built with,
+`build`, `serve`, `check`, `css` and `packages` take the flags the app is built with,
 so the Sass sees the same features as the wasm.
 
 | Flag | Default | Does |
@@ -89,6 +90,27 @@ Plus every `trug build` flag and the [cargo flags](#cargo-flags).
 ```sh
 trug serve --ignore 'src/shaders/**' --address 127.0.0.1 --address ::1
 ```
+
+## trug check
+
+Checks the app's classes against its Rust. It compiles the page's `scss` and
+`css` stylesheets as `trug build` does, with the same `pkg:` crates and
+features, but runs no hooks, cargo, wasm-bindgen or modules, and writes
+nothing but `--inventory`. It exits non-zero on any finding: a class no
+source writes (dead), a prefixed class-like string that names no class
+(unknown), a class's name written without its prefix (unprefixed), a class
+without `[style] prefix`, a `[style]` pattern that matches nothing, or a stale
+`[style] classes` file. See [Checking classes in
+CI](../sass-from-crates.md#checking-classes-in-ci) and
+[`[style]`](trug-toml.md#style).
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `-c`, `--config FILE` | `Trug.toml` | As for `build`. |
+| `--inventory FILE` | none | Write `class<TAB>uses` lines, one per class, sorted. |
+
+Plus the [cargo flags](#cargo-flags). With `-v` it prints each class's use
+count and the classes used once. Findings go to stderr.
 
 ## trug clean
 

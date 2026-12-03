@@ -1,0 +1,8 @@
+@use "pkg:dep-a" as a;
+
+.app-live { color: red; }
+.app-dead { color: blue; }
+.app-button { color: green; }
+.app-tone-warm { color: orange; }
+// dep-a's class, styled here too: not the app's.
+.app-live .a-base { color: black; }

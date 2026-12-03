@@ -140,8 +140,58 @@ trug build --release --locked
 ```
 
 A class with no Rust name (`.sm\:p-4`) or without the prefix fails the build;
-`exclude = ["pattern-*"]` leaves such classes out. All keys are in
+`foreign = ["pattern-*"]` leaves such classes out. All keys are in
 [Trug.toml](reference/trug-toml.md#style).
+
+## Checking classes in CI
+
+Constants catch a renamed class, but not a class nothing uses any more, nor a
+string literal that names a class no stylesheet has. `trug check` compiles the
+stylesheets as `trug build` does, without cargo or wasm, and reads the app's
+Rust for each of its classes:
+
+```sh
+trug check
+```
+
+It fails on:
+
+- **dead**: a class no source writes, as its constant (`style::SIDE_BAR`) or
+  in a string literal;
+- **unknown**: with a `prefix`, a string written as a class that starts with
+  the prefix and names no class (`"app-sidebar"` for `.app-side-bar`);
+- **unprefixed**: a class's name without its prefix written as a class
+  (`"side-bar"`);
+- **prefix**: one of the app's classes without the prefix;
+- **stale**: a `foreign`, `dynamic` or `unprefixed` pattern that matches
+  nothing, or a `src/style.rs` out of date with the stylesheets.
+
+```toml
+[style]
+classes = true
+prefix = "app-"
+dynamic = ["app-tone-*"]   # built at runtime: format!("app-tone-{tone}")
+foreign = ["auth-*"]       # written by a dependency's markup
+unprefixed = ["button"]    # type="button" style words that are no class
+crates = ["app-widgets"]   # read this crate's Rust too
+```
+
+The app's sources are its package's library and binary directories. Comments
+and items under `#[cfg(test)]` do not count. The generated `src/style.rs` does
+not count either. A string counts as written as a class when it is assigned
+to, or passed as, something named for a class (`class=`, `let class`,
+`classes!(..)`, a parameter `class: &str` of the app's own `fn`), so
+`type="button"` is not one. The reading is lexical, not a parse: rename a
+binding to say `class`, or use `unprefixed`, when it guesses wrong.
+
+`trug -v check` prints each class's use count and the classes used once;
+`--inventory FILE` writes `class<TAB>uses` lines. Run it beside
+`trug build --locked` in CI:
+
+```sh
+trug check --locked
+trug build --release --locked
+```
 
 ## Building just the stylesheet
 

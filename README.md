@@ -29,6 +29,8 @@ configuration layout and HTML directive style. What trug provides:
   writes your stylesheets' classes into a committed `src/style.rs` as Rust
   constants, so a renamed class is a compile error rather than an unstyled
   element.
+  `trug check` then fails on classes nothing writes and on strings naming
+  classes no stylesheet has.
 - **Failed builds leave your site intact.** Every build writes into a
   temporary staging directory and replaces `dist` only after every step
   succeeds. While serving, a failed build keeps the last working page up and

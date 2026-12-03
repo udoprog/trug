@@ -28,7 +28,7 @@ impl fmt::Display for Error {
             Error::Name(class) => write!(
                 f,
                 "class .{class} has no Rust constant name: only ASCII letters, digits, `-` and \
-                 `_` are allowed, not starting with a digit; leave it out with [style] exclude"
+                 `_` are allowed, not starting with a digit; leave it out with [style] foreign"
             ),
             Error::Collision(a, b) => {
                 write!(f, "classes .{a} and .{b} have the same Rust constant name")
@@ -36,7 +36,7 @@ impl fmt::Display for Error {
             Error::Unprefixed { class, prefix } => write!(
                 f,
                 "class .{class} does not start with [style] prefix `{prefix}`; rename it or \
-                 leave it out with [style] exclude"
+                 leave it out with [style] foreign"
             ),
         }
     }
@@ -49,8 +49,9 @@ impl std::error::Error for Error {}
 pub struct Naming<'a> {
     /// Stripped from each constant's name; a class without it is an error.
     pub prefix: Option<&'a str>,
-    /// Patterns, `*` matching any run of characters, of classes that get no constant.
-    pub exclude: &'a [String],
+    /// Patterns, `*` matching any run of characters, of classes that get no constant: `[style]
+    /// foreign`.
+    pub foreign: &'a [String],
 }
 
 /// `class` in SCREAMING_SNAKE_CASE: `page-head` is `PAGE_HEAD`.
@@ -77,7 +78,7 @@ pub fn render<'c>(
 ) -> Result<String, Error> {
     let mut consts = BTreeMap::new();
     for class in classes {
-        if naming.exclude.iter().any(|pattern| matches(pattern, class)) {
+        if naming.foreign.iter().any(|pattern| matches(pattern, class)) {
             continue;
         }
         let stem = match naming.prefix {
@@ -112,7 +113,7 @@ pub fn render<'c>(
 }
 
 /// Whether `pattern`, where `*` matches any run of characters, matches all of `text`.
-fn matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn matches(pattern: &str, text: &str) -> bool {
     let mut parts = pattern.split('*');
     let Some(first) = parts.next() else {
         return pattern == text;
@@ -327,7 +328,7 @@ mod tests {
     fn prefix_is_stripped_and_required() {
         let naming = Naming {
             prefix: Some("app-"),
-            exclude: &["auth-*".to_owned()],
+            foreign: &["auth-*".to_owned()],
         };
         let out = render(["app-side-bar", "auth-form"], &naming).unwrap();
         assert!(
@@ -362,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn exclude_patterns() {
+    fn foreign_patterns() {
         assert!(matches("auth-*", "auth-form"));
         assert!(matches("*-form", "auth-form"));
         assert!(matches("a*b*c", "aXbYc"));

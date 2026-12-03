@@ -1,0 +1,229 @@
+use super::*;
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn prefixed() -> Style {
+    Style {
+        prefix: Some("app-".into()),
+        ..Style::default()
+    }
+}
+
+fn file(text: &str) -> Vec<(PathBuf, String)> {
+    vec![(PathBuf::from("src/lib.rs"), text.to_owned())]
+}
+
+#[test]
+fn skips_only_the_items_marked_for_tests() {
+    let source = "#[cfg(test)]\nuse a::B;\nfn f() { \"kept\" }\n\
+                  #[cfg(test)]\nmod tests { fn g() { \"}\" ; \"gone\" } }\n\
+                  const C: &str = \"after\";\n";
+    assert_eq!(literals(&code(source)), ["kept", "after"]);
+}
+
+#[test]
+fn strips_comments_char_literals_and_raw_strings() {
+    let source = "/* a /* nested */ \"no\" */ let q = '\"'; let e = '\\''; \
+                  fn f<'a>(x: &'a str) {} // \"no\"\n\
+                  let r = r#\"raw \"x\" y\"#; let b = b\"bytes\"; let s = \"a\\\"b\\nc\";";
+    let code = code(source);
+    assert_eq!(literals(&code), ["raw", "x", "y", "bytes", "a", "b", "c"]);
+    assert!(identifiers(&code).contains(&"a"), "{code:?}");
+}
+
+#[test]
+fn counts_constants_and_literals() {
+    let classes = set(&["app-side-bar", "app-once", "app-dead", "app-tone-warm"]);
+    let files = file(
+        "fn view() { html! { <nav class={style::SIDE_BAR}><b class=\"app-side-bar app-once\" /></nav> } }\n\
+         // style::DEAD is only named in this comment\n\
+         fn tone(t: &str) -> String { format!(\"app-tone-{t}\") }\n",
+    );
+    let report = analyze(&classes, &files, &prefixed());
+    assert_eq!(report.uses.get("app-side-bar"), Some(&2));
+    assert_eq!(report.single_use(), ["app-once"]);
+    assert_eq!(report.dead, ["app-dead", "app-tone-warm"]);
+    assert!(!report.is_clean());
+    assert_eq!(
+        report.inventory(),
+        "app-dead\t0\napp-once\t1\napp-side-bar\t2\napp-tone-warm\t0\n"
+    );
+
+    let style = Style {
+        dynamic: strings(&["app-tone-*"]),
+        foreign: strings(&["app-dead"]),
+        ..prefixed()
+    };
+    let report = analyze(&classes, &files, &style);
+    assert!(report.is_clean(), "{:?}", report.findings());
+}
+
+#[test]
+fn without_a_prefix_the_constant_is_the_whole_class() {
+    let classes = set(&["main", "side-bar"]);
+    let report = analyze(
+        &classes,
+        &file("const A: &str = style::MAIN;"),
+        &Style::default(),
+    );
+    assert_eq!(report.dead, ["side-bar"]);
+    assert!(report.without_prefix.is_empty() && report.unknown.is_empty());
+}
+
+#[test]
+fn finds_unknown_prefixed_classes() {
+    let classes = set(&["app-live"]);
+    let files = file(
+        "fn view() { html! { <b class=\"app-live app-typo\" title=\"app-title\" /> } }\n\
+         fn tone(t: &str) { let class = \"app-tone-\"; }\n",
+    );
+    let report = analyze(&classes, &files, &prefixed());
+    assert_eq!(
+        report.unknown,
+        BTreeMap::from([("app-typo".to_owned(), vec![PathBuf::from("src/lib.rs")])])
+    );
+    let line = &report.findings()[0];
+    assert!(line.starts_with("unknown: \"app-typo\""), "{line}");
+    // Not without a prefix.
+    let report = analyze(&classes, &files, &Style::default());
+    assert!(report.unknown.is_empty());
+}
+
+#[test]
+fn finds_class_words_written_without_the_prefix() {
+    let classes = set(&["app-live", "app-once", "app-dead", "app-button", "button"]);
+    let files = vec![
+        (
+            PathBuf::from("src/a.rs"),
+            "fn view() { html! { <b class={style::LIVE} /> } } const X: &str = style::ONCE; \
+             const Y: &str = style::DEAD; const Z: &str = style::BUTTON;"
+                .to_owned(),
+        ),
+        (
+            PathBuf::from("src/renamed.rs"),
+            r#"
+fn link(name: &str, class: Option<&'static str>) -> Html {
+    html! { <a class={classes!(class)} title={name}>{ name }</a> }
+}
+fn view(severity: Severity) -> Html {
+    let (class, text) = match severity {
+        Severity::Error => ("live", "app-live-error"),
+        Severity::Warning => ("app-live", "warning"),
+    };
+    html! {
+        <div class={classes!(class)} role="once">
+            { link("once", Some("dead")) }
+            <span kind="dead" class={classes!(if wide { "once" } else { "app-once" }, "button")}>{ text }</span>
+        </div>
+    }
+}
+fn matches(kind: &str) -> bool {
+    kind == "dead" || matches!(kind, "live")
+}
+"#
+            .to_owned(),
+        ),
+    ];
+    let style = prefixed();
+    let report = analyze(&classes, &files, &style);
+    let renamed = vec![PathBuf::from("src/renamed.rs")];
+    // `button` is a class of its own.
+    assert_eq!(
+        report.unprefixed,
+        BTreeMap::from(["dead", "live", "once"].map(|word| (word.to_owned(), renamed.clone())))
+    );
+    assert!(
+        report
+            .findings()
+            .iter()
+            .any(|line| line.starts_with("unprefixed: \"dead\" is written as a class"))
+    );
+    let style = Style {
+        unprefixed: strings(&["dead", "live", "on*"]),
+        ..style
+    };
+    let report = analyze(&classes, &files, &style);
+    assert!(report.unprefixed.is_empty(), "{:?}", report.unprefixed);
+}
+
+#[test]
+fn reads_class_positions_only() {
+    let source = "fn pill(class: &str, label: &str) {}\n\
+                  fn f() {\n\
+                  pill(\"in-call\", \"label\");\n\
+                  let (class, key) = match x { A => (\"in-arm\", \"key\") };\n\
+                  const TONE_CLASSES: &[(&str, &str)] = &[(\"label\", class::A)];\n\
+                  html! { <b class=\"in-attr\" type=\"button\" /> };\n\
+                  }\n";
+    let code = code(source);
+    let mut known = Helpers::new();
+    helpers(&code, &mut known);
+    assert_eq!(bare_words(&code, &known), ["in-call", "in-arm", "in-attr"]);
+}
+
+#[test]
+fn finds_classes_without_the_prefix() {
+    let classes = set(&["app-x", "auth-form", "other"]);
+    let style = Style {
+        foreign: strings(&["auth-*"]),
+        ..prefixed()
+    };
+    let report = analyze(&classes, &file("\"app-x\" \"auth-form\" \"other\""), &style);
+    assert_eq!(report.without_prefix, ["other"]);
+    assert!(report.findings()[0].starts_with("prefix: .other does not start with"));
+}
+
+#[test]
+fn flags_an_allowance_that_matches_nothing() {
+    let classes = set(&["app-tone-warm", "app-button"]);
+    let style = Style {
+        dynamic: strings(&["app-tone-*", "app-gone"]),
+        foreign: strings(&["auth-*"]),
+        unprefixed: strings(&["button", "nothing"]),
+        ..prefixed()
+    };
+    let report = analyze(&classes, &file("style::BUTTON"), &style);
+    assert_eq!(
+        report.stale,
+        [
+            ("dynamic", "app-gone".to_owned()),
+            ("foreign", "auth-*".to_owned()),
+            ("unprefixed", "nothing".to_owned())
+        ]
+    );
+    assert!(report.dead.is_empty());
+}
+
+#[test]
+fn odd_sources_do_not_panic() {
+    let classes = set(&["app-x"]);
+    for text in [
+        "",
+        "\"",
+        "'",
+        "r#\"",
+        "b'",
+        "fn",
+        "fn (",
+        "fn x(",
+        "#[cfg(test)]",
+        "#[cfg(test)] {",
+        "/*",
+        "x = \"a\"",
+        "(\"a\"",
+        "é\"app-x\"é",
+        "'\\u{1F600}' \"app-x\"",
+        "=\"a\"",
+        "class: \"app-x\" ,",
+        "\u{1}\u{2}\u{1}",
+        "fn f(a: [u8; 2], -> x",
+    ] {
+        let _ = analyze(&classes, &file(text), &prefixed());
+    }
+}

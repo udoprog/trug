@@ -67,9 +67,26 @@ pub struct Style {
     pub classes: Option<Classes>,
     /// Stripped from each constant's name; an app class without it is an error.
     pub prefix: Option<String>,
-    /// Patterns (`*` matches any run of characters) of app classes that get no constant.
+    /// Patterns (`*` matches any run of characters) of the app's classes that something else
+    /// writes, such as a dependency's markup: they get no constant, need no prefix, and are
+    /// never dead in `trug check`.
     #[serde(default)]
-    pub exclude: Vec<String>,
+    pub foreign: Vec<String>,
+    /// Patterns of classes the app builds at runtime (`"app-tone-*"`): never dead in
+    /// `trug check`.
+    #[serde(default)]
+    pub dynamic: Vec<String>,
+    /// Patterns of words a class-position literal writes that are no class, though the prefix
+    /// and the word is one (`"button"` beside `.app-button`).
+    #[serde(default)]
+    pub unprefixed: Vec<String>,
+    /// Files or directories, relative to the project root, that `trug check` also reads for
+    /// the classes the app writes.
+    #[serde(default)]
+    pub sources: Vec<PathBuf>,
+    /// Crates whose library sources `trug check` also reads.
+    #[serde(default)]
+    pub crates: Vec<String>,
 }
 
 impl Style {
@@ -873,12 +890,12 @@ root = ".."
             Some(Path::new("src/style.rs"))
         );
         let custom = style(
-            "[style]\nclasses = \"src/ui/style.rs\"\nprefix = \"app-\"\nexclude = [\"auth-*\"]",
+            "[style]\nclasses = \"src/ui/style.rs\"\nprefix = \"app-\"\nforeign = [\"auth-*\"]",
         )
         .unwrap();
         assert_eq!(custom.classes_path(), Some(Path::new("src/ui/style.rs")));
         assert_eq!(custom.prefix.as_deref(), Some("app-"));
-        assert_eq!(custom.exclude, ["auth-*"]);
+        assert_eq!(custom.foreign, ["auth-*"]);
         assert!(style("[style]\nclasses = 1").is_err());
         assert!(style("[style]\nclass = true").is_err());
     }

@@ -1507,7 +1507,7 @@ fn write_classes(
     let style = &request.config.style;
     let naming = crate::classes::Naming {
         prefix: style.prefix.as_deref(),
-        exclude: &style.exclude,
+        foreign: &style.foreign,
     };
     let contents = crate::classes::render(classes, &naming)
         .map_err(|e| Error::Classes(format!("[style] classes: {e}")))?;
@@ -1532,6 +1532,75 @@ fn write_classes(
     // count as changed while cargo ran and rerun it on the next build.
     std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
     Ok(())
+}
+
+/// What `trug check` reads of a page, compiled as a build compiles it: no hooks, cargo or wasm.
+pub(crate) struct Scanned {
+    /// The app's own classes, as [`write_classes`] takes them.
+    pub classes: std::collections::BTreeSet<String>,
+    /// The app's `Cargo.toml`, when the page is a Rust app.
+    pub manifest: Option<PathBuf>,
+    /// The `cargo metadata` the stylesheets were compiled with.
+    pub metadata: Option<Arc<Metadata>>,
+}
+
+/// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
+/// the app's own classes.
+pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
+    let paths = request.config.paths(&request.root);
+    let html =
+        std::fs::read_to_string(&paths.target).map_err(|e| Error::Io(paths.target.clone(), e))?;
+    let directives = html::directives(&html);
+    let public_url = public_url_of(request, html::public_url_base(&html).as_ref());
+    let plan = Plan::new(&directives, &paths)?;
+    let mut query = request.query.clone();
+    query.manifest_path = Some(plan.manifest.clone());
+    query.target = Some(WASM_TARGET.to_owned());
+    let first_scss = plan.styles.iter().find(|style| style.scss);
+    let metadata_query = if plan.rust_app {
+        Some(query.clone())
+    } else if let (Some(_), Some(manifest)) = (first_scss, &request.query.manifest_path) {
+        let mut query = query.clone();
+        query.manifest_path = Some(manifest.clone());
+        Some(query)
+    } else {
+        None
+    };
+    let metadata = match &metadata_query {
+        Some(query) => Some(Arc::new(query.metadata().map_err(Error::Packages)?)),
+        None => None,
+    };
+    let app_id = module_metadata_package(&query, metadata.as_deref())
+        .filter(|_| plan.rust_app)
+        .map(|package| package.id.repr.clone());
+    let packages = match (&metadata, first_scss) {
+        (Some(metadata), Some(style)) => Some(
+            crate::packages::style_packages(metadata)
+                .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?,
+        ),
+        _ => None,
+    };
+    let mut classes = std::collections::BTreeSet::new();
+    let mut inputs = Inputs::new();
+    for style in &plan.styles {
+        let outputs = run_style(
+            style,
+            packages.as_ref(),
+            app_id.as_deref(),
+            &public_url,
+            false,
+            &request.reporter,
+            &mut inputs,
+        )?;
+        if let Value::Classes(found) = &outputs.value {
+            classes.extend(found.iter().cloned());
+        }
+    }
+    Ok(Scanned {
+        classes,
+        manifest: plan.rust_app.then(|| absolute(&plan.manifest)),
+        metadata,
+    })
 }
 
 /// Runs `hook`, returning what it wrote into staging: the files it added or changed.
