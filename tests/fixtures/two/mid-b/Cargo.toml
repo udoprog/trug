@@ -1,0 +1,10 @@
+[package]
+name = "mid-b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+x = { path = "../x2" }
+deep = { path = "../deep" }
+
+[package.metadata.trug]

@@ -126,8 +126,8 @@ trug css style/app.scss -o dist/app.css -I vendor --style compressed -F table
 
 ## trug packages
 
-Lists the crates in the app's dependency graph that ship styles, one per line:
-name, version, style directory and enabled features.
+Lists the crates in the app's dependency graph that ship styles, one per line
+and one line per version: name, version, style directory and enabled features.
 
 ```text
 $ trug packages

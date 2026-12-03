@@ -26,16 +26,17 @@ explicitly.
 - The style directory and the entry must exist, or every app depending on the
   crate fails to build. Keep the directory in the package's `include`.
 - `pkg:` names match with `-` and `_` alike.
-- Two versions of the same crate in one dependency graph that both ship styles
-  are an error, since `pkg:<crate>` would be ambiguous.
+- Two versions of the same crate in one dependency graph can both ship styles.
+  `pkg:<crate>` names the one the importing crate depends on; see
+  [which version](sass.md#which-version).
 
 ### Which crates are found
 
 trug runs `cargo metadata --filter-platform <target>` with the app's cargo
 flags. Starting from the app's package (or every member of a virtual
 workspace), it follows normal dependencies (not dev- or build-dependencies)
-and collects each package with a style opt-in, the app itself included.
-`trug packages` lists them.
+and collects each package with a style opt-in, the app itself included, every
+version of it. `trug packages` lists them.
 
 ## gate
 

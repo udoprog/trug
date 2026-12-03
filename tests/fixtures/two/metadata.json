@@ -1,0 +1,588 @@
+{
+ "packages": [
+  {
+   "name": "app",
+   "version": "0.1.0",
+   "id": "path+file://{two}/app#0.1.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [
+    {
+     "name": "mid-a",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/mid-a"
+    },
+    {
+     "name": "mid-b",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/mid-b"
+    }
+   ],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "app",
+     "src_path": "{two}/app/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/app/Cargo.toml",
+   "metadata": null,
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "deep",
+   "version": "0.1.0",
+   "id": "path+file://{two}/deep#0.1.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [
+    {
+     "name": "w",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/w2"
+    }
+   ],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "deep",
+     "src_path": "{two}/deep/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/deep/Cargo.toml",
+   "metadata": null,
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "mid-a",
+   "version": "0.1.0",
+   "id": "path+file://{two}/mid-a#0.1.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [
+    {
+     "name": "w",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/w1"
+    },
+    {
+     "name": "x",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/x1"
+    }
+   ],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "mid_a",
+     "src_path": "{two}/mid-a/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/mid-a/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "mid-b",
+   "version": "0.1.0",
+   "id": "path+file://{two}/mid-b#0.1.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [
+    {
+     "name": "deep",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/deep"
+    },
+    {
+     "name": "x",
+     "source": null,
+     "req": "*",
+     "kind": null,
+     "rename": null,
+     "optional": false,
+     "uses_default_features": true,
+     "features": [],
+     "target": null,
+     "registry": null,
+     "path": "{two}/x2"
+    }
+   ],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "mid_b",
+     "src_path": "{two}/mid-b/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/mid-b/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "w",
+   "version": "1.0.0",
+   "id": "path+file://{two}/w1#w@1.0.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "w",
+     "src_path": "{two}/w1/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/w1/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "w",
+   "version": "2.0.0",
+   "id": "path+file://{two}/w2#w@2.0.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "w",
+     "src_path": "{two}/w2/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/w2/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "x",
+   "version": "1.0.0",
+   "id": "path+file://{two}/x1#x@1.0.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "x",
+     "src_path": "{two}/x1/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/x1/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  },
+  {
+   "name": "x",
+   "version": "2.0.0",
+   "id": "path+file://{two}/x2#x@2.0.0",
+   "license": null,
+   "license_file": null,
+   "description": null,
+   "source": null,
+   "dependencies": [],
+   "targets": [
+    {
+     "kind": [
+      "lib"
+     ],
+     "crate_types": [
+      "lib"
+     ],
+     "name": "x",
+     "src_path": "{two}/x2/src/lib.rs",
+     "edition": "2024",
+     "doc": true,
+     "doctest": true,
+     "test": true
+    }
+   ],
+   "features": {},
+   "manifest_path": "{two}/x2/Cargo.toml",
+   "metadata": {
+    "trug": {}
+   },
+   "publish": null,
+   "authors": [],
+   "categories": [],
+   "keywords": [],
+   "readme": null,
+   "repository": null,
+   "homepage": null,
+   "documentation": null,
+   "edition": "2024",
+   "links": null,
+   "default_run": null,
+   "rust_version": null
+  }
+ ],
+ "workspace_members": [
+  "path+file://{two}/app#0.1.0"
+ ],
+ "workspace_default_members": [
+  "path+file://{two}/app#0.1.0"
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "id": "path+file://{two}/app#0.1.0",
+    "dependencies": [
+     "path+file://{two}/mid-a#0.1.0",
+     "path+file://{two}/mid-b#0.1.0"
+    ],
+    "deps": [
+     {
+      "name": "mid_a",
+      "pkg": "path+file://{two}/mid-a#0.1.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "mid_b",
+      "pkg": "path+file://{two}/mid-b#0.1.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/deep#0.1.0",
+    "dependencies": [
+     "path+file://{two}/w2#w@2.0.0"
+    ],
+    "deps": [
+     {
+      "name": "w",
+      "pkg": "path+file://{two}/w2#w@2.0.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/mid-a#0.1.0",
+    "dependencies": [
+     "path+file://{two}/w1#w@1.0.0",
+     "path+file://{two}/x1#x@1.0.0"
+    ],
+    "deps": [
+     {
+      "name": "w",
+      "pkg": "path+file://{two}/w1#w@1.0.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "x",
+      "pkg": "path+file://{two}/x1#x@1.0.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/mid-b#0.1.0",
+    "dependencies": [
+     "path+file://{two}/deep#0.1.0",
+     "path+file://{two}/x2#x@2.0.0"
+    ],
+    "deps": [
+     {
+      "name": "deep",
+      "pkg": "path+file://{two}/deep#0.1.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "x",
+      "pkg": "path+file://{two}/x2#x@2.0.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/w1#w@1.0.0",
+    "dependencies": [],
+    "deps": [],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/w2#w@2.0.0",
+    "dependencies": [],
+    "deps": [],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/x1#x@1.0.0",
+    "dependencies": [],
+    "deps": [],
+    "features": []
+   },
+   {
+    "id": "path+file://{two}/x2#x@2.0.0",
+    "dependencies": [],
+    "deps": [],
+    "features": []
+   }
+  ],
+  "root": "path+file://{two}/app#0.1.0"
+ },
+ "target_directory": "{two}/app/target",
+ "build_directory": "{two}/app/target",
+ "version": 1,
+ "workspace_root": "{two}/app",
+ "metadata": null
+}

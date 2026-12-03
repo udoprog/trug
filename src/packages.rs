@@ -16,6 +16,8 @@ const DEFAULT_ENTRY: &str = "_index.scss";
 /// A package whose stylesheets an app can `@use "pkg:<name>"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StylePackage {
+    /// Cargo's package id, unique across versions.
+    pub id: String,
     pub name: String,
     pub version: String,
     /// The package's style directory.
@@ -27,6 +29,173 @@ pub struct StylePackage {
     /// `[package.metadata.trug.gate]`: each gated stylesheet, resolved to its
     /// path, with the feature that owns it.
     pub gate: BTreeMap<PathBuf, String>,
+    /// The packages shipping styles that this one depends on directly, by `pkg:` name, to
+    /// their ids. More than one id under a name (renamed dependencies) is ambiguous.
+    pub deps: BTreeMap<String, Vec<String>>,
+}
+
+/// The packages shipping styles in an app's build, and which one each `pkg:<name>` resolves to.
+///
+/// From a file in package P's style directory, `pkg:<name>` is P itself when P is
+/// `<name>`, else the `<name>` P depends on directly. Anywhere else, or when P does not
+/// depend on `<name>`, it is the `<name>` nearest the app in a breadth-first walk of the
+/// dependency graph, so the app's direct dependency when it has one. Two at the same
+/// distance are ambiguous.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Packages {
+    packages: BTreeMap<String, StylePackage>,
+    /// For each `pkg:` name, how far from the app the nearest packages by that name are, and
+    /// their ids.
+    nearest: BTreeMap<String, (usize, Vec<String>)>,
+}
+
+impl Packages {
+    /// Packages without a dependency graph: each is taken as a direct dependency of the app.
+    pub fn new(packages: impl IntoIterator<Item = StylePackage>) -> Self {
+        let mut out = Self::default();
+        for package in packages {
+            out.insert(package, 1);
+        }
+        out
+    }
+
+    fn insert(&mut self, package: StylePackage, depth: usize) {
+        let entry = self
+            .nearest
+            .entry(package.name.clone())
+            .or_insert_with(|| (depth, Vec::new()));
+        if depth < entry.0 {
+            *entry = (depth, Vec::new());
+        }
+        if depth == entry.0 {
+            entry.1.push(package.id.clone());
+        }
+        self.packages.insert(package.id.clone(), package);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    /// Every package, by name and then version.
+    pub fn iter(&self) -> impl Iterator<Item = &StylePackage> {
+        let mut all: Vec<_> = self.packages.values().collect();
+        all.sort_by(|a, b| {
+            let version = |p: &StylePackage| semver::Version::parse(&p.version).ok();
+            a.name
+                .cmp(&b.name)
+                .then_with(|| version(a).cmp(&version(b)))
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        all.into_iter()
+    }
+
+    /// The `pkg:` names that resolve to something.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.nearest.keys().map(String::as_str)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&StylePackage> {
+        self.packages.get(id)
+    }
+
+    /// The package `name` and `version` name, the first by id if more than one does.
+    pub fn find(&self, name: &str, version: &str) -> Option<&StylePackage> {
+        self.packages
+            .values()
+            .find(|p| p.name == name && p.version == version)
+    }
+
+    /// The package whose style directory holds `path`, the innermost when they nest.
+    pub fn containing(&self, path: &Path) -> Option<&StylePackage> {
+        self.packages
+            .values()
+            .filter(|p| path.starts_with(&p.dir))
+            .max_by_key(|p| p.dir.components().count())
+    }
+
+    /// The package `pkg:<name>` names in a file of package `from` (or the app's, for `None`).
+    pub fn resolve<'a>(
+        &'a self,
+        name: &str,
+        from: Option<&'a StylePackage>,
+    ) -> Result<&'a StylePackage, Unresolved> {
+        let name = normalize(name);
+        if let Some(from) = from {
+            if from.name == name {
+                return Ok(from);
+            }
+            if let Some(ids) = from.deps.get(&name) {
+                return self.one(&name, ids, || {
+                    format!("direct dependencies of {} {}", from.name, from.version)
+                });
+            }
+        }
+        let Some((depth, ids)) = self.nearest.get(&name) else {
+            return Err(Unresolved::Missing(name));
+        };
+        self.one(&name, ids, || {
+            let steps = if *depth == 1 { "step" } else { "steps" };
+            format!("{depth} dependency {steps} from the app")
+        })
+    }
+
+    fn one(
+        &self,
+        name: &str,
+        ids: &[String],
+        place: impl FnOnce() -> String,
+    ) -> Result<&StylePackage, Unresolved> {
+        let found: Vec<_> = ids.iter().filter_map(|id| self.packages.get(id)).collect();
+        match found.as_slice() {
+            [] => Err(Unresolved::Missing(name.to_owned())),
+            [one] => Ok(one),
+            _ => Err(Unresolved::Ambiguous {
+                name: name.to_owned(),
+                versions: found.iter().map(|p| p.version.clone()).collect(),
+                place: place(),
+            }),
+        }
+    }
+}
+
+/// Why a `pkg:<name>` resolves to no package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// No package by that name ships styles.
+    Missing(String),
+    /// More than one version of it is equally near.
+    Ambiguous {
+        name: String,
+        versions: Vec<String>,
+        /// Where they tie, as "direct dependencies of x 1.0.0".
+        place: String,
+    },
+}
+
+impl fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unresolved::Missing(name) => write!(f, "no package named {name} ships styles"),
+            Unresolved::Ambiguous {
+                name,
+                versions,
+                place,
+            } => {
+                let versions = versions
+                    .iter()
+                    .map(|v| format!("{name} {v}"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "pkg:{name} is ambiguous: {versions} ship styles and are both {place}; \
+                     depend on the one you mean directly"
+                )
+            }
+        }
+    }
 }
 
 /// How to ask cargo for the app's dependency graph: the same flags the app is built with.
@@ -54,8 +223,6 @@ pub enum Error {
         package: String,
         path: PathBuf,
     },
-    /// Two packages in the graph that answer to the same `pkg:` name.
-    Duplicate(String),
 }
 
 impl fmt::Display for Error {
@@ -68,10 +235,6 @@ impl fmt::Display for Error {
             Error::Missing { package, path } => {
                 write!(f, "{package}: {} does not exist", path.display())
             }
-            Error::Duplicate(name) => write!(
-                f,
-                "more than one version of {name} ships styles; pkg:{name} would be ambiguous"
-            ),
         }
     }
 }
@@ -113,16 +276,17 @@ impl Query {
         Ok(command.exec()?)
     }
 
-    pub fn packages(&self) -> Result<Vec<StylePackage>, Error> {
+    pub fn packages(&self) -> Result<Packages, Error> {
         style_packages(&self.metadata()?)
     }
 }
 
 /// The opted-in packages the app (the resolve's root, or every workspace member of a
-/// virtual manifest) reaches through normal dependencies, itself included.
-pub fn style_packages(metadata: &Metadata) -> Result<Vec<StylePackage>, Error> {
+/// virtual manifest) reaches through normal dependencies, itself included, with the graph
+/// between them that `pkg:` resolves names by.
+pub fn style_packages(metadata: &Metadata) -> Result<Packages, Error> {
     let Some(resolve) = &metadata.resolve else {
-        return Ok(Vec::new());
+        return Ok(Packages::default());
     };
     let nodes: HashMap<&PackageId, _> = resolve.nodes.iter().map(|node| (&node.id, node)).collect();
     let packages: HashMap<&PackageId, &Package> = metadata
@@ -130,34 +294,61 @@ pub fn style_packages(metadata: &Metadata) -> Result<Vec<StylePackage>, Error> {
         .iter()
         .map(|package| (&package.id, package))
         .collect();
+    fn normal(node: &cargo_metadata::Node) -> Vec<&PackageId> {
+        node.deps
+            .iter()
+            .filter(|dep| {
+                dep.dep_kinds
+                    .iter()
+                    .any(|kind| kind.kind == DependencyKind::Normal)
+            })
+            .map(|dep| &dep.pkg)
+            .collect()
+    }
 
-    let mut queue: VecDeque<&PackageId> = match &resolve.root {
-        Some(root) => VecDeque::from([root]),
-        None => metadata.workspace_members.iter().collect(),
+    let mut queue: VecDeque<(&PackageId, usize)> = match &resolve.root {
+        Some(root) => VecDeque::from([(root, 0)]),
+        None => metadata
+            .workspace_members
+            .iter()
+            .map(|id| (id, 0))
+            .collect(),
     };
-    let mut seen: BTreeSet<&PackageId> = queue.iter().copied().collect();
-    let mut found = BTreeMap::new();
+    let mut seen: BTreeSet<&PackageId> = queue.iter().map(|(id, _)| *id).collect();
+    let mut found = Vec::new();
 
-    while let Some(id) = queue.pop_front() {
+    while let Some((id, depth)) = queue.pop_front() {
         let Some(node) = nodes.get(id) else { continue };
         if let Some(package) = packages.get(id)
             && let Some(style) = style_package(package, &node.features)?
-            && found.insert(style.name.clone(), style).is_some()
         {
-            return Err(Error::Duplicate(package.name.to_string()));
+            found.push((style, depth, normal(node)));
         }
-        for dep in &node.deps {
-            let normal = dep
-                .dep_kinds
-                .iter()
-                .any(|kind| kind.kind == DependencyKind::Normal);
-            if normal && seen.insert(&dep.pkg) {
-                queue.push_back(&dep.pkg);
+        for dep in normal(node) {
+            if seen.insert(dep) {
+                queue.push_back((dep, depth.saturating_add(1)));
             }
         }
     }
 
-    Ok(found.into_values().collect())
+    let names: HashMap<String, String> = found
+        .iter()
+        .map(|(style, ..)| (style.id.clone(), style.name.clone()))
+        .collect();
+    let mut out = Packages::default();
+    for (mut style, depth, deps) in found {
+        for dep in deps {
+            if let Some(name) = names.get(&dep.repr) {
+                style
+                    .deps
+                    .entry(name.clone())
+                    .or_default()
+                    .push(dep.repr.clone());
+            }
+        }
+        out.insert(style, depth);
+    }
+    Ok(out)
 }
 
 fn style_package<F: AsRef<str>>(
@@ -204,6 +395,7 @@ fn style_package<F: AsRef<str>>(
     }
     let gate = gate(package, &name, &dir, table.get("gate"))?;
     Ok(Some(StylePackage {
+        id: package.id.repr.clone(),
         name: normalize(&name),
         version: package.version.to_string(),
         dir,
@@ -213,6 +405,7 @@ fn style_package<F: AsRef<str>>(
             .map(|feature| feature.as_ref().to_owned())
             .collect(),
         gate,
+        deps: BTreeMap::new(),
     }))
 }
 
@@ -268,4 +461,140 @@ fn gate(
 /// crates.io treats `-` and `_` alike, so `pkg:` does too.
 pub fn normalize(name: &str) -> String {
     name.replace('_', "-")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{Packages, StylePackage, Unresolved, style_packages};
+
+    fn two() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two")
+    }
+
+    /// `tests/fixtures/two/metadata.json`, `cargo metadata` of `two/app`:
+    ///
+    /// ```text
+    /// app ─┬─ mid-a ─┬─ x 1.0.0
+    ///      │         └─ w 1.0.0
+    ///      └─ mid-b ─┬─ x 2.0.0
+    ///                └─ deep ── w 2.0.0
+    /// ```
+    ///
+    /// Every package but `app` and `deep` ships styles.
+    fn packages() -> Packages {
+        let dir = serde_json::to_string(&two().to_string_lossy()).unwrap();
+        let dir = dir.trim_matches('"');
+        let json = std::fs::read_to_string(two().join("metadata.json")).unwrap();
+        let metadata = serde_json::from_str(&json.replace("{two}", dir)).unwrap();
+        style_packages(&metadata).unwrap()
+    }
+
+    fn by<'a>(packages: &'a Packages, name: &str, version: &str) -> &'a StylePackage {
+        packages.find(name, version).unwrap()
+    }
+
+    fn version(found: Result<&StylePackage, Unresolved>) -> String {
+        let found = found.unwrap();
+        format!("{} {}", found.name, found.version)
+    }
+
+    #[test]
+    fn lists_every_version() {
+        let packages = packages();
+        let all: Vec<_> = packages
+            .iter()
+            .map(|p| format!("{} {}", p.name, p.version))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                "mid-a 0.1.0",
+                "mid-b 0.1.0",
+                "w 1.0.0",
+                "w 2.0.0",
+                "x 1.0.0",
+                "x 2.0.0"
+            ]
+        );
+        let mid_a = by(&packages, "mid-a", "0.1.0");
+        assert_eq!(mid_a.deps.keys().collect::<Vec<_>>(), ["w", "x"]);
+        // deep ships no styles, so mid-b's only style dependency is x.
+        let mid_b = by(&packages, "mid-b", "0.1.0");
+        assert_eq!(mid_b.deps.keys().collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn from_a_package_its_direct_dependency() {
+        let packages = packages();
+        let mid_a = by(&packages, "mid-a", "0.1.0");
+        let mid_b = by(&packages, "mid-b", "0.1.0");
+        assert_eq!(version(packages.resolve("x", Some(mid_a))), "x 1.0.0");
+        assert_eq!(version(packages.resolve("x", Some(mid_b))), "x 2.0.0");
+        assert_eq!(version(packages.resolve("w", Some(mid_a))), "w 1.0.0");
+    }
+
+    #[test]
+    fn a_package_names_itself() {
+        let packages = packages();
+        let x2 = by(&packages, "x", "2.0.0");
+        assert_eq!(version(packages.resolve("x", Some(x2))), "x 2.0.0");
+    }
+
+    #[test]
+    fn otherwise_the_nearest() {
+        let packages = packages();
+        // w 1.0.0 is two steps from app, w 2.0.0 three.
+        assert_eq!(version(packages.resolve("w", None)), "w 1.0.0");
+        // mid-b reaches w only through deep, which ships no styles.
+        let mid_b = by(&packages, "mid-b", "0.1.0");
+        assert_eq!(version(packages.resolve("w", Some(mid_b))), "w 1.0.0");
+        assert_eq!(version(packages.resolve("mid_a", None)), "mid-a 0.1.0");
+    }
+
+    #[test]
+    fn a_tie_names_both_versions() {
+        let packages = packages();
+        let error = packages.resolve("x", None).unwrap_err();
+        assert_eq!(
+            error,
+            Unresolved::Ambiguous {
+                name: "x".into(),
+                versions: vec!["1.0.0".into(), "2.0.0".into()],
+                place: "2 dependency steps from the app".into(),
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("x 1.0.0 and x 2.0.0"), "{message}");
+        // From a package that depends on neither, the tie stands.
+        let w1 = by(&packages, "w", "1.0.0");
+        assert!(packages.resolve("x", Some(w1)).is_err());
+    }
+
+    #[test]
+    fn missing() {
+        let packages = packages();
+        assert_eq!(
+            packages.resolve("nope", None).unwrap_err(),
+            Unresolved::Missing("nope".into())
+        );
+    }
+
+    #[test]
+    fn containing_file() {
+        let packages = packages();
+        let file = two().join("x2/style/_index.scss");
+        let found = packages.containing(&file).unwrap();
+        assert_eq!(
+            (found.name.as_str(), found.version.as_str()),
+            ("x", "2.0.0")
+        );
+        assert!(
+            packages
+                .containing(&two().join("app/style/app.scss"))
+                .is_none()
+        );
+    }
 }

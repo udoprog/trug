@@ -1,7 +1,7 @@
 mod common;
 
 use common::{fixture, query};
-use trug::packages::{Error, normalize};
+use trug::packages::{Unresolved, normalize};
 
 #[test]
 fn opted_in_packages_only() {
@@ -30,12 +30,13 @@ fn virtual_manifest_walks_members() {
 }
 
 #[test]
-fn two_versions_are_an_error() {
-    let error = query("dup").packages().unwrap_err();
-    assert!(
-        matches!(&error, Error::Duplicate(name) if name == "dep-a"),
-        "{error}"
-    );
+fn two_versions_are_both_found() {
+    let packages = query("dup").packages().unwrap();
+    let versions: Vec<_> = packages.iter().map(|p| p.version.as_str()).collect();
+    assert_eq!(versions, ["1.0.0", "2.0.0"]);
+    // The app depends on both directly, so `pkg:dep-a` from its files is a tie.
+    let error = packages.resolve("dep-a", None).unwrap_err();
+    assert!(matches!(error, Unresolved::Ambiguous { .. }), "{error}");
 }
 
 #[test]
@@ -48,8 +49,8 @@ fn names_normalise() {
 fn features_follow_the_app_flags() {
     let features = |q: trug::Query| {
         let packages = q.packages().unwrap();
-        let a = packages.into_iter().find(|p| p.name == "dep-a").unwrap();
-        a.features.into_iter().collect::<Vec<_>>()
+        let a = packages.iter().find(|p| p.name == "dep-a").unwrap();
+        a.features.iter().cloned().collect::<Vec<_>>()
     };
     assert_eq!(features(query("app")), ["base"]);
 

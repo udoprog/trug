@@ -1,0 +1,2 @@
+@use "pkg:x/features" as f;
+.x { version: f.$version; }

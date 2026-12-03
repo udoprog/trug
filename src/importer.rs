@@ -1,7 +1,7 @@
 //! A sasso importer that adds `pkg:<crate>` URLs to the file system's.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use sasso::{
 };
 
 use crate::inputs::Inputs;
-use crate::packages::{StylePackage, normalize};
+use crate::packages::{Packages, StylePackage, Unresolved};
 
 const SCHEME: &str = "pkg:";
 const FEATURES: &str = "features";
@@ -24,6 +24,9 @@ const FEATURES: &str = "features";
 ///   resolved as Sass resolves files (partials, index files);
 /// - anything else: relative to the containing file, then the load paths.
 ///
+/// `<crate>` names the package [`Packages::resolve`] picks for the containing file: from
+/// inside a package, the version it depends on.
+///
 /// Package files are keyed by their path, so a file reached both as
 /// `pkg:<crate>/x` and relatively from inside the package loads once. A file
 /// gated on a feature this build leaves off loads as an empty stylesheet,
@@ -32,27 +35,23 @@ const FEATURES: &str = "features";
 /// It records what it read and the directories it resolved URLs in; see
 /// [`PackageImporter::inputs`].
 pub struct PackageImporter {
-    packages: BTreeMap<String, StylePackage>,
+    packages: Packages,
     gated_off: HashSet<String>,
     load_paths: Vec<PathBuf>,
     fs: FsImporter,
     inputs: RefCell<Inputs>,
     /// Whether there is a Cargo project; without one a `pkg:` URL is an error saying so.
     cargo: bool,
-    /// The app's package, whose stylesheets are not a library's.
+    /// The app's package id, whose stylesheets are not a library's.
     app: Option<String>,
     /// The classes the libraries' stylesheets loaded so far spell out.
     library_classes: RefCell<BTreeSet<String>>,
 }
 
 impl PackageImporter {
-    pub fn new(packages: impl IntoIterator<Item = StylePackage>, load_paths: Vec<PathBuf>) -> Self {
-        let packages: BTreeMap<_, _> = packages
-            .into_iter()
-            .map(|package| (package.name.clone(), package))
-            .collect();
+    pub fn new(packages: Packages, load_paths: Vec<PathBuf>) -> Self {
         let gated_off = packages
-            .values()
+            .iter()
             .flat_map(|package| {
                 package
                     .gate
@@ -73,10 +72,11 @@ impl PackageImporter {
         }
     }
 
-    /// Counts the stylesheets of package `app` as the app's own in
-    /// [`PackageImporter::library_classes`].
+    /// Counts the stylesheets of the package with id `app` as the app's own in
+    /// [`PackageImporter::library_classes`]. By id, so another version of the app's crate
+    /// in the graph still counts as a library.
     pub fn with_app(mut self, app: Option<&str>) -> Self {
-        self.app = app.map(normalize);
+        self.app = app.map(str::to_owned);
         self
     }
 
@@ -88,16 +88,16 @@ impl PackageImporter {
 
     /// Whether `path` is in a style directory of a package other than the app.
     fn in_library(&self, path: &Path) -> bool {
-        self.packages.values().any(|package| {
-            Some(&package.name) != self.app.as_ref() && path.starts_with(&package.dir)
-        })
+        self.packages
+            .iter()
+            .any(|package| Some(&package.id) != self.app.as_ref() && path.starts_with(&package.dir))
     }
 
     /// An importer for a page without a Cargo project: plain files only.
     pub fn without_cargo(load_paths: Vec<PathBuf>) -> Self {
         Self {
             cargo: false,
-            ..Self::new([], load_paths)
+            ..Self::new(Packages::default(), load_paths)
         }
     }
 
@@ -147,7 +147,12 @@ impl PackageImporter {
         Ok(found)
     }
 
-    fn package(&self, name: &str) -> Result<&StylePackage, ImporterError> {
+    /// The package `pkg:<name>` names in the file at `containing`.
+    fn package(
+        &self,
+        name: &str,
+        containing: Option<&CanonicalUrl>,
+    ) -> Result<&StylePackage, ImporterError> {
         if !self.cargo {
             return Err(ImporterError {
                 message: format!(
@@ -155,19 +160,27 @@ impl PackageImporter {
                 ),
             });
         }
-        self.packages.get(&normalize(name)).ok_or_else(|| {
-            let known = self.packages.keys().cloned().collect::<Vec<_>>();
-            ImporterError {
-                message: if known.is_empty() {
-                    format!("no package named {name} ships styles (none in this build does)")
-                } else {
-                    format!(
-                        "no package named {name} ships styles; these do: {}",
-                        known.join(", ")
-                    )
+        let from = containing.and_then(|url| self.packages.containing(Path::new(url.as_str())));
+        self.packages
+            .resolve(name, from)
+            .map_err(|error| ImporterError {
+                message: match error {
+                    Unresolved::Missing(_) => {
+                        let known = self.packages.names().collect::<Vec<_>>();
+                        if known.is_empty() {
+                            format!(
+                                "no package named {name} ships styles (none in this build does)"
+                            )
+                        } else {
+                            format!(
+                                "no package named {name} ships styles; these do: {}",
+                                known.join(", ")
+                            )
+                        }
+                    }
+                    error @ Unresolved::Ambiguous { .. } => error.to_string(),
                 },
-            }
-        })
+            })
     }
 
     fn in_package(
@@ -196,12 +209,12 @@ impl Importer for PackageImporter {
             Some((name, path)) => (name, Some(path)),
             None => (rest, None),
         };
-        let package = self.package(name)?;
+        let package = self.package(name, ctx.containing_url)?;
         match path {
             None => self.in_package(&package.entry, ctx),
             Some(FEATURES) => Ok(Some(CanonicalUrl::new(format!(
-                "{SCHEME}{}/{FEATURES}",
-                package.name
+                "{SCHEME}{}@{}/{FEATURES}",
+                package.name, package.version
             )))),
             Some(path) if path.starts_with('/') || path.split('/').any(|part| part == "..") => {
                 Err(ImporterError {
@@ -250,8 +263,14 @@ impl Importer for PackageImporter {
         let Some((name, FEATURES)) = rest.split_once('/') else {
             return Ok(None);
         };
+        let Some(package) = name
+            .split_once('@')
+            .and_then(|(name, version)| self.packages.find(name, version))
+        else {
+            return Ok(None);
+        };
         Ok(Some(ImporterResult {
-            contents: features_module(self.package(name)?),
+            contents: features_module(package),
             syntax: Syntax::Scss,
             source_map_url: None,
         }))

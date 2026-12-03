@@ -188,7 +188,7 @@ use base64::Engine as _;
 
 pub use importer::PackageImporter;
 pub use inputs::Inputs;
-pub use packages::{Query, StylePackage};
+pub use packages::{Packages, Query, StylePackage};
 pub use report::{Event, Reporter};
 pub use sasso::OutputStyle;
 
@@ -265,7 +265,7 @@ pub fn build_css(request: &CssRequest) -> Result<String, Error> {
 /// `@debug` output go to `reporter`.
 pub fn compile(
     entry: &Path,
-    packages: Vec<StylePackage>,
+    packages: Packages,
     load_paths: Vec<PathBuf>,
     style: OutputStyle,
     source_map: bool,
@@ -288,7 +288,7 @@ pub fn compile(
 /// `packages` is `None` without a Cargo project, where `pkg:` URLs fail.
 pub fn compile_with_inputs(
     entry: &Path,
-    packages: Option<Vec<StylePackage>>,
+    packages: Option<Packages>,
     load_paths: Vec<PathBuf>,
     style: OutputStyle,
     source_map: bool,

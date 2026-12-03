@@ -23,6 +23,8 @@ file system it resolves `pkg:` URLs to the crates that
 
 - `<crate>` matches with `-` and `_` alike. A crate that ships no styles (or
   is not in the build) is an error that lists the crates that do.
+- When more than one version of `<crate>` ships styles, the
+  [containing file decides](#which-version) which one it names.
 - The bare `pkg:<crate>` form needs an explicit namespace in sasso: `as w` or
   `as *`.
 - `<path>` resolves as Sass resolves files: partials (`_buttons.scss`), the
@@ -36,10 +38,35 @@ file system it resolves `pkg:` URLs to the crates that
 - A [gated](crate-metadata.md#gate) stylesheet whose feature is off loads as an
   empty stylesheet, by any route.
 
+## Which version
+
+A dependency graph can hold two versions of a crate that ships styles, for
+example an app on `widgets` 0.4 using a crate that is still on `widgets` 0.3.
+`pkg:widgets` then names the version the file that writes it depends on:
+
+1. In a stylesheet inside crate P's style directory, `pkg:<P>` is P itself,
+   and `pkg:<crate>` is the `<crate>` P depends on directly.
+2. Anywhere else (the app's own stylesheets, load paths), or when P does not
+   depend on `<crate>` directly, it is the `<crate>` nearest the app in a
+   breadth-first walk of normal dependencies. A crate the app depends on
+   directly is always the nearest.
+3. Two versions at the same distance are an error naming both. Depend on the
+   one you mean directly to settle it.
+
+```text
+app ─┬─ widgets 0.4 ─────────────── pkg:widgets in app.scss is 0.4
+     └─ charts ── widgets 0.3 ───── pkg:widgets in charts' Sass is 0.3
+```
+
+Each version has its own [features module](#the-features-module) and
+[gating](crate-metadata.md#gate), from the features enabled on that version.
+`trug packages` lists every version.
+
 ## The features module
 
-`pkg:<crate>/features` is generated for every crate that ships styles. It
-describes the crate as this build resolved it.
+`pkg:<crate>/features` is generated for every crate that ships styles, one per
+version. It describes the version `pkg:<crate>` names in the same file, as this
+build resolved it.
 
 | Member | Type | Value |
 | --- | --- | --- |

@@ -1,0 +1,4 @@
+@use "pkg:x" as x;
+@use "pkg:w" as w;
+@use "pkg:x/features" as f;
+.mid-b { x: f.$version; }

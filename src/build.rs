@@ -18,7 +18,7 @@ use crate::dist::Staging;
 use crate::hooks::Declared;
 use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
-use crate::packages::{Query, StylePackage};
+use crate::packages::{Packages, Query};
 use crate::report::{Event, Reporter, command_line};
 use crate::stage::{Blob, Outputs, Value, stage};
 use crate::stamp::{Hash, Key, Seen, Slot, Walk};
@@ -575,9 +575,9 @@ impl Pipeline {
             None => None,
         };
         let metadata_hash = metadata.as_ref().map_or([0; 32], |(_, hash)| *hash);
-        let app_package = module_package(&query, metadata.as_ref().map(|(m, _)| &**m))
+        let app_package = module_metadata_package(&query, metadata.as_ref().map(|(m, _)| &**m))
             .filter(|_| plan.rust_app)
-            .map(|package| package.name);
+            .map(|package| package.id.repr.clone());
 
         records.styles.resize_with(plan.styles.len(), Slot::default);
         let mut styles: Vec<_> = plan
@@ -622,7 +622,7 @@ impl Pipeline {
                             }
                             run_style(
                                 style,
-                                packages.as_ref().and_then(Option::as_deref),
+                                packages.as_ref().and_then(Option::as_ref),
                                 app_package.as_deref(),
                                 &public_url,
                                 !request.release,
@@ -1051,21 +1051,26 @@ fn run_modules(
     crate::modules::step::run(&request.config.modules, &step, staging).map_err(Error::Modules)
 }
 
+/// The app's package: the one at the query's manifest, else the root package.
+fn module_metadata_package<'a>(
+    query: &Query,
+    metadata: Option<&'a Metadata>,
+) -> Option<&'a cargo_metadata::Package> {
+    let m = metadata?;
+    let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
+    m.packages
+        .iter()
+        .find(|p| p.manifest_path.as_std_path() == manifest)
+        .or_else(|| m.root_package())
+}
+
 /// The app's package, as module input.
 fn module_package(query: &Query, metadata: Option<&Metadata>) -> Option<crate::module::Package> {
-    metadata
-        .and_then(|m| {
-            let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
-            m.packages
-                .iter()
-                .find(|p| p.manifest_path.as_std_path() == manifest)
-                .or_else(|| m.root_package())
-        })
-        .map(|p| crate::module::Package {
-            name: p.name.to_string(),
-            version: p.version.to_string(),
-            repository: p.repository.clone(),
-        })
+    module_metadata_package(query, metadata).map(|p| crate::module::Package {
+        name: p.name.to_string(),
+        version: p.version.to_string(),
+        repository: p.repository.clone(),
+    })
 }
 
 /// The public URL a build of `request` would use, without building: `--public-url`, else the
@@ -1402,7 +1407,7 @@ impl Plan {
 #[cfg(test)]
 fn run_styles(
     styles: &[Style],
-    packages: Option<&[StylePackage]>,
+    packages: Option<&Packages>,
     public_url: &str,
     source_map: bool,
     reporter: &Reporter,
@@ -1423,7 +1428,7 @@ fn run_styles(
 /// Cargo project), `pkg:` URLs fail.
 fn run_style(
     style: &Style,
-    packages: Option<&[StylePackage]>,
+    packages: Option<&Packages>,
     app: Option<&str>,
     public_url: &str,
     source_map: bool,
@@ -1433,7 +1438,7 @@ fn run_style(
     {
         let (contents, classes) = if style.scss {
             let importer = match packages {
-                Some(packages) => crate::PackageImporter::new(packages.to_vec(), Vec::new()),
+                Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
                 None => crate::PackageImporter::without_cargo(Vec::new()),
             }
             .with_app(app);
@@ -2162,6 +2167,8 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::StylePackage;
+
     #[test]
     fn cargo_errors_carry_plain_diagnostics_for_pages_only() {
         let error = Error::Cargo {
@@ -2512,14 +2519,18 @@ mod tests {
         assert_eq!(plan.styles.len(), 2);
         // Given packages, not ones found by `cargo metadata`: dep-a with `extra` enabled.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
-        let packages = [StylePackage {
+        let package = crate::StylePackage {
+            id: "dep-a".into(),
             name: "dep-a".into(),
             version: "1.0.0".into(),
             entry: dir.join("_index.scss"),
             dir,
             features: ["extra".to_owned()].into(),
             gate: Default::default(),
-        }];
+            deps: Default::default(),
+        };
+        let dir = package.dir.clone();
+        let packages = crate::Packages::new([package]);
         let mut inputs = Inputs::new();
         let outputs = run_styles(
             &plan.styles,
@@ -2539,7 +2550,6 @@ mod tests {
         let (_, links) = staged(&steps, &staging);
         // The entry, which the compiler reads itself, every file loaded, and the directories
         // the URLs were resolved in.
-        let dir = &packages[0].dir;
         let read = [
             root.join("main.scss"),
             root.join("plain.css"),
@@ -2586,15 +2596,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    const DEP_A: &str = "path+file:///dep-a#1.0.0";
+
     fn dep_a(features: &[&str]) -> StylePackage {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
         StylePackage {
+            id: DEP_A.into(),
             name: "dep-a".into(),
             version: "1.0.0".into(),
             entry: dir.join("_index.scss"),
             gate: [(dir.join("_gated.scss"), "extra".to_owned())].into(),
             dir,
             features: features.iter().map(|f| (*f).to_owned()).collect(),
+            deps: Default::default(),
         }
     }
 
@@ -2625,9 +2639,10 @@ mod tests {
             path: root.join("main.scss"),
         };
         let run = |packages: &[StylePackage], app: Option<&str>| {
+            let packages = crate::Packages::new(packages.iter().cloned());
             let outputs = run_style(
                 &style,
-                Some(packages),
+                Some(&packages),
                 app,
                 "/",
                 false,
@@ -2642,8 +2657,13 @@ mod tests {
             run(&[dep_a(&[])], None),
             ["app-bar", "app-ext", "app-mod", "app-x"]
         );
+        // Another version of dep-a as the app leaves this one a library.
+        assert_eq!(
+            run(&[dep_a(&[])], Some("path+file:///dep-a#2.0.0")),
+            ["app-bar", "app-ext", "app-mod", "app-x"]
+        );
         // The app's own package's stylesheets are the app's.
-        let all = run(&[dep_a(&[])], Some("dep_a"));
+        let all = run(&[dep_a(&[])], Some(DEP_A));
         assert!(all.contains(&"a-base".to_owned()), "{all:?}");
         assert!(all.contains(&"helper".to_owned()), "{all:?}");
 

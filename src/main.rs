@@ -458,8 +458,8 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             print_outdated(&rows, term);
         }
         Command::Packages { cargo } => {
-            for package in Query::from(cargo).packages()? {
-                let features = package.features.into_iter().collect::<Vec<_>>();
+            for package in Query::from(cargo).packages()?.iter() {
+                let features = package.features.iter().cloned().collect::<Vec<_>>();
                 println!(
                     "{} {} {} [{}]",
                     package.name,

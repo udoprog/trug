@@ -1,0 +1,4 @@
+@use "pkg:mid-a" as a;
+@use "pkg:mid-b" as b;
+@use "pkg:w/features" as w;
+.app { w: w.$version; }
