@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -91,13 +91,16 @@ pub struct Site {
     inner: Arc<Inner>,
 }
 
+/// Cloned only by the `with_*` builders when the site is already shared; the clone keeps the
+/// same dist, error and reload channel.
+#[derive(Clone)]
 struct Inner {
-    dist: RwLock<PathBuf>,
+    dist: Arc<RwLock<PathBuf>>,
     headers: HeaderMap,
     proxies: Vec<Proxy>,
     reload: Option<broadcast::Sender<Message>>,
     /// The failed build pages are told about when they connect, until the next good one.
-    error: RwLock<Option<Arc<str>>>,
+    error: Arc<RwLock<Option<Arc<str>>>>,
     public_prefix: Option<String>,
     reporter: Reporter,
 }
@@ -114,61 +117,58 @@ impl Site {
         }
         Ok(Self {
             inner: Arc::new(Inner {
-                dist: RwLock::new(dist),
+                dist: Arc::new(RwLock::new(dist)),
                 headers: map,
                 proxies: Vec::new(),
                 reload: None,
-                error: RwLock::new(None),
+                error: Arc::new(RwLock::new(None)),
                 public_prefix: None,
                 reporter: Reporter::default(),
             }),
         })
     }
 
-    /// Must be called before the site is cloned.
+    /// Forwards requests under each proxy's mount. Clones made before this call do not see it.
     pub fn with_proxies(mut self, proxies: &[config::Proxy]) -> Result<Self, Error> {
         let proxies = proxies
             .iter()
             .map(Proxy::new)
             .collect::<Result<_, _>>()
             .map_err(Error::Proxy)?;
-        Arc::get_mut(&mut self.inner)
-            .expect("site not yet shared")
-            .proxies = proxies;
+        Arc::make_mut(&mut self.inner).proxies = proxies;
         Ok(self)
     }
 
     /// Serves files requested under the build's public URL path (`/app/`) from
-    /// the dist root. Must be called before the site is cloned.
+    /// the dist root. Clones made before this call do not see it.
     pub fn with_public_url(mut self, public_url: &str) -> Self {
         let path = public_url.strip_prefix('/').map(|_| public_url);
-        Arc::get_mut(&mut self.inner)
-            .expect("site not yet shared")
-            .public_prefix = path.filter(|p| *p != "/").map(str::to_owned);
+        Arc::make_mut(&mut self.inner).public_prefix =
+            path.filter(|p| *p != "/").map(str::to_owned);
         self
     }
 
     /// Serves `RELOAD_PATH` and injects the reload script into index pages.
-    /// Must be called before the site is cloned.
+    /// Clones made before this call do not see it.
     pub fn with_reload(mut self) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("site not yet shared")
-            .reload = Some(broadcast::channel(16).0);
+        Arc::make_mut(&mut self.inner).reload = Some(broadcast::channel(16).0);
         self
     }
 
-    /// Where proxy errors go; silent by default. Must be called before the site is cloned.
+    /// Where proxy errors go; silent by default. Clones made before this call do not see it.
     pub fn with_reporter(mut self, reporter: Reporter) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("site not yet shared")
-            .reporter = reporter;
+        Arc::make_mut(&mut self.inner).reporter = reporter;
         self
     }
 
     /// Tells connected pages to reload, which clears an error overlay; call after a successful
     /// swap. Returns how many pages were told.
     pub fn notify_reload(&self) -> usize {
-        *self.inner.error.write().unwrap() = None;
+        *self
+            .inner
+            .error
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.send(Message::Reload)
     }
 
@@ -176,7 +176,11 @@ impl Site {
     /// [`Site::notify_reload`]. Returns how many pages were told.
     pub fn notify_error(&self, error: &str) -> usize {
         let error: Arc<str> = error.into();
-        *self.inner.error.write().unwrap() = Some(error.clone());
+        *self
+            .inner
+            .error
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error.clone());
         self.send(Message::Error(error))
     }
 
@@ -189,7 +193,11 @@ impl Site {
     }
 
     pub fn set_dist(&self, dist: PathBuf) {
-        *self.inner.dist.write().unwrap() = dist;
+        *self
+            .inner
+            .dist
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = dist;
     }
 
     pub fn router(&self) -> Router {
@@ -263,17 +271,15 @@ fn content_type(path: &Path) -> &'static str {
 }
 
 fn relative(uri_path: &str) -> Option<PathBuf> {
-    let bytes = uri_path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+    let mut decoded = Vec::with_capacity(uri_path.len());
+    let mut bytes = uri_path.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            let hex = std::str::from_utf8(&hex).ok()?;
             decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
         } else {
-            decoded.push(bytes[i]);
-            i += 1;
+            decoded.push(b);
         }
     }
     let decoded = String::from_utf8(decoded).ok()?;
@@ -335,10 +341,11 @@ fn inject_script(html: Vec<u8>) -> Vec<u8> {
         .windows(7)
         .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))
         .unwrap_or(html.len());
-    let mut out = Vec::with_capacity(html.len() + script.len());
-    out.extend_from_slice(&html[..at]);
+    let (before, after) = html.split_at_checked(at).unwrap_or((&html, &[]));
+    let mut out = Vec::with_capacity(html.len().saturating_add(script.len()));
+    out.extend_from_slice(before);
     out.extend_from_slice(script);
-    out.extend_from_slice(&html[at..]);
+    out.extend_from_slice(after);
     out
 }
 
@@ -347,7 +354,12 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     if path == RELOAD_PATH || path.starts_with("/_trug/") {
         return match (&site.inner.reload, path == RELOAD_PATH) {
             (Some(tx), true) => {
-                let error = site.inner.error.read().unwrap().clone();
+                let error = site
+                    .inner
+                    .error
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 let mut response = response(StatusCode::OK, &site, reload_events(tx, error));
                 let headers = response.headers_mut();
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -373,7 +385,13 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     let uri_path = request.uri().path();
     let uri_path = match &site.inner.public_prefix {
         Some(prefix) => match uri_path.strip_prefix(prefix.as_str()) {
-            Some(rest) => &uri_path[uri_path.len() - rest.len() - 1..],
+            // Keep the prefix's trailing `/` so the rest is still absolute.
+            Some(rest) => uri_path
+                .len()
+                .checked_sub(rest.len())
+                .and_then(|at| at.checked_sub(1))
+                .and_then(|at| uri_path.get(at..))
+                .unwrap_or(uri_path),
             None if uri_path == prefix.trim_end_matches('/') => "/",
             None => uri_path,
         },
@@ -382,7 +400,12 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     let Some(rel) = relative(uri_path) else {
         return response(StatusCode::BAD_REQUEST, &site, Body::empty());
     };
-    let dist = site.inner.dist.read().unwrap().clone();
+    let dist = site
+        .inner
+        .dist
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let mut path = dist.join(&rel);
     if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
         path.push("index.html");
@@ -393,7 +416,12 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
         found = read_file(&index).await.map(|data| (index, data));
     }
     let Some((path, data)) = found else {
-        let failed = site.inner.error.read().unwrap().is_some();
+        let failed = site
+            .inner
+            .error
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
         if site.inner.reload.is_some() && failed && rel.extension().is_none() {
             // The first build failed: a page that shows its error and reloads once one works.
             let mut response = response(

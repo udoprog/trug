@@ -46,6 +46,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[derive(Clone)]
 pub struct Proxy {
     mount: String,
     ws: bool,
