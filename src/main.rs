@@ -144,6 +144,11 @@ enum ModulesCommand {
         #[arg(long)]
         offline: bool,
     },
+    /// List the crates.io modules whose locked version is behind the newest release.
+    Outdated {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// The flags the app is built with, so features resolve the same way.
@@ -446,6 +451,13 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             workspace.update(&config.modules, package.as_deref(), &query)?;
             term.status("Updated", &shown_path(&root, &workspace.lock_path()));
         }
+        Command::Modules {
+            command: ModulesCommand::Outdated { config },
+        } => {
+            let (config, root) = load_config(config, None, Some(term))?;
+            let rows = trug::modules::outdated::outdated(&root, &config.modules)?;
+            print_outdated(&rows, term);
+        }
         Command::Packages { cargo } => {
             for package in Query::from(cargo).packages()? {
                 let features = package.features.into_iter().collect::<Vec<_>>();
@@ -460,6 +472,62 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
         }
     }
     Ok(())
+}
+
+/// Prints `trug modules outdated`'s table to stdout and what to do about it to `term`.
+fn print_outdated(rows: &[trug::modules::outdated::Outdated], term: &Term) {
+    if rows.is_empty() {
+        term.status("Checked", "no modules from crates.io");
+        return;
+    }
+    let none = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    let mut table = vec![[
+        "Package".to_owned(),
+        "Requirement".to_owned(),
+        "Locked".to_owned(),
+        "Compatible".to_owned(),
+        "Latest".to_owned(),
+    ]];
+    for row in rows {
+        table.push([
+            row.package.clone(),
+            row.requirement.clone(),
+            none(&row.locked),
+            none(&row.compatible),
+            none(&row.latest),
+        ]);
+    }
+    let mut widths = [0; 5];
+    for line in &table {
+        for (width, cell) in widths.iter_mut().zip(line) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    for line in &table {
+        let cells = line
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:width$}"))
+            .collect::<Vec<_>>();
+        println!("{}", cells.join("  ").trim_end());
+    }
+    let updatable = rows.iter().filter(|r| r.updatable()).count();
+    if updatable > 0 {
+        term.warning(&format!(
+            "{updatable} module(s) can move to a newer compatible version: run `trug modules update`"
+        ));
+    }
+    for row in rows.iter().filter(|r| r.behind_requirement()) {
+        term.warning(&format!(
+            "{} {} is out of `version = \"{}\"`; raise it in Trug.toml to use it",
+            row.package,
+            none(&row.latest),
+            row.requirement
+        ));
+    }
+    if updatable == 0 && !rows.iter().any(|r| r.behind_requirement()) {
+        term.status("Checked", "every module is at its newest version");
+    }
 }
 
 /// The Trug.toml `config` names, else the one in the current directory, which

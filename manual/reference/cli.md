@@ -9,6 +9,7 @@ trug clean    [-c FILE] [-d DIR] [--cargo [--manifest-path FILE]] [--tools]
 trug css      ENTRY [-o FILE] [-I DIR]... [--style STYLE] [--embed-source-map] [CARGO FLAGS]
 trug packages [CARGO FLAGS]
 trug modules update [PACKAGE] [-c FILE] [--manifest-path FILE] [--offline]
+trug modules outdated [-c FILE]
 trug update
 ```
 
@@ -26,7 +27,8 @@ Every command takes these, before or after the command name.
 | `-v`, `--verbose` | off | Also print every command trug runs and the path of each tool it uses. |
 
 trug writes its progress and diagnostics to stderr. Only `trug css` (without
-`-o`), `trug packages` and `trug update` write to stdout.
+`-o`), `trug packages`, `trug modules outdated` and `trug update` write to
+stdout.
 
 ## Cargo flags
 
@@ -139,6 +141,34 @@ writes `Trug.lock`. See [Trug.lock](trug-lock.md).
 | `--offline` | off | Passed to `cargo update`. |
 
 It fails when `Trug.toml` has no modules.
+
+## trug modules outdated
+
+Lists the `[[module]]` crates taken from crates.io (path modules are left
+out), asking the crates.io index for each. Prints a table to stdout, and to
+stderr what to do about it: run `trug modules update` when a module can move
+to a newer version its `version` allows, or raise `version` in `Trug.toml` when
+the newest release is outside it.
+
+```text
+$ trug modules outdated
+Package           Requirement  Locked  Compatible  Latest
+reinstallme-trug  0.1.0        0.1.0   0.1.3       0.1.3
+warning: 1 module(s) can move to a newer compatible version: run `trug modules update`
+```
+
+| Column | Is |
+| --- | --- |
+| `Locked` | The version `Trug.lock` pins; `-` before the first build or update. |
+| `Compatible` | The newest unyanked version the module's `version` allows. |
+| `Latest` | The newest unyanked release, prereleases left out. |
+
+| Flag | Default | Does |
+| --- | --- | --- |
+| `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` whose modules to check. |
+
+It exits successfully whether or not modules are behind; it fails when the
+index cannot be reached.
 
 ## trug update
 

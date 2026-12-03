@@ -31,6 +31,10 @@ build; nothing else moves it.
 | `trug build --locked`, `trug serve --locked` | Fail when `Trug.lock` would change (and pass `--locked` to the app's cargo too). For CI. |
 | `trug modules update` | `cargo update` every module to the newest version `Trug.toml` allows, and write `Trug.lock`. |
 | `trug modules update <package>` | The same for one module (`cargo update --package <package>`). |
+| `trug modules outdated` | List the crates.io modules with their locked version, the newest version `Trug.toml` allows, and the newest release. |
+
+Nothing moves `Trug.lock` when a module publishes a new release, so projects
+drift behind. Run `trug modules outdated` now and then to see it.
 
 `trug serve` watches `Trug.lock`, so checking out another version of it
 rebuilds. Modules can never read it.

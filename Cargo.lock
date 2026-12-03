@@ -2636,6 +2636,7 @@ dependencies = [
  "reinstallme",
  "reqwest",
  "sasso",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.2",

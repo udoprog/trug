@@ -44,6 +44,8 @@ pub enum Error {
     },
     /// A cargo command that failed.
     Command(String),
+    /// The crates.io index or `Trug.lock` could not be read.
+    Registry(String),
     /// A module that could not be loaded or whose run failed.
     Run(crate::module::Error),
     /// A module run that failed, with what the step had to watch by then: the earlier
@@ -64,7 +66,7 @@ impl fmt::Display for Error {
                 f,
                 "{package}: [package.metadata.{METADATA_KEY}.{MODULE_KEY}]: {message}"
             ),
-            Error::Command(message) => f.write_str(message),
+            Error::Command(message) | Error::Registry(message) => f.write_str(message),
             Error::Run(error) | Error::Failed { error, .. } => error.fmt(f),
         }
     }
@@ -562,6 +564,7 @@ pub fn ships_styles(table: &serde_json::Value) -> bool {
         || table.get(MODULE_KEY).is_none()
 }
 
+pub mod outdated;
 pub mod step;
 
 #[cfg(test)]

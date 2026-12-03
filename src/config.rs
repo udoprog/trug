@@ -17,6 +17,8 @@ pub const TRUNK_FILE_NAME: &str = "Trunk.toml";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
+    pub trug: Trug,
+    #[serde(default)]
     pub build: Build,
     #[serde(default)]
     pub serve: Serve,
@@ -29,6 +31,15 @@ pub struct Config {
     /// `[[module]]`: wasm modules whose output goes into dist.
     #[serde(default, rename = "module")]
     pub modules: Vec<Module>,
+}
+
+/// `[trug]`: what the project needs of trug itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trug {
+    /// A cargo version requirement the running trug must meet, such as `">=0.3"`. Checked
+    /// before anything else in the file; see [`check_version`].
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -223,7 +234,64 @@ impl TryFrom<RawHook> for Hook {
 #[derive(Debug)]
 pub enum Error {
     Io(PathBuf, std::io::Error),
-    Parse(PathBuf, toml::de::Error),
+    Parse(PathBuf, ParseError),
+}
+
+/// Why a config file's text was rejected.
+#[derive(Debug)]
+pub enum ParseError {
+    Toml(toml::de::Error),
+    /// `[trug] version` that this trug does not meet, or that is not a version requirement.
+    Version(String),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Toml(error) => error.fmt(f),
+            ParseError::Version(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl From<toml::de::Error> for ParseError {
+    fn from(error: toml::de::Error) -> Self {
+        ParseError::Toml(error)
+    }
+}
+
+/// The running trug's version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Checks a `[trug] version` requirement against the `running` version of trug.
+pub fn check_version(required: &str, running: &str) -> Result<(), String> {
+    let req = semver::VersionReq::parse(required)
+        .map_err(|e| format!("[trug] version = \"{required}\": {e}"))?;
+    let version = semver::Version::parse(running).map_err(|e| format!("trug {running}: {e}"))?;
+    if req.matches(&version) {
+        return Ok(());
+    }
+    Err(format!(
+        "this project needs trug {required} ([trug] version), but this is trug {running}; \
+         upgrade it with `trug update`"
+    ))
+}
+
+/// Checks `[trug] version` in `text` before the rest is deserialized, so that a file using
+/// keys a newer trug added says which trug it needs instead of naming an unknown key. Text
+/// that is not TOML, or a `version` that is not a string, is left to the full parse.
+fn check_required(text: &str) -> Result<(), ParseError> {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return Ok(());
+    };
+    if let Some(toml::Value::Table(trug)) = table.get("trug")
+        && let Some(toml::Value::String(required)) = trug.get("version")
+    {
+        check_version(required, VERSION).map_err(ParseError::Version)?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for Error {
@@ -238,20 +306,24 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Config {
-    /// Parses a `Trug.toml`: any key trug does not know is an error.
-    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+    /// Parses a `Trug.toml`: any key trug does not know is an error. `[trug] version` is
+    /// checked first.
+    pub fn parse(text: &str) -> Result<Self, ParseError> {
+        check_required(text)?;
+        Ok(toml::from_str(text)?)
     }
 
     /// Parses a `Trunk.toml`: the keys and tables trug does not support, and `[[hooks]]` with a
     /// stage it does not run, are left out rather than errors. Returns them too, by their
     /// paths (such as `build.public_url` or `hooks[1]`). The keys it supports mean what they
     /// do in a `Trug.toml`.
-    pub fn parse_trunk(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+    pub fn parse_trunk(text: &str) -> Result<(Self, Vec<String>), ParseError> {
+        check_required(text)?;
         let mut table: toml::Table = toml::from_str(text)?;
         let mut skipped = Vec::new();
         retain_known(&mut table, "", keys::<Config>(), &mut skipped);
         for (name, known) in [
+            ("trug", keys::<Trug>()),
             ("build", keys::<Build>()),
             ("serve", keys::<Serve>()),
             ("watch", keys::<Watch>()),
@@ -630,6 +702,35 @@ root = ".."
             keys::<Hook>(),
             ["stage", "command", "command_arguments", "inputs", "outputs"]
         );
+    }
+
+    #[test]
+    fn minimum_trug_version() {
+        assert!(check_version(">=0.2", "0.2.1").is_ok());
+        assert!(check_version("0.2", "0.2.1").is_ok());
+        let error = check_version(">=0.3", "0.2.1").unwrap_err();
+        assert!(error.contains("needs trug >=0.3"), "{error}");
+        assert!(error.contains("this is trug 0.2.1"), "{error}");
+        assert!(error.contains("trug update"), "{error}");
+        assert!(check_version("not a version", "0.2.1").is_err());
+
+        let config = Config::parse(&format!("[trug]\nversion = \"={VERSION}\"")).unwrap();
+        assert_eq!(config.trug.version, Some(format!("={VERSION}")));
+        // The requirement is checked before keys this trug does not know are.
+        let error =
+            Config::parse("[trug]\nversion = \">=999\"\n[build]\nfrom_the_future = 1").unwrap_err();
+        assert!(matches!(error, ParseError::Version(_)), "{error}");
+        assert!(error.to_string().contains("needs trug >=999"), "{error}");
+        // Met, the rest is as strict as ever.
+        let error =
+            Config::parse("[trug]\nversion = \">=0\"\n[build]\nfrom_the_future = 1").unwrap_err();
+        assert!(matches!(error, ParseError::Toml(_)), "{error}");
+        assert!(Config::parse("[trug]\nversion = 3").is_err());
+        assert!(Config::parse("[trug]\nother = 3").is_err());
+        assert!(matches!(
+            Config::parse_trunk("[trug]\nversion = \">=999\""),
+            Err(ParseError::Version(_))
+        ));
     }
 
     #[test]

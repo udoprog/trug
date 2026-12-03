@@ -402,6 +402,9 @@ without breaking anything.
   what CI wants.
 - `trug modules update [<package>]` runs `cargo update` in the hidden
   workspace and writes `Trug.lock`.
+- `trug modules outdated` compares each crates.io module's version in
+  `Trug.lock` with the crates.io index: the newest version its requirement
+  allows, and the newest release.
 - `trug clean` also removes `<target>/trug/modules`.
 
 ## 5. Caching and `trug serve`

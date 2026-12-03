@@ -20,6 +20,9 @@
 A complete example:
 
 ```toml
+[trug]
+version = ">=0.2"
+
 [build]
 target = "web/index.html"
 dist = "web/dist"
@@ -49,6 +52,24 @@ package = "reinstallme-trug"
 version = "0.1"
 config = { name = "app", repo = "me/app", platforms = ["x86_64-linux"] }
 ```
+
+## trug
+
+`[trug]`: what the project needs of trug itself.
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `version` | string | none | A cargo version requirement, such as `">=0.3"`, that the running trug must meet. |
+
+trug checks `version` before anything else in the file, so a project that uses
+a key added in a newer trug tells an older one which trug it needs:
+
+```text
+error: Trug.toml: this project needs trug >=0.3 ([trug] version), but this is trug 0.2.1; upgrade it with `trug update`
+```
+
+rather than reporting the new key as unknown. A trug released before `[trug]`
+existed does not know it either, and reports `trug` as an unknown field.
 
 ## build
 

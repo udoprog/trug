@@ -34,8 +34,9 @@ trug resolves modules in a separate hidden Cargo workspace so their
 dependencies never conflict with your app's, and writes their lock file to
 `Trug.lock` beside `Trug.toml`. Commit `Trug.lock`: it pins the exact versions
 of the modules that generate files you publish. `trug modules update` moves it
-to the newest versions `Trug.toml` allows, and `--locked` fails a build that
-would change it.
+to the newest versions `Trug.toml` allows, `trug modules outdated` lists the
+modules behind the newest release on crates.io, and `--locked` fails a build
+that would change it.
 
 ### Granting access
 
