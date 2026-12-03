@@ -2138,9 +2138,10 @@ fn cargo_style_outputs(style: &CargoStyle, dir: &Path, public_url: &str) -> Resu
 }
 
 /// What cargo read for `wasm`: the dep-info file beside it, less what is under the target dir and
-/// `$CARGO_HOME`, and every path package with a build script as a tree, since a build script
-/// that prints no `rerun-if-changed` reruns on any change in its package. Without a dep-info
-/// file (cargo failed, or wrote none), every path package as a tree, and `false` with them.
+/// `$CARGO_HOME`, and every path package with a build script as cargo lists its files (see
+/// [`Inputs::add_package`]), since a build script that prints no `rerun-if-changed` reruns on
+/// any change to them. Without a dep-info file (cargo failed, or wrote none), every path
+/// package so, and `false` with them.
 fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
     let mut inputs = Inputs::new();
     let target = metadata.target_directory.as_std_path();
@@ -2165,7 +2166,7 @@ fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
         if (build_script || !found)
             && let Some(dir) = package.manifest_path.parent()
         {
-            inputs.trees.insert(dir.as_std_path().to_owned());
+            inputs.add_package(dir.as_std_path(), &[target]);
         }
     }
     (inputs, found)

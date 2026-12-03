@@ -171,7 +171,7 @@ pub fn run(
                 if package.source == super::SourceKind::Path
                     && let Some(dir) = package.manifest_path.parent()
                 {
-                    inputs.trees.insert(dir.to_owned());
+                    inputs.add_package(dir, &[]);
                 }
             }
         }

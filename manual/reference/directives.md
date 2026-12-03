@@ -92,7 +92,8 @@ runs, so the app doesn't compile it in with `include_str!` and inject it.
 - It is read on every build, so whatever the build script last wrote is what
   `dist` gets. `trug serve` rebuilds when the build script's inputs change, as
   for any change cargo would rebuild for: a path package with a build script is
-  watched as a whole, or by the files it names with `cargo::rerun-if-changed`.
+  watched as a whole (less its `target` and what git ignores, as cargo lists
+  it), or by the files it names with `cargo::rerun-if-changed`.
 - The page must be an app (see [`rust`](#rust)). The build fails when the
   package is not in the build, ran no build script, or did not write the file.
   A package that is in the build twice under one name (two versions) is an

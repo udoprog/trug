@@ -700,6 +700,50 @@ mod tests {
     }
 
     #[test]
+    fn a_path_dependency_s_build_output_and_ignored_worktrees_are_not_watched() {
+        let dep = temp("path-dep");
+        for path in [
+            ".git/info/exclude",
+            "Cargo.toml",
+            "build.rs",
+            "src/lib.rs",
+            ".kanban/board.toml",
+            ".kanban/slots/slot-1/target/debug/out",
+            "target/debug/out",
+        ] {
+            write(&dep.join(path), "");
+        }
+        write(&dep.join(".git/info/exclude"), "/.kanban/slots/\n");
+        let mut inputs = Inputs::new();
+        inputs.add_package(&dep, &[]);
+        let handle = WatchHandle::default();
+        handle.add_inputs(&inputs);
+        let watched = handle.watched.lock().unwrap();
+        let read = handle.read.read().unwrap();
+        let seen = |path: &Path| {
+            watched.dirs.iter().any(|d| path.starts_with(d))
+                || watched.listed.iter().any(|d| path.parent() == Some(d))
+                || watched.files.iter().any(|f| path.parent() == f.parent())
+        };
+        for written in [
+            "target/debug/out",
+            "target/debug/deps/libx.rlib",
+            ".kanban/slots/slot-1/target/debug/out",
+            ".kanban/slots/slot-2/src/lib.rs",
+        ] {
+            let path = dep.join(written);
+            assert!(!seen(&path), "{written} is watched");
+            assert!(!read.covers(&path), "{written} counts as read");
+        }
+        for source in ["src/lib.rs", "src/new.rs", "build.rs", "Cargo.toml"] {
+            let path = dep.join(source);
+            assert!(seen(&path) && read.covers(&path), "{source} is missed");
+        }
+        drop((watched, read));
+        let _ = std::fs::remove_dir_all(&dep);
+    }
+
+    #[test]
     fn gitignore_rules_follow_git() {
         let repo = temp("git-rules");
         std::fs::create_dir(repo.join(".git")).unwrap();

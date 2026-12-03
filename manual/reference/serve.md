@@ -66,15 +66,17 @@ the backend's headers.
   - cargo: what Cargo's `.d` dependency file lists for the app's `.wasm` (the
     sources of path packages, `include_str!` files, and build scripts'
     `rerun-if-changed` paths), minus anything under the target directory or
-    `$CARGO_HOME`, plus the whole directory of every path package that has a
-    build script;
+    `$CARGO_HOME`, plus every path package that has a build script, as cargo
+    lists its files: its directory less its `target`, the cargo target
+    directory, `.git`, what git ignores there and nested packages, so a path
+    dependency's build output and ignored worktrees never rebuild;
   - the sources of `copy-file`, `copy-dir` and `icon` directives;
   - for each module, the files it read and the leading literal path of each
     `read` grant (`docs` for `docs/**/*.md`), under its `root`.
 
   These are watched even outside the `[watch]` paths. A failed build still
   watches what it read before failing: the files a stylesheet loaded before
-  its error, what a failed module read, and every path package's directory
+  its error, what a failed module read, and every path package, listed so,
   when cargo fails. Grants are watched from the start, before the module has
   run, so a module that fails on the first build rebuilds once you fix its
   input. Files are watched through their directory, so editors that replace
