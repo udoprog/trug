@@ -80,17 +80,40 @@ impl PackageImporter {
         self
     }
 
-    /// The classes spelled out as `.name` in the stylesheets loaded so far from a package's
-    /// style directory, the app's own package excepted; see [`crate::classes::sass_classes`].
+    /// The library classes of the stylesheets loaded so far from a package's style directory,
+    /// the app's own package excepted: a package's class module when it declares one (see
+    /// [`crate::class_module`]), else the classes its loaded stylesheets spell out as `.name`
+    /// (see [`crate::classes::sass_classes`]).
     pub fn library_classes(&self) -> BTreeSet<String> {
         self.library_classes.borrow().clone()
     }
 
-    /// Whether `path` is in a style directory of a package other than the app.
-    fn in_library(&self, path: &Path) -> bool {
+    /// The package other than the app whose style directory holds `path`.
+    fn library(&self, path: &Path) -> Option<&StylePackage> {
         self.packages
-            .iter()
-            .any(|package| Some(&package.id) != self.app.as_ref() && path.starts_with(&package.dir))
+            .containing(path)
+            .filter(|package| Some(&package.id) != self.app.as_ref())
+    }
+
+    /// Adds the library classes of `path`, a stylesheet of a library, read as `text` (`None`
+    /// to read it).
+    fn add_library_classes(&self, path: &Path, text: Option<&str>) {
+        let Some(package) = self.library(path) else {
+            return;
+        };
+        let mut classes = self.library_classes.borrow_mut();
+        if let Some(module) = &package.classes {
+            classes.extend(module.classes());
+            return;
+        }
+        match text {
+            Some(text) => crate::classes::sass_classes(text, &mut classes),
+            None => {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    crate::classes::sass_classes(&text, &mut classes);
+                }
+            }
+        }
     }
 
     /// An importer for a page without a Cargo project: plain files only.
@@ -234,11 +257,9 @@ impl Importer for PackageImporter {
         if self.gated_off.contains(canonical.as_str()) {
             // Its classes are still a library's, should the app style them itself.
             let path = Path::new(canonical.as_str());
-            if self.in_library(path) {
+            if self.library(path).is_some() {
                 self.inputs.borrow_mut().files.insert(path.to_owned());
-                if let Ok(text) = std::fs::read_to_string(path) {
-                    crate::classes::sass_classes(&text, &mut self.library_classes.borrow_mut());
-                }
+                self.add_library_classes(path, None);
             }
             return Ok(Some(ImporterResult {
                 contents: String::new(),
@@ -250,13 +271,8 @@ impl Importer for PackageImporter {
             let path = PathBuf::from(canonical.as_str());
             self.inputs.borrow_mut().files.insert(path.clone());
             let loaded = self.fs.load(canonical)?;
-            if let Some(loaded) = &loaded
-                && self.in_library(&path)
-            {
-                crate::classes::sass_classes(
-                    &loaded.contents,
-                    &mut self.library_classes.borrow_mut(),
-                );
+            if let Some(loaded) = &loaded {
+                self.add_library_classes(&path, Some(&loaded.contents));
             }
             return Ok(loaded);
         };

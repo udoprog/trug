@@ -18,7 +18,8 @@ entry = "_index.scss"
 | `entry` | string | `"_index.scss"` | The stylesheet `pkg:<crate>` loads, relative to `dir`. |
 
 A crate is treated as shipping styles when `[package.metadata.trug]` is present
-and either sets `dir`, `entry`, or `gate`, or does not define a `module` table.
+and either sets `dir`, `entry`, `gate`, `classes` or `unstyled`, or does not
+define a `module` table.
 An empty `[package.metadata.trug]` table opts in with the defaults; a module
 crate that also ships styles in the default directory sets `dir = "style"`
 explicitly.
@@ -61,6 +62,62 @@ table = "table"
   functions do not exist.
 - An unknown feature, a key that names no stylesheet, or a key that is
   absolute or contains `..` is an error.
+
+## classes
+
+A crate whose Rust names its classes with hand-written constants declares the
+file they are in, its *class module*:
+
+```toml
+[package.metadata.trug]
+classes = "src/class.rs"
+unstyled = ["lib-crumb"]
+```
+
+```rust
+// src/class.rs, `pub mod class;` in lib.rs
+/// `.lib-button`
+pub const BUTTON: &str = "lib-button";
+/// A hook for the app's own rules: no rule of the crate styles it.
+pub const CRUMB: &str = "lib-crumb";
+```
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `classes` | string | none | The class module, relative to the crate root. |
+| `unstyled` | array of strings | `[]` | Classes the module names that no rule styles, such as hooks. Needs `classes`. |
+
+The file is read for `pub const NAME: &str = "class";` items (also
+`pub(crate)` and `&'static str`), wherever they sit. Comments, doc comments and
+attributes, `#[cfg]` included, are skipped; a `#[cfg(test)]` item is left out;
+anything else in the file is ignored. Keep every constant whatever the
+features: [`trug check`](cli.md#trug-check) catches the ones a build leaves
+out. A missing file is an error for every app depending on the crate.
+
+Its constants are named as `<crate>::<module>::NAME`, the module being where
+the file sits under the library's root directory: `src/class.rs` is
+`lib::class`, `src/ui/class/mod.rs` is `lib::ui::class`.
+
+**In the crate,** with no page, `trug check` compiles the entry stylesheet
+with every feature on and fails when:
+
+- a class that CSS styles has no constant (**unnamed**);
+- a constant names a class neither styled nor in `unstyled` (**unstyled**);
+- two constants have the same value (**shared**);
+- an `unstyled` class is styled, or has no constant (**stale**).
+
+Classes of other crates' stylesheets it loads are theirs, not checked here.
+
+**In an app,** the class module is the set of the crate's classes: they are
+never the app's own (for [`[style] classes`](trug-toml.md#style) and `trug
+check`), even ones its Sass builds by interpolation. A crate without a class
+module counts the classes its stylesheets spell out as `.name` instead.
+`trug check` reports **omitted** when an app source writes a crate's constant
+(`lib::class::NAME`, also through `use lib::class;` or `use lib::class::{..}`)
+or its class in a string, and that class is not in the build's CSS and not
+`unstyled`: its stylesheet is [gated](#gate) on a feature that is off, or the
+crate's Sass leaves it out. The reading is lexical: a renamed dependency or a
+glob import is not followed.
 
 ## module
 

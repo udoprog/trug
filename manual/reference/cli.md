@@ -101,10 +101,19 @@ nothing but `--inventory`. It exits non-zero on any finding: a class no
 source writes (dead), a prefixed class-like string that names no class
 (unknown), a class's name written without its prefix (unprefixed), a class
 without `[style] prefix`, a `[style]` pattern that matches nothing, a stale
-`[style] classes` file, or a `scss` stylesheet over
+`[style] classes` file, a library class this build leaves out that a source
+writes (omitted), or a `scss` stylesheet over
 [`[style] budget`](trug-toml.md#style). See [Checking classes in
 CI](../sass-from-crates.md#checking-classes-in-ci) and
 [`[style]`](trug-toml.md#style).
+
+Run in a library crate with no page (no `index.html`, or `[build] target`)
+that declares a [class module](crate-metadata.md#classes), it checks the
+module instead: it compiles the crate's entry stylesheet with every feature on
+and fails on a styled class no constant names, a constant whose class is not
+styled and not in `unstyled`, two constants with the same class, and a stale
+`unstyled` entry. The `Cargo.toml` is `--manifest-path`, else the one beside
+`Trug.toml` (or the current directory).
 
 | Flag | Default | Does |
 | --- | --- | --- |

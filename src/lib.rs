@@ -162,6 +162,7 @@
 
 pub mod build;
 pub mod check;
+pub mod class_module;
 pub mod classes;
 pub mod config;
 mod depinfo;

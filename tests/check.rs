@@ -200,3 +200,127 @@ fn cli_fails_on_findings_and_writes_the_inventory() {
         "app-button\t0\napp-dead\t0\napp-live\t2\napp-tone-warm\t0\n"
     );
 }
+
+/// A copy of fixture `name` (with lib-classes beside it), at `target/trug-tests/check/<test>`.
+fn with_lib(test: &str, name: &str) -> (PathBuf, PathBuf) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/trug-tests/check")
+        .join(test);
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib-classes");
+    copy_dir(&fixture("lib-classes"), &lib);
+    let app = root.join(name);
+    if name != "lib-classes" {
+        copy_dir(&fixture(name), &app);
+    }
+    (lib, app)
+}
+
+fn library_request(lib: &Path) -> BuildRequest {
+    BuildRequest {
+        config: Config::default(),
+        ..request_at(lib)
+    }
+}
+
+fn request_at(root: &Path) -> BuildRequest {
+    BuildRequest {
+        config: Config::default(),
+        root: root.to_owned(),
+        query: Query {
+            offline: true,
+            ..Query::default()
+        },
+        release: false,
+        jobs: None,
+        public_url: None,
+        quiet: true,
+        color: false,
+        reporter: Reporter::default(),
+    }
+}
+
+#[test]
+fn a_library_checks_its_class_module_with_every_feature() {
+    let (lib, _) = with_lib("library", "lib-classes");
+    let report = check(&library_request(&lib)).unwrap();
+    let library = report.library.as_ref().unwrap();
+    // `extra` is off by default, and on for the check.
+    assert_eq!(
+        library.styled.iter().collect::<Vec<_>>(),
+        ["lc-built", "lc-button", "lc-extra"]
+    );
+    assert_eq!(library.module, "src/class.rs");
+    assert_eq!(library.constants, 4);
+    assert!(report.is_clean(), "{:?}", report.findings());
+
+    std::fs::write(
+        lib.join("src/class.rs"),
+        "pub const BUTTON: &str = \"lc-button\";\npub const AGAIN: &str = \"lc-button\";\n\
+         pub const EXTRA: &str = \"lc-extra\";\npub const GONE: &str = \"lc-gone\";\n",
+    )
+    .unwrap();
+    let report = check(&library_request(&lib)).unwrap();
+    let library = report.library.as_ref().unwrap();
+    assert_eq!(library.unnamed, ["lc-built"]);
+    assert_eq!(
+        library.unstyled,
+        [("GONE".to_owned(), "lc-gone".to_owned())]
+    );
+    assert_eq!(
+        library.shared,
+        [(
+            "lc-button".to_owned(),
+            vec!["BUTTON".to_owned(), "AGAIN".to_owned()]
+        )]
+    );
+    assert_eq!(library.stale, ["lc-hook"]);
+    assert_eq!(report.findings().len(), 4, "{:?}", report.findings());
+}
+
+#[test]
+fn a_crate_without_a_page_or_class_module_says_so() {
+    let (_, app) = with_lib("no-module", "omit-app");
+    std::fs::remove_file(app.join("index.html")).unwrap();
+    let error = check(&request_at(&app)).unwrap_err().to_string();
+    assert!(
+        error.contains("declares no [package.metadata.trug] classes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_app_writing_a_class_its_build_leaves_out_is_omitted() {
+    let (_, app) = with_lib("omitted", "omit-app");
+    let report = check(&request_at(&app)).unwrap();
+    // `.lc-built`, built by interpolation, is the library's by its class module.
+    assert_eq!(report.uses.keys().collect::<Vec<_>>(), ["app-main"]);
+    assert_eq!(report.omitted.len(), 1, "{:?}", report.omitted);
+    let omitted = &report.omitted[0];
+    assert_eq!(omitted.class, "lc-extra");
+    assert_eq!(omitted.constants, ["lib_classes::class::EXTRA"]);
+    assert_eq!(omitted.files, [PathBuf::from("src/lib.rs")]);
+    assert_eq!(report.findings().len(), 1, "{:?}", report.findings());
+
+    // With the feature on, it is styled.
+    let mut request = request_at(&app);
+    request.query.features = vec!["lib-classes/extra".into()];
+    let report = check(&request).unwrap();
+    assert!(report.is_clean(), "{:?}", report.findings());
+}
+
+#[test]
+fn cli_checks_a_library() {
+    let (lib, _) = with_lib("library-cli", "lib-classes");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_trug"))
+        .args(["check", "--offline", "--color", "never"])
+        .current_dir(&lib)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("4 constants in src/class.rs against 3 classes of lib-classes"),
+        "{stderr}"
+    );
+}

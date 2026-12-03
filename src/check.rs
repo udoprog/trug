@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use cargo_metadata::{Metadata, Package, Target, TargetKind};
 
 use crate::build::BuildRequest;
+use crate::class_module::ClassModule;
 use crate::classes::{const_name, matches};
 use crate::config::Style;
 
@@ -68,6 +69,11 @@ pub struct Report {
     pub stale_file: Option<PathBuf>,
     /// The `rel="scss"` stylesheets over `[style] budget`, as findings.
     pub over_budget: Vec<String>,
+    /// Library classes this build leaves out that a source writes, by its constant or its
+    /// literal, by class.
+    pub omitted: Vec<Omitted>,
+    /// Run in a library with a class module and no page: the library check.
+    pub library: Option<library::Library>,
     /// `[style] prefix`.
     pub prefix: Option<String>,
 }
@@ -123,6 +129,18 @@ impl Report {
                 path.display()
             ));
         }
+        for omitted in &self.omitted {
+            let constants = omitted.constants.join(", ");
+            out.push(format!(
+                "omitted: .{} ({constants}) is written ({}) and this build leaves it out: its \
+                 feature is off or the library's Sass drops it",
+                omitted.class,
+                paths(&omitted.files)
+            ));
+        }
+        if let Some(library) = &self.library {
+            out.extend(library.findings());
+        }
         for over in &self.over_budget {
             out.push(format!("budget: {over}"));
         }
@@ -155,9 +173,27 @@ fn paths(files: &[PathBuf]) -> String {
         .join(", ")
 }
 
+/// A library class this build leaves out, and the sources writing it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Omitted {
+    pub class: String,
+    /// Its constants, as `crate::module::NAME`.
+    pub constants: Vec<String>,
+    /// The files writing it, by a constant or its literal.
+    pub files: Vec<PathBuf>,
+}
+
 /// Compiles the page's stylesheets as `trug build` would and checks the app's classes against
-/// its Rust sources.
+/// its Rust sources. Without a page, in a library declaring a class module, it checks the
+/// library's module against its stylesheets instead; see [`library`].
 pub fn check(request: &BuildRequest) -> Result<Report, Error> {
+    let target = request.config.paths(&request.root).target;
+    if !target.exists()
+        && let Some(report) = library::check(request)?
+    {
+        return Ok(report);
+    }
     let scanned = crate::build::scan_styles(request)?;
     let style = &request.config.style;
 
@@ -211,20 +247,40 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     for root in &roots {
         rust_files(root, &mut found)?;
     }
+    // A library's class module names its classes; it writes none of them.
+    let libraries: Vec<&ClassModule> = scanned
+        .packages
+        .iter()
+        .flat_map(|packages| packages.iter())
+        .filter(|package| Some(&package.id) != scanned.app.as_ref())
+        .filter_map(|package| package.classes.as_ref())
+        .collect();
+    let modules: BTreeSet<PathBuf> = libraries.iter().map(|m| canonical(&m.path)).collect();
     let mut files = Vec::new();
+    let mut module_files = BTreeSet::new();
     for file in found {
         if skip.as_ref() == Some(&file) {
             continue;
         }
+        let module = modules.contains(&file);
         let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
         let shown = file
             .strip_prefix(canonical(&request.root))
             .map(Path::to_owned)
             .unwrap_or(file);
+        if module {
+            module_files.insert(shown.clone());
+        }
         files.push((shown, text));
     }
 
     let mut report = analyze(&scanned.classes, &files, style);
+    let writers: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter(|(shown, _)| !module_files.contains(shown))
+        .cloned()
+        .collect();
+    report.omitted = omitted(&libraries, &scanned.styled, &writers);
     if let Some(budget) = style.budget {
         report.over_budget = scanned
             .stylesheets
@@ -434,13 +490,239 @@ pub(crate) fn analyze(
         stale,
         stale_file: None,
         over_budget: Vec::new(),
+        omitted: Vec::new(),
+        library: None,
         prefix: prefix.map(str::to_owned),
     }
 }
 
+/// The classes of `libraries` that `styled`, the compiled CSS's classes, lacks (no
+/// `unstyled` one), that `files` (path as shown, and contents) write: by a constant's path
+/// (`crate::module::NAME`, through `use` too) or by the class in a string literal.
+pub(crate) fn omitted(
+    libraries: &[&ClassModule],
+    styled: &BTreeSet<String>,
+    files: &[(PathBuf, String)],
+) -> Vec<Omitted> {
+    // Each left-out class, with the paths of its constants.
+    let mut left_out = BTreeMap::<&str, Vec<Vec<String>>>::new();
+    for module in libraries {
+        for (name, class) in &module.consts {
+            if styled.contains(class) || module.unstyled.contains(class) {
+                continue;
+            }
+            let mut path = vec![module.crate_name.clone()];
+            path.extend(module.module.iter().cloned());
+            path.push(name.clone());
+            left_out.entry(class.as_str()).or_default().push(path);
+        }
+    }
+    if left_out.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let read: Vec<(&Path, Vec<Vec<String>>, String)> = files
+        .iter()
+        .map(|(path, text)| {
+            let code = code(text);
+            (path.as_path(), rust_paths(&code), code)
+        })
+        .collect();
+    for (class, constants) in left_out {
+        let mut writers = Vec::new();
+        for (path, paths, code) in &read {
+            let named = paths
+                .iter()
+                .any(|path| constants.iter().any(|c| path.ends_with(c)));
+            if named || literals(code).contains(&class) {
+                writers.push(path.to_path_buf());
+            }
+        }
+        if !writers.is_empty() {
+            out.push(Omitted {
+                class: class.to_owned(),
+                constants: constants.iter().map(|c| c.join("::")).collect(),
+                files: writers,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Ident(&'a str),
+    /// `::`
+    Sep,
+    Open,
+    Close,
+    Comma,
+    Star,
+    Other,
+}
+
+/// [`code`] as the tokens a path is made of; every literal is one [`Token::Other`].
+fn tokens(code: &str) -> Vec<Token<'_>> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut start = None;
+    let mut colon = false;
+    for (i, c) in code.char_indices() {
+        if let Some(at) = start
+            && (inside || !is_ident(c))
+        {
+            out.extend(code.get(at..i).map(Token::Ident));
+            start = None;
+        }
+        if inside {
+            inside = c != CLOSE;
+            continue;
+        }
+        let was_colon = std::mem::take(&mut colon);
+        match c {
+            OPEN => {
+                inside = true;
+                out.push(Token::Other);
+            }
+            _ if is_ident(c) => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            ':' if was_colon => {
+                if out.last() == Some(&Token::Other) {
+                    out.pop();
+                }
+                out.push(Token::Sep);
+            }
+            ':' => {
+                colon = true;
+                out.push(Token::Other);
+            }
+            '{' => out.push(Token::Open),
+            '}' => out.push(Token::Close),
+            ',' => out.push(Token::Comma),
+            '*' => out.push(Token::Star),
+            _ if c.is_whitespace() => {}
+            _ => out.push(Token::Other),
+        }
+    }
+    if let Some(at) = start {
+        out.extend(code.get(at..).map(Token::Ident));
+    }
+    out
+}
+
+/// Every path [`code`] names (`a::b::c`, a lone identifier too), each `use` item among them
+/// with its group expanded (`use a::{b, c::d}` is `a::b` and `a::c::d`). A path starting
+/// with a name a `use` brought in (or its `as` rename) starts with what that `use` named.
+fn rust_paths(code: &str) -> Vec<Vec<String>> {
+    let tokens = tokens(code);
+    let mut uses = Vec::new();
+    let mut plain = Vec::new();
+    let mut i = 0usize;
+    while let Some(token) = tokens.get(i) {
+        match token {
+            Token::Ident("use") => i = use_tree(&tokens, i.saturating_add(1), &[], 0, &mut uses),
+            Token::Ident(_) | Token::Sep => {
+                let mut path = Vec::new();
+                while let Some(token) = tokens.get(i) {
+                    match token {
+                        Token::Sep => {}
+                        Token::Ident(word)
+                            if tokens.get(i.saturating_sub(1)) == Some(&Token::Sep)
+                                || path.is_empty() =>
+                        {
+                            path.push(*word)
+                        }
+                        _ => break,
+                    }
+                    i = i.saturating_add(1);
+                }
+                if !path.is_empty() {
+                    plain.push(path);
+                }
+            }
+            _ => i = i.saturating_add(1),
+        }
+    }
+    let aliases: BTreeMap<&str, &Vec<&str>> =
+        uses.iter().map(|(alias, path)| (*alias, path)).collect();
+    let mut out: Vec<Vec<String>> = uses
+        .iter()
+        .map(|(_, path)| path.iter().map(|s| (*s).to_owned()).collect())
+        .collect();
+    for path in plain {
+        let mut full: Vec<String> = Vec::new();
+        let mut rest = path.as_slice();
+        if let Some((first, tail)) = path.split_first()
+            && let Some(target) = aliases.get(first)
+        {
+            full.extend(target.iter().map(|s| (*s).to_owned()));
+            rest = tail;
+        }
+        full.extend(rest.iter().map(|s| (*s).to_owned()));
+        out.push(full);
+    }
+    out
+}
+
+/// Reads the use tree at `i` under `prefix` into `out` as (the name it brings in, its path);
+/// returns the index after it. A glob brings in nothing.
+fn use_tree<'a>(
+    tokens: &[Token<'a>],
+    mut i: usize,
+    prefix: &[&'a str],
+    depth: usize,
+    out: &mut Vec<(&'a str, Vec<&'a str>)>,
+) -> usize {
+    let mut path = prefix.to_vec();
+    loop {
+        match tokens.get(i) {
+            Some(Token::Sep) => i = i.saturating_add(1),
+            Some(Token::Ident(word)) if *word != "as" => {
+                path.push(word);
+                i = i.saturating_add(1);
+                if tokens.get(i) != Some(&Token::Sep) {
+                    break;
+                }
+            }
+            Some(Token::Open) if depth < 16 => {
+                i = i.saturating_add(1);
+                loop {
+                    i = use_tree(tokens, i, &path, depth.saturating_add(1), out);
+                    match tokens.get(i) {
+                        Some(Token::Comma) => i = i.saturating_add(1),
+                        Some(Token::Close) => return i.saturating_add(1),
+                        _ => return i,
+                    }
+                }
+            }
+            Some(Token::Star) => return i.saturating_add(1),
+            _ => break,
+        }
+    }
+    if path.last() == Some(&"self") {
+        path.pop();
+    }
+    let alias = match (tokens.get(i), tokens.get(i.saturating_add(1))) {
+        (Some(Token::Ident("as")), Some(Token::Ident(alias))) => {
+            i = i.saturating_add(2);
+            Some(*alias)
+        }
+        _ => path.last().copied(),
+    };
+    if let Some(alias) = alias
+        && alias != "_"
+    {
+        out.push((alias, path));
+    }
+    i
+}
+
 /// Literal markers in [`code`]'s output.
-const OPEN: char = '\u{1}';
-const CLOSE: char = '\u{2}';
+pub(crate) const OPEN: char = '\u{1}';
+pub(crate) const CLOSE: char = '\u{2}';
 
 fn count_into<'a>(counts: &mut BTreeMap<&'a str, usize>, words: &[&'a str]) {
     for word in words {
@@ -503,7 +785,7 @@ fn literals(code: &str) -> Vec<&str> {
 
 /// The source without comments and without its test code, string literals kept as
 /// `\u{1}contents\u{2}`.
-fn code(source: &str) -> String {
+pub(crate) fn code(source: &str) -> String {
     without_tests(&strip(source))
 }
 
@@ -961,6 +1243,8 @@ fn statement_of(head: &str) -> &str {
         None => head,
     }
 }
+
+pub mod library;
 
 #[cfg(test)]
 mod tests;

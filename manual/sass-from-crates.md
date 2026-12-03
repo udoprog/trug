@@ -128,7 +128,8 @@ html! { <nav class={style::SIDE_BAR}>...</nav> }
 
 Each build compiles the stylesheets, then rewrites `src/style.rs` when the
 app's classes changed, before cargo runs. A class that a crate's stylesheet
-writes out is the crate's and gets no constant here; the crate keeps its own.
+writes out, or that its [class module](reference/crate-metadata.md#classes)
+names, is the crate's and gets no constant here; the crate keeps its own.
 
 **Commit `src/style.rs`.** It is an ordinary source file, so `cargo check`,
 clippy, `cargo test` and rust-analyzer work in a fresh checkout without trug.
@@ -166,7 +167,11 @@ It fails on:
 - **stale**: a `foreign`, `dynamic` or `unprefixed` pattern that matches
   nothing, or a `src/style.rs` out of date with the stylesheets;
 - **budget**: a `scss` stylesheet over
-  [`[style] budget`](reference/trug-toml.md#style) bytes.
+  [`[style] budget`](reference/trug-toml.md#style) bytes;
+- **omitted**: a crate's class written as its constant (`lib::class::BUSY`)
+  or in a string, when the crate declares a [class
+  module](reference/crate-metadata.md#classes) and this build's CSS leaves the
+  class out, as when its feature is off.
 
 ```toml
 [style]
@@ -194,6 +199,23 @@ binding to say `class`, or use `unprefixed`, when it guesses wrong.
 trug check --locked
 trug build --release --locked
 ```
+
+### Checking a crate's classes
+
+A crate shipping styles names its classes with constants of its own, written
+by hand in a class module it declares:
+
+```toml
+[package.metadata.trug]
+classes = "src/class.rs"
+unstyled = ["lib-crumb"]   # constants no rule styles (hooks)
+```
+
+Run in the crate, `trug check` compiles its entry stylesheet with every
+feature on and checks the module against it both ways: every styled class has
+a constant, every constant's class is styled or `unstyled`, and no two
+constants share a class. Run it in the crate's CI. Apps depending on it then
+get the **omitted** finding above. See [classes](reference/crate-metadata.md#classes).
 
 ## Building just the stylesheet
 

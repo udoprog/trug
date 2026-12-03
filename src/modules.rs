@@ -556,9 +556,9 @@ pub fn obtain(build: ModuleBuild, module: &Resolved) -> Result<Obtain, Error> {
 }
 
 /// Whether a `[package.metadata.trug]` table ships styles: it has `dir`,
-/// `entry` or `gate`, or no `module` key (`docs/wasm-modules.md` §2).
+/// `entry`, `gate`, `classes` or `unstyled`, or no `module` key (`docs/wasm-modules.md` §2).
 pub fn ships_styles(table: &serde_json::Value) -> bool {
-    ["dir", "entry", "gate"]
+    ["dir", "entry", "gate", "classes", "unstyled"]
         .iter()
         .any(|key| table.get(key).is_some())
         || table.get(MODULE_KEY).is_none()

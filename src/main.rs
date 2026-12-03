@@ -98,7 +98,9 @@ enum Command {
         cargo: CargoArgs,
     },
     /// Check the app's classes against its Rust: compiles the stylesheets as `build` does, without
-    /// cargo or wasm, and fails on dead, unknown or unprefixed classes and stale `[style]` entries.
+    /// cargo or wasm, and fails on dead, unknown, unprefixed or omitted classes and stale `[style]`
+    /// entries. In a library with a class module and no page, checks the module against the
+    /// library's stylesheets instead.
     Check {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -299,14 +301,27 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             for finding in &findings {
                 term.error(finding);
             }
+            let classes = match &report.library {
+                Some(library) => library.styled.len(),
+                None => report.uses.len(),
+            };
             if !findings.is_empty() {
                 return Err(format!(
-                    "trug check: {} finding{} in {} classes",
+                    "trug check: {} finding{} in {classes} classes",
                     findings.len(),
                     if findings.len() == 1 { "" } else { "s" },
-                    report.uses.len()
                 )
                 .into());
+            }
+            if let Some(library) = &report.library {
+                term.status(
+                    "Checked",
+                    &format!(
+                        "{} constants in {} against {classes} classes of {}",
+                        library.constants, library.module, library.name
+                    ),
+                );
+                return Ok(());
             }
             term.status(
                 "Checked",

@@ -1,0 +1,15 @@
+[package]
+name = "lib-classes"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+extra = []
+
+[package.metadata.trug]
+classes = "src/class.rs"
+unstyled = ["lc-hook"]
+
+[package.metadata.trug.gate]
+extra = "extra"

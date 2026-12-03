@@ -173,15 +173,17 @@ pub struct Stylesheet {
     pub size: u64,
 }
 
+/// The compiled size `outputs` of a style step records, for Sass.
+fn style_size(outputs: &Outputs) -> Option<u64> {
+    match outputs.value {
+        Value::Style { compiled, .. } => compiled,
+        _ => None,
+    }
+}
+
 impl Stylesheet {
-    fn new(style: &Style, outputs: &Outputs, root: &Path) -> Option<Self> {
-        let Value::Style {
-            compiled: Some(size),
-            ..
-        } = outputs.value
-        else {
-            return None;
-        };
+    fn new(style: &Style, size: Option<u64>, root: &Path) -> Option<Self> {
+        let size = size?;
         let source = style
             .path
             .strip_prefix(absolute(root))
@@ -685,10 +687,11 @@ impl Pipeline {
         }
         for (n, (style, .., outputs)) in styles.into_iter().enumerate() {
             let outputs = outputs.unwrap_or_default();
-            timer
-                .report
-                .stylesheets
-                .extend(Stylesheet::new(style, &outputs, &paths.root));
+            timer.report.stylesheets.extend(Stylesheet::new(
+                style,
+                style_size(&outputs),
+                &paths.root,
+            ));
             let id = StepId::Style(n);
             if reran.contains(&n) {
                 timer.report.ran.push(id);
@@ -1499,34 +1502,8 @@ fn run_style(
     inputs: &mut Inputs,
 ) -> Result<Outputs, Error> {
     {
-        let (contents, classes, compiled) = if style.scss {
-            let importer = match packages {
-                Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
-                None => crate::PackageImporter::without_cargo(Vec::new()),
-            }
-            .with_app(app);
-            let compiled = crate::compile_with_importer(
-                &style.path,
-                &importer,
-                crate::OutputStyle::Expanded,
-                source_map,
-                reporter,
-                inputs,
-            )
-            .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?;
-            let css = compiled.css;
-            let mut classes = crate::classes::css_classes(&css);
-            for class in importer.library_classes() {
-                classes.remove(&class);
-            }
-            (css, classes, Some(compiled.plain as u64))
-        } else {
-            inputs.files.insert(absolute(&style.path));
-            let css = std::fs::read_to_string(&style.path)
-                .map_err(|e| Error::Io(style.path.clone(), e))?;
-            let classes = crate::classes::css_classes(&css);
-            (css, classes, None)
-        };
+        let compiled = compile_style(style, packages, app, source_map, reporter, inputs)?;
+        let (contents, classes, compiled) = (compiled.css, compiled.own, compiled.plain);
         let stem = style
             .path
             .file_stem()
@@ -1545,6 +1522,67 @@ fn run_style(
             compiled,
         };
         Ok(outputs)
+    }
+}
+
+/// A compiled stylesheet and its classes.
+struct Compiled {
+    css: String,
+    /// For Sass, the size of the CSS without a source map.
+    plain: Option<u64>,
+    /// Every class its selectors name.
+    styled: std::collections::BTreeSet<String>,
+    /// Those of them that are the app's own: no library's.
+    own: std::collections::BTreeSet<String>,
+}
+
+/// Compiles (or reads, for plain CSS) `style`, as [`run_style`] does.
+fn compile_style(
+    style: &Style,
+    packages: Option<&Packages>,
+    app: Option<&str>,
+    source_map: bool,
+    reporter: &Reporter,
+    inputs: &mut Inputs,
+) -> Result<Compiled, Error> {
+    if style.scss {
+        let importer = match packages {
+            Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
+            None => crate::PackageImporter::without_cargo(Vec::new()),
+        }
+        .with_app(app);
+        let compiled = crate::compile_with_importer(
+            &style.path,
+            &importer,
+            crate::OutputStyle::Expanded,
+            source_map,
+            reporter,
+            inputs,
+        )
+        .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?;
+        let css = compiled.css;
+        let styled = crate::classes::css_classes(&css);
+        let mut own = styled.clone();
+        for class in importer.library_classes() {
+            own.remove(&class);
+        }
+        Ok(Compiled {
+            css,
+            plain: Some(compiled.plain as u64),
+            styled,
+            own,
+        })
+    } else {
+        inputs.files.insert(absolute(&style.path));
+        let css =
+            std::fs::read_to_string(&style.path).map_err(|e| Error::Io(style.path.clone(), e))?;
+        let styled = crate::classes::css_classes(&css);
+        Ok(Compiled {
+            own: styled.clone(),
+            css,
+            plain: None,
+            styled,
+        })
     }
 }
 
@@ -1605,6 +1643,12 @@ fn write_classes(
 pub(crate) struct Scanned {
     /// The app's own classes, as [`write_classes`] takes them.
     pub classes: std::collections::BTreeSet<String>,
+    /// Every class the compiled stylesheets style, the libraries' included.
+    pub styled: std::collections::BTreeSet<String>,
+    /// The packages shipping styles, when the page has a Cargo project.
+    pub packages: Option<Packages>,
+    /// The app's package id, when the page is a Rust app.
+    pub app: Option<String>,
     /// The app's `Cargo.toml`, when the page is a Rust app.
     pub manifest: Option<PathBuf>,
     /// The `cargo metadata` the stylesheets were compiled with.
@@ -1620,7 +1664,6 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
     let html =
         std::fs::read_to_string(&paths.target).map_err(|e| Error::Io(paths.target.clone(), e))?;
     let directives = html::directives(&html);
-    let public_url = public_url_of(request, html::public_url_base(&html).as_ref());
     let plan = Plan::new(&directives, &paths)?;
     let mut query = request.query.clone();
     query.manifest_path = Some(plan.manifest.clone());
@@ -1650,25 +1693,27 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         _ => None,
     };
     let mut classes = std::collections::BTreeSet::new();
+    let mut styled = std::collections::BTreeSet::new();
     let mut inputs = Inputs::new();
     let mut stylesheets = Vec::new();
     for style in &plan.styles {
-        let outputs = run_style(
+        let compiled = compile_style(
             style,
             packages.as_ref(),
             app_id.as_deref(),
-            &public_url,
             false,
             &request.reporter,
             &mut inputs,
         )?;
-        stylesheets.extend(Stylesheet::new(style, &outputs, &paths.root));
-        if let Value::Style { classes: found, .. } = &outputs.value {
-            classes.extend(found.iter().cloned());
-        }
+        stylesheets.extend(Stylesheet::new(style, compiled.plain, &paths.root));
+        classes.extend(compiled.own);
+        styled.extend(compiled.styled);
     }
     Ok(Scanned {
         classes,
+        styled,
+        packages,
+        app: app_id,
         manifest: plan.rust_app.then(|| absolute(&plan.manifest)),
         metadata,
         stylesheets,
@@ -2669,6 +2714,7 @@ mod tests {
             features: ["extra".to_owned()].into(),
             gate: Default::default(),
             deps: Default::default(),
+            classes: None,
         };
         let dir = package.dir.clone();
         let packages = crate::Packages::new([package]);
@@ -2750,6 +2796,7 @@ mod tests {
             dir,
             features: features.iter().map(|f| (*f).to_owned()).collect(),
             deps: Default::default(),
+            classes: None,
         }
     }
 

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use cargo_metadata::{CargoOpt, DependencyKind, Metadata, MetadataCommand, Package, PackageId};
 use sasso::{CanonicalizeContext, FsImporter, Importer};
 
+use crate::class_module::ClassModule;
+
 /// The `[package.metadata.<KEY>]` table a package opts in with.
 pub const METADATA_KEY: &str = "trug";
 
@@ -32,6 +34,8 @@ pub struct StylePackage {
     /// The packages shipping styles that this one depends on directly, by `pkg:` name, to
     /// their ids. More than one id under a name (renamed dependencies) is ambiguous.
     pub deps: BTreeMap<String, Vec<String>>,
+    /// `[package.metadata.trug] classes` and `unstyled`: the library's class module, read.
+    pub classes: Option<ClassModule>,
 }
 
 /// The packages shipping styles in an app's build, and which one each `pkg:<name>` resolves to.
@@ -394,6 +398,7 @@ fn style_package<F: AsRef<str>>(
         }
     }
     let gate = gate(package, &name, &dir, table.get("gate"))?;
+    let classes = class_module(package, &name, &root, table)?;
     Ok(Some(StylePackage {
         id: package.id.repr.clone(),
         name: normalize(&name),
@@ -406,6 +411,71 @@ fn style_package<F: AsRef<str>>(
             .collect(),
         gate,
         deps: BTreeMap::new(),
+        classes,
+    }))
+}
+
+/// `classes` and `unstyled`, the file read. `unstyled` needs `classes`.
+fn class_module(
+    package: &Package,
+    name: &str,
+    root: &Path,
+    table: &serde_json::Value,
+) -> Result<Option<ClassModule>, Error> {
+    let error = |message: String| Error::Metadata {
+        package: name.to_owned(),
+        message,
+    };
+    let unstyled = match table.get("unstyled") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| error("`unstyled` must be an array of class names".to_owned()))?,
+        Some(_) => {
+            return Err(error(
+                "`unstyled` must be an array of class names".to_owned(),
+            ));
+        }
+    };
+    let file = match table.get("classes") {
+        None if unstyled.is_empty() => return Ok(None),
+        None => return Err(error("`unstyled` needs `classes`".to_owned())),
+        Some(serde_json::Value::String(file)) => file,
+        Some(_) => return Err(error("`classes` must be a path".to_owned())),
+    };
+    let path = root.join(file);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| error(format!("classes: {}: {e}", path.display())))?;
+    let lib = package.targets.iter().find(|target| {
+        target.kind.iter().any(|kind| {
+            matches!(
+                kind,
+                cargo_metadata::TargetKind::Lib
+                    | cargo_metadata::TargetKind::RLib
+                    | cargo_metadata::TargetKind::CDyLib
+                    | cargo_metadata::TargetKind::DyLib
+            )
+        })
+    });
+    let (crate_name, module) = match lib {
+        Some(lib) => {
+            let root = lib.src_path.as_std_path();
+            let dir = root.parent().unwrap_or(Path::new(""));
+            (
+                lib.name.replace('-', "_"),
+                crate::class_module::module_path(dir, root, &path),
+            )
+        }
+        None => (name.replace('-', "_"), Vec::new()),
+    };
+    Ok(Some(ClassModule {
+        consts: crate::class_module::consts(&text),
+        path,
+        crate_name,
+        module,
+        unstyled,
     }))
 }
 

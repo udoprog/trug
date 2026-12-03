@@ -227,3 +227,116 @@ fn odd_sources_do_not_panic() {
         let _ = analyze(&classes, &file(text), &prefixed());
     }
 }
+
+fn joined(paths: Vec<Vec<String>>) -> Vec<String> {
+    paths.into_iter().map(|path| path.join("::")).collect()
+}
+
+#[test]
+fn paths_expand_use_groups_and_aliases() {
+    let source = "use sockel::{class, Button as B, ui::{self, Card}};\n\
+                  use other::*;\nuse ::lib::x as y;\nuse _ignored as _;\n\
+                  fn f() { class::BUSY; ui::thing(); y::Z; ::abs::path; \"a::b\"; let c: u8 = 1; }\n";
+    let paths = joined(rust_paths(&code(source)));
+    for expected in [
+        "sockel::class",
+        "sockel::Button",
+        "sockel::ui",
+        "sockel::ui::Card",
+        "lib::x",
+        "sockel::class::BUSY",
+        "sockel::ui::thing",
+        "lib::x::Z",
+        "abs::path",
+        "c",
+        "u8",
+    ] {
+        assert!(paths.iter().any(|p| p == expected), "{expected}: {paths:?}");
+    }
+    assert!(!paths.iter().any(|p| p == "a::b"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("other")), "{paths:?}");
+}
+
+#[test]
+fn odd_paths_do_not_panic() {
+    for source in [
+        "use",
+        "use {",
+        "use a::{",
+        "use a::{b,",
+        "use a::{{{{",
+        "::",
+        ":::",
+        "use a as",
+        "a::",
+        "use a::{b}::c;",
+        "}}}",
+        "use a::*::b;",
+    ] {
+        let _ = rust_paths(&code(source));
+    }
+    let deep = format!("use {};", "a::{".repeat(100));
+    let _ = rust_paths(&code(&deep));
+}
+
+fn module() -> ClassModule {
+    ClassModule {
+        crate_name: "lib".into(),
+        module: vec!["class".into()],
+        consts: [
+            ("BUSY", "lib-busy"),
+            ("BUTTON", "lib-button"),
+            ("HOOK", "lib-hook"),
+        ]
+        .iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect(),
+        unstyled: vec!["lib-hook".into()],
+        ..ClassModule::default()
+    }
+}
+
+#[test]
+fn omitted_classes_written_by_constant_or_literal() {
+    let module = module();
+    let styled = set(&["lib-button"]);
+    let files = vec![
+        (
+            PathBuf::from("src/a.rs"),
+            "use lib::class;\nfn f() -> &'static str { class::BUSY }\n".to_owned(),
+        ),
+        (
+            PathBuf::from("src/b.rs"),
+            "fn g() -> &'static str { \"x lib-busy\" }\n".to_owned(),
+        ),
+        (
+            PathBuf::from("src/c.rs"),
+            // Styled, a hook, someone else's BUSY, a comment and a test.
+            "fn h() { lib::class::BUTTON; lib::class::HOOK; app::BUSY; }\n\
+             // lib::class::BUSY\n#[cfg(test)]\nmod t { const X: &str = \"lib-busy\"; }\n"
+                .to_owned(),
+        ),
+    ];
+    let found = omitted(&[&module], &styled, &files);
+    assert_eq!(
+        found,
+        [Omitted {
+            class: "lib-busy".into(),
+            constants: strings(&["lib::class::BUSY"]),
+            files: vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")],
+        }]
+    );
+    let report = Report {
+        omitted: found,
+        ..Report::default()
+    };
+    let findings = report.findings();
+    assert_eq!(findings.len(), 1);
+    assert!(
+        findings[0]
+            .starts_with("omitted: .lib-busy (lib::class::BUSY) is written (src/a.rs, src/b.rs)"),
+        "{findings:?}"
+    );
+    // Everything styled: nothing omitted.
+    assert!(omitted(&[&module], &set(&["lib-button", "lib-busy"]), &files).is_empty());
+}
