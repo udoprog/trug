@@ -231,8 +231,8 @@ mod tests {
         assert_eq!(found[1].attr("href"), Some("x.png"));
         assert_eq!(found[1].attr("data-target-path"), Some("s/i"));
         assert_eq!(
-            &html[found[0].range.clone()],
-            r#"<link data-trug rel="rust" href="Cargo.toml"/>"#
+            html.get(found[0].range.clone()),
+            Some(r#"<link data-trug rel="rust" href="Cargo.toml"/>"#)
         );
     }
 

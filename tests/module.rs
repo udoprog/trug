@@ -90,6 +90,7 @@ fn build_manual_module(runtime: &Runtime) -> Loaded {
 }
 
 /// A manual of `chapters` chapters of about 3 KiB each, linking to each other's headings.
+#[allow(clippy::arithmetic_side_effects)]
 fn write_manual(root: &std::path::Path, chapters: usize) -> u64 {
     let manual = root.join("manual");
     let _ = std::fs::remove_dir_all(root);

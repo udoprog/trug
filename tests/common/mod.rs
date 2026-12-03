@@ -51,7 +51,9 @@ impl Serve {
 
     /// Waits for a stderr line containing `text` and returns it.
     pub fn wait_for(&mut self, text: &str) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(180))
+            .unwrap();
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match self.lines.recv_timeout(left) {

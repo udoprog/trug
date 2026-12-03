@@ -1047,17 +1047,19 @@ fn static_outputs(
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::Io(to.to_owned(), e))?;
     let entries = std::fs::read_dir(from).map_err(|e| Error::Io(from.to_owned(), e))?;
-    let (mut count, mut size) = (0, 0);
+    let (mut count, mut size) = (0usize, 0u64);
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(from.to_owned(), e))?;
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
             let (c, s) = copy_dir(&entry.path(), &target)?;
-            count += c;
-            size += s;
+            count = count.saturating_add(c);
+            size = size.saturating_add(s);
         } else {
-            size += std::fs::copy(entry.path(), &target).map_err(|e| Error::Io(entry.path(), e))?;
-            count += 1;
+            let copied =
+                std::fs::copy(entry.path(), &target).map_err(|e| Error::Io(entry.path(), e))?;
+            size = size.saturating_add(copied);
+            count = count.saturating_add(1);
         }
     }
     Ok((count, size))

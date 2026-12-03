@@ -240,7 +240,9 @@ fn install(
     progress: &Progress<'_>,
     pick: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Result<(), String> {
-    let parent = root.parent().expect("cache roots have a parent");
+    let parent = root
+        .parent()
+        .ok_or_else(|| format!("{}: has no parent directory", root.display()))?;
     let name = root.file_name().unwrap_or_default().to_string_lossy();
     let tmp = parent.join(format!(".{name}.tmp{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -330,10 +332,13 @@ pub(crate) fn download(
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n])
+        let chunk = buf
+            .get(..n)
+            .ok_or_else(|| format!("{url}: read more than the buffer holds"))?;
+        hasher.update(chunk);
+        file.write_all(chunk)
             .map_err(|e| format!("{}: {e}", to.display()))?;
-        done += n as u64;
+        done = done.saturating_add(n as u64);
         if last.elapsed() >= Duration::from_millis(100) {
             last = Instant::now();
             progress.reporter.emit(&Event::DownloadProgress {
@@ -364,7 +369,7 @@ pub(crate) fn extract(
     let error = |e: io::Error| format!("{}: {e}", archive.display());
     let file = File::open(archive).map_err(error)?;
     let mut tar = tar::Archive::new(GzDecoder::new(io::BufReader::new(file)));
-    let mut count = 0;
+    let mut count = 0usize;
     for entry in tar.entries().map_err(error)? {
         let mut entry = entry.map_err(error)?;
         if !entry.header().entry_type().is_file() {
@@ -383,7 +388,7 @@ pub(crate) fn extract(
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         entry.unpack(&to).map_err(error)?;
-        count += 1;
+        count = count.saturating_add(1);
     }
     Ok(count)
 }

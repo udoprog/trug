@@ -233,7 +233,7 @@ pub fn features_module(package: &StylePackage) -> String {
 }
 
 fn quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
+    let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('"');
     for c in value.chars() {
         match c {

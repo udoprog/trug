@@ -204,7 +204,12 @@ impl Term {
                 {
                     live.detail = Some(match total {
                         Some(total) if total > 0 => {
-                            format!("{} / {} ({}%)", size(done), size(total), done * 100 / total)
+                            format!(
+                                "{} / {} ({}%)",
+                                size(done),
+                                size(total),
+                                done.saturating_mul(100).checked_div(total).unwrap_or(0)
+                            )
                         }
                         _ => size(done),
                     });
@@ -254,7 +259,7 @@ impl Term {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match &mut state.proxy {
                 Some((at, held)) if at.elapsed() < PROXY_WARNING_EVERY => {
-                    *held += 1;
+                    *held = held.saturating_add(1);
                     return;
                 }
                 proxy => proxy
@@ -279,7 +284,7 @@ impl Term {
             let _ = state.out.flush();
             state.drawn = false;
         }
-        state.generation += 1;
+        state.generation = state.generation.wrapping_add(1);
         let start = live.is_some();
         state.live = live;
         if start {
@@ -420,7 +425,11 @@ fn shown(paths: &[std::path::PathBuf], show: impl Fn(&std::path::Path) -> String
         .collect::<Vec<_>>()
         .join(", ");
     if paths.len() > CHANGED_SHOWN {
-        let _ = write!(text, " and {} more", paths.len() - CHANGED_SHOWN);
+        let _ = write!(
+            text,
+            " and {} more",
+            paths.len().saturating_sub(CHANGED_SHOWN)
+        );
     }
     text
 }
@@ -511,7 +520,7 @@ fn reused(steps: &[StepId]) -> String {
             StepId::Output => ("output", "output"),
         };
         match kinds.iter_mut().find(|(kind, ..)| *kind == one) {
-            Some((.., count)) => *count += 1,
+            Some((.., count)) => *count = count.saturating_add(1),
             None => kinds.push((one, many, 1)),
         }
     }
@@ -595,7 +604,7 @@ fn gzip_size(path: &Path, size: u64) -> Option<u64> {
         for entry in std::fs::read_dir(path).ok()? {
             let entry = entry.ok()?;
             let len = entry.metadata().ok()?.len();
-            total += gzip_size(&entry.path(), len)?;
+            total = gzip_size(&entry.path(), len)?.saturating_add(total);
         }
         return Some(total);
     }

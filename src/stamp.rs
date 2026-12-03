@@ -362,7 +362,7 @@ mod tests {
 
     /// A slot whose one run read `inputs`, written before it started.
     fn ran_once(inputs: Inputs) -> Slot<u32> {
-        std::thread::sleep(RACY_MARGIN * 2);
+        std::thread::sleep(RACY_MARGIN.saturating_mul(2));
         let mut slot = Slot::default();
         ran(&mut slot, inputs, false, Ok(1));
         slot
@@ -453,7 +453,7 @@ mod tests {
             |_| [0; 32],
         );
         assert!(slot.reuse(&key(), &walk()).is_none());
-        std::thread::sleep(RACY_MARGIN * 2);
+        std::thread::sleep(RACY_MARGIN.saturating_mul(2));
         ran(&mut slot, inputs.clone(), true, Ok(1));
         assert!(slot.reuse(&key(), &walk()).is_none());
         ran(&mut slot, inputs.clone(), false, Ok(1));

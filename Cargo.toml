@@ -16,6 +16,17 @@ categories = ["development-tools", "wasm"]
 members = ["crates/trug-include", "crates/trug-manual", "crates/trug-module"]
 exclude = [".claude", ".kanban", "target", "tests/fixtures", "tests/modules"]
 
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 base64 = "0.22.1"
