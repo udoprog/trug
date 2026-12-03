@@ -15,7 +15,7 @@ app compiles it in:
 
 ```toml
 [build-dependencies]
-trug-include = "0.1"
+trug-include = "0.2"
 ```
 
 ```rust
@@ -39,8 +39,8 @@ package; a build script that relies on that prints its own
 `cargo::rerun-if-changed` lines.
 
 Outside trug (`cargo build`, `cargo test`, clippy, rust-analyzer)
-`TRUG_INCLUDE_DIR` is unset. [`include`] then writes the `fallback` you give
-and prints a `cargo::warning`, so those builds still compile. When it is set
+`TRUG_INCLUDE_DIR` is unset. [`include`] then quietly writes the `fallback`
+you give, so those builds still compile. When it is set
 but holds no such file, no module included it, and [`include`] fails with
 an error that says so.
 

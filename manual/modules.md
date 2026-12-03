@@ -89,7 +89,7 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-trug-module = "0.1"
+trug-module = "0.2"
 
 [package.metadata.trug.module]
 abi = "1.1"
@@ -116,7 +116,9 @@ trug_module::export!(run);
 ```
 
 - `input.config()` decodes the `[[module]]` entry's `config` table into your
-  struct using `musli`. `input.package` gives the app's package metadata (name,
+  struct using `musli`, and fails on a key the struct has no field for, so a
+  misspelt key is reported rather than ignored. `input.config_lenient()` skips
+  such keys. `input.package` gives the app's package metadata (name,
   version, repository), or `None` for a static site without a Rust app;
   `input.release` tells you whether this is a `--release` build.
 - `ctx` is the module's interface to trug: `read`, `read_to_string`, `list`,
@@ -153,7 +155,7 @@ it with `include_str!` or `include!`:
 
 ```toml
 [build-dependencies]
-trug-include = "0.1"
+trug-include = "0.2"
 ```
 
 ```rust

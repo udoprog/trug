@@ -37,7 +37,9 @@ Structured data crosses the ABI as JSON, encoded and decoded with
 [`musli::json`]. A module's own types derive [`musli::Decode`]; the
 re-exported [`musli`] needs `#[musli(crate = trug_module::musli)]`, or the
 module can depend on `musli` itself. Fields are matched by name, and an
-optional field needs `#[musli(default)]`.
+optional field needs `#[musli(default)]`. A config key the struct has no
+field for fails [`Input::config`], so a misspelt key is not ignored;
+[`Input::config_lenient`] skips it instead.
 
 The module crate opts in with `crate-type = ["cdylib", "rlib"]` and:
 
@@ -64,5 +66,7 @@ so that trug loads it too. A trug speaking `H.h` loads a module built for
 [`musli::json`]: https://docs.rs/musli/latest/musli/json/index.html
 [`musli::Decode`]: https://docs.rs/musli/latest/musli/trait.Decode.html
 [`musli`]: https://docs.rs/musli/latest/musli/index.html
+[`Input::config`]: https://docs.rs/trug-module/latest/trug_module/struct.Input.html#method.config
+[`Input::config_lenient`]: https://docs.rs/trug-module/latest/trug_module/struct.Input.html#method.config_lenient
 [`export!`]: https://docs.rs/trug-module/latest/trug_module/macro.export.html
 [`ABI`]: https://docs.rs/trug-module/latest/trug_module/constant.ABI.html

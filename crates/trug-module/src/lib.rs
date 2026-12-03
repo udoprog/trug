@@ -34,7 +34,9 @@
 //! [`musli::json`]. A module's own types derive [`musli::Decode`]; the
 //! re-exported [`musli`] needs `#[musli(crate = trug_module::musli)]`, or the
 //! module can depend on `musli` itself. Fields are matched by name, and an
-//! optional field needs `#[musli(default)]`.
+//! optional field needs `#[musli(default)]`. A config key the struct has no
+//! field for fails [`Input::config`], so a misspelt key is not ignored;
+//! [`Input::config_lenient`] skips it instead.
 //!
 //! The module crate opts in with `crate-type = ["cdylib", "rlib"]` and:
 //!
@@ -55,6 +57,7 @@
 //! | `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
 //! | `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
 
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use musli::alloc::Global;
@@ -121,17 +124,146 @@ pub struct Input {
 impl Input {
     /// Decodes the `config` table of the module's `[[module]]` entry as `T`.
     ///
-    /// An entry without `config` decodes as an empty table.
+    /// An entry without `config` decodes as an empty table. When `T` is a
+    /// struct, a key it has no field for fails with an error naming it, so a
+    /// misspelt key is not silently ignored; [`Input::config_lenient`] skips
+    /// such keys instead.
     pub fn config<'de, T>(&'de self) -> Result<T, Error>
     where
         T: Decode<'de, Text, Global>,
     {
+        let fields = Fields::default();
+        let value = self.decode(&fields)?;
+
+        if fields.entered.get() {
+            let seen = fields.seen.borrow();
+            let unknown = self
+                .config
+                .as_map()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|(key, _)| key.as_str())
+                .filter(|key| !seen.iter().any(|seen| seen == key))
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>();
+
+            if !unknown.is_empty() {
+                let s = if unknown.len() == 1 { "" } else { "s" };
+                return Err(Error::Other(format!(
+                    "bad config: unknown key{s} {}",
+                    unknown.join(", ")
+                )));
+            }
+        }
+
+        Ok(value)
+    }
+
+    /// Decodes the `config` table like [`Input::config`], skipping keys `T`
+    /// has no field for.
+    pub fn config_lenient<'de, T>(&'de self) -> Result<T, Error>
+    where
+        T: Decode<'de, Text, Global>,
+    {
+        self.decode(&Fields::default())
+    }
+
+    fn decode<'de, T>(&'de self, fields: &Fields) -> Result<T, Error>
+    where
+        T: Decode<'de, Text, Global>,
+    {
         let decoded = if self.config.is_empty() {
-            musli::json::from_slice(b"{}").map_err(|e| e.to_string())
+            musli::json::Encoding::new().from_slice_with(fields, b"{}")
         } else {
-            musli::value::decode_text(&self.config).map_err(|e| e.to_string())
+            musli::value::decode_text_with(fields, &self.config)
         };
         decoded.map_err(|e| Error::Other(format!("bad config: {e}")))
+    }
+}
+
+/// A decoding context that records the fields decoded into the outermost
+/// struct, which is what [`Input::config`] checks the config's keys against.
+#[derive(Default)]
+struct Fields {
+    /// Structs entered and not yet left.
+    depth: Cell<usize>,
+    /// Maps, sequences and the like entered and not yet left.
+    nesting: Cell<usize>,
+    /// Whether an outermost struct was entered.
+    entered: Cell<bool>,
+    seen: RefCell<Vec<String>>,
+}
+
+/// As deep as [`musli`]'s default context lets input nest.
+const NESTING_LIMIT: usize = 128;
+
+impl musli::Context for &Fields {
+    type Error = String;
+    type Mark = ();
+    type Allocator = Global;
+
+    fn clear(self) {}
+
+    fn advance(self, _: usize) {}
+
+    fn mark(self) -> Self::Mark {}
+
+    fn restore(self, _: &Self::Mark) {}
+
+    fn alloc(self) -> Self::Allocator {
+        Global::new()
+    }
+
+    fn custom<E>(self, error: E) -> Self::Error
+    where
+        E: 'static + Send + Sync + std::error::Error,
+    {
+        error.to_string()
+    }
+
+    fn message<M>(self, message: M) -> Self::Error
+    where
+        M: fmt::Display,
+    {
+        message.to_string()
+    }
+
+    fn enter_nesting(self) -> Result<(), Self::Error> {
+        let nesting = self.nesting.get();
+
+        if nesting >= NESTING_LIMIT {
+            return Err(format!("nested deeper than {NESTING_LIMIT} levels"));
+        }
+
+        self.nesting.set(nesting.saturating_add(1));
+        Ok(())
+    }
+
+    fn leave_nesting(self) {
+        self.nesting.set(self.nesting.get().saturating_sub(1));
+    }
+
+    fn enter_struct(self, _: &'static str) {
+        let depth = self.depth.get();
+
+        if depth == 0 {
+            self.entered.set(true);
+        }
+
+        self.depth.set(depth.saturating_add(1));
+    }
+
+    fn leave_struct(self) {
+        self.depth.set(self.depth.get().saturating_sub(1));
+    }
+
+    fn enter_named_field<F>(self, _: &'static str, field: F)
+    where
+        F: fmt::Display,
+    {
+        if self.depth.get() == 1 {
+            self.seen.borrow_mut().push(field.to_string());
+        }
     }
 }
 
@@ -437,7 +569,7 @@ mod tests {
             br#"{"config":{"greeting":"hi","extra":[1]},"package":{"name":"a","version":"1","repository":null},"release":true}"#,
         )?;
         assert_eq!(
-            input.config::<Config<'_>>()?,
+            input.config_lenient::<Config<'_>>()?,
             Config {
                 greeting: "hi",
                 count: None
@@ -452,6 +584,52 @@ mod tests {
         #[derive(Decode)]
         struct Nothing {}
         assert!(input.config::<Nothing>().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn config_rejects_unknown_keys() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, PartialEq, Decode)]
+        struct Inner {
+            #[musli(default)]
+            x: Option<u32>,
+        }
+
+        #[derive(Debug, PartialEq, Decode)]
+        struct Outer {
+            #[musli(default)]
+            source: Option<String>,
+            #[musli(default)]
+            inner: Option<Inner>,
+        }
+
+        let input: Input = musli::json::from_slice(
+            br#"{"config":{"source":"m","inner":{"x":1},"items":[{"a":1}]}}"#,
+        )?;
+        let Err(error) = input.config::<Outer>() else {
+            panic!("an unknown key decoded");
+        };
+        assert_eq!(error.to_string(), "bad config: unknown key `items`");
+
+        let input: Input =
+            musli::json::from_slice(br#"{"config":{"sorce":"m","inner":{"x":1},"y":2}}"#)?;
+        let Err(error) = input.config::<Outer>() else {
+            panic!("unknown keys decoded");
+        };
+        assert_eq!(error.to_string(), "bad config: unknown keys `sorce`, `y`");
+
+        let input: Input = musli::json::from_slice(br#"{"config":{"source":"m","inner":{}}}"#)?;
+        assert_eq!(
+            input.config::<Outer>()?,
+            Outer {
+                source: Some("m".into()),
+                inner: Some(Inner { x: None }),
+            }
+        );
+
+        let input: Input = musli::json::from_slice(br#"{"config":{"a":1,"b":2}}"#)?;
+        let map = input.config::<std::collections::BTreeMap<String, u32>>()?;
+        assert_eq!(map.len(), 2);
         Ok(())
     }
 

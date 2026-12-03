@@ -2,6 +2,7 @@
 name = "trug-site"
 edition = "2024"
 publish = false
+repository = "https://github.com/udoprog/trug"
 
 [workspace]
 

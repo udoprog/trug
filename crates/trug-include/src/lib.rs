@@ -12,7 +12,7 @@
 //!
 //! ```toml
 //! [build-dependencies]
-//! trug-include = "0.1"
+//! trug-include = "0.2"
 //! ```
 //!
 //! ```rust,no_run
@@ -36,8 +36,8 @@
 //! `cargo::rerun-if-changed` lines.
 //!
 //! Outside trug (`cargo build`, `cargo test`, clippy, rust-analyzer)
-//! `TRUG_INCLUDE_DIR` is unset. [`include`] then writes the `fallback` you give
-//! and prints a `cargo::warning`, so those builds still compile. When it is set
+//! `TRUG_INCLUDE_DIR` is unset. [`include`] then quietly writes the `fallback`
+//! you give, so those builds still compile. When it is set
 //! but holds no such file, no module included it, and [`include`] fails with
 //! an error that says so.
 //!
@@ -143,15 +143,7 @@ fn include_with(
                 Err(e) => return Err(Error::Io(from, e)),
             }
         }
-        None => {
-            writeln!(
-                cargo,
-                "cargo::warning={INCLUDE_DIR} is not set, so this is not a trug build; \
-                 {path} is a fallback"
-            )
-            .map_err(stdout)?;
-            fallback.to_vec()
-        }
+        None => fallback.to_vec(),
     };
     // An unchanged file keeps its modification time, so what compiles it in is not rebuilt.
     if std::fs::read(&to).is_ok_and(|old| old == bytes) {
@@ -217,18 +209,13 @@ mod tests {
     }
 
     #[test]
-    fn unset_writes_the_fallback_and_warns() {
+    fn unset_writes_the_fallback() {
         let root = temp("fallback");
         let mut cargo = Vec::new();
         let to = include_with(None, &root, "m.json", b"{}", &mut cargo).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"{}");
         let cargo = String::from_utf8(cargo).unwrap();
-        assert!(cargo.starts_with("cargo::rerun-if-env-changed=TRUG_INCLUDE_DIR\n"));
-        assert!(
-            cargo.contains("cargo::warning=TRUG_INCLUDE_DIR is not set"),
-            "{cargo}"
-        );
-        assert!(!cargo.contains("rerun-if-changed="), "{cargo}");
+        assert_eq!(cargo, "cargo::rerun-if-env-changed=TRUG_INCLUDE_DIR\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

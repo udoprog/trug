@@ -1,5 +1,5 @@
 use musli::Decode;
-use trug_module::{Context, Input, Kind};
+use trug_module::{Context, Error, Input, Kind};
 
 use crate::render::{self, Options};
 
@@ -54,16 +54,27 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
     let mut files = Vec::new();
     collect(ctx, source, "", DEPTH, &mut files)?;
 
+    let blob = config.blob.or_else(|| {
+        let repository = input.package.as_ref()?.repository.as_deref()?;
+        Some(blob_of(repository))
+    });
+
     let options = Options {
         prefix: config.route.as_deref().unwrap_or("#/manual/"),
         source,
-        blob: config.blob.as_deref(),
+        blob: blob.as_deref(),
         more: config.more.as_deref().unwrap_or("More pages"),
     };
 
-    let render::Rendered { manual, files } = render::manual(&files, &options, &mut |path| {
-        ctx.read(path).map_err(String::from)
-    })?;
+    let render::Rendered { manual, files } =
+        render::manual(&files, &options, &mut |path| match ctx.read(path) {
+            Ok(data) => Ok(data),
+            Err(Error::Denied(message)) => Err(format!(
+                "{message}; add {:?} to the module's `read`",
+                grant_for(path)
+            )),
+            Err(error) => Err(error.to_string()),
+        })?;
 
     for (path, data) in &files {
         ctx.write(path, data)?;
@@ -87,6 +98,21 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         files.len()
     ));
     Ok(())
+}
+
+/// The blob URL of a repository's default branch.
+fn blob_of(repository: &str) -> String {
+    let repository = repository.trim_end_matches('/');
+    let repository = repository.strip_suffix(".git").unwrap_or(repository);
+    format!("{repository}/blob/HEAD/")
+}
+
+/// A `read` grant that covers `path` and its siblings.
+fn grant_for(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/**"),
+        None => path.to_owned(),
+    }
 }
 
 /// Every markdown file under `dir` of `source`, by its path relative to `source`.
@@ -122,3 +148,25 @@ fn collect(
 }
 
 trug_module::export!(run, abi = (1, 1));
+
+#[cfg(test)]
+mod tests {
+    use super::{blob_of, grant_for};
+
+    #[test]
+    fn blob_defaults_from_the_repository() {
+        for repository in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/",
+            "https://github.com/o/r.git",
+        ] {
+            assert_eq!(blob_of(repository), "https://github.com/o/r/blob/HEAD/");
+        }
+    }
+
+    #[test]
+    fn grants_cover_the_directory() {
+        assert_eq!(grant_for("images/a/wsl.png"), "images/a/**");
+        assert_eq!(grant_for("logo.png"), "logo.png");
+    }
+}

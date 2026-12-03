@@ -210,6 +210,33 @@ fn runs_trug_manual() {
         error.contains(r#"deliver = "inline": expected "include" or "dist""#),
         "{error}"
     );
+
+    let error = runtime
+        .run(
+            &loaded,
+            &Arc::new(manual_sandbox(&root)),
+            br#"{"config":{"sorce":"manual"},"package":null,"release":true}"#,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bad config: unknown key `sorce`"), "{error}");
+
+    write_manual(&root, 20);
+    let outcome = runtime
+        .run(
+            &loaded,
+            &Arc::new(manual_sandbox(&root)),
+            br#"{"config":{"deliver":"dist"},"package":{"name":"app","version":"1.0.0","repository":"https://example.com/o/r.git"},"release":true}"#,
+        )
+        .unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&outcome.files["manual.json"]).unwrap();
+    let pages = manual["pages"].as_array().unwrap();
+    let reference = pages.iter().find(|p| p["route"] == "reference/").unwrap();
+    let html = reference["html"].as_str().unwrap();
+    assert!(
+        html.contains(r#"href="https://example.com/o/r/blob/HEAD/src/lib.rs""#),
+        "{html}"
+    );
 }
 
 #[test]
@@ -269,6 +296,10 @@ fn trug_manual_ships_images() {
         .to_string();
     assert!(
         error.contains("manual/README.md: broken link `../secret/x.gif`"),
+        "{error}"
+    );
+    assert!(
+        error.contains(r#"add "secret/**" to the module's `read`"#),
         "{error}"
     );
     assert!(

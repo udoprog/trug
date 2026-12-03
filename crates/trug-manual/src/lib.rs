@@ -25,24 +25,33 @@
 //!
 //! ## The module
 //!
-//! In `Trug.toml`:
+//! In `Trug.toml`, for a site in a subdirectory of the repository it
+//! documents:
 //!
 //! ```toml
 //! [[module]]
 //! package = "trug-manual"
-//! version = "0.1"
+//! version = "0.3"
+//! root = ".."
 //! read = ["manual/**/*.md", "images/**"]
-//! config = { source = "manual", blob = "https://github.com/udoprog/trug/blob/main/" }
+//! config = { source = "manual" }
 //! ```
+//!
+//! `root` is the repository, so that paths in the manual are paths in it and
+//! the default `blob` URL is right. `read` grants the manual's markdown and
+//! every file its images embed; an image outside it fails the build and names
+//! the grant to add. `source` is the manual's directory under `root`.
 //!
 //! | key | default | |
 //! |---|---|---|
 //! | `source` | `"manual"` | the manual's directory, relative to the module's root |
 //! | `route` | `"#/manual/"` | the prefix of every page's route |
-//! | `blob` | none | the URL of the module's root; links leaving the manual are made relative to it, and fail the build without it |
+//! | `blob` | `<repository>/blob/HEAD/` | the URL of the module's root; links leaving the manual are made relative to it. The default takes the app package's `repository`; without either, such links fail the build |
 //! | `deliver` | `"include"` | `"include"` hands the manual to the app's build as Rust to compile in; `"dist"` writes it to `dist` as JSON to fetch |
 //! | `out` | `"manual.rs"`, `"manual.json"` with `dist` | the file's path in the include set or in `dist` |
 //! | `more` | `"More pages"` | the title of the navigation group holding pages the contents don't reach |
+//!
+//! A key not in the table fails the build, so a misspelt one is not ignored.
 //!
 //! `source/README.md` is the contents page. Each of its second-level headings
 //! starts a navigation group of the pages it links to. A page another listed
@@ -54,8 +63,7 @@
 //! An image, `![WSL](../images/wsl.png)`, is resolved from its page like a
 //! link. The file is written to `dist` at its path relative to the module's
 //! root (`images/wsl.png`), once however many pages embed it, and the `<img>`
-//! gets that site-relative `src`. The `read` grant must cover the files images
-//! embed, as `images/**` does above, and one that is missing, ungranted or
+//! gets that site-relative `src`. An image that is missing, ungranted or
 //! outside the root fails the build. PNG, GIF, JPEG, WebP and SVG images also
 //! get `width` and `height` from their header; other formats go without.
 //! Images with a URL scheme are left alone, and a plain link to an image goes
@@ -73,10 +81,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! trug-manual = { version = "0.1", default-features = false }
+//! trug-manual = { version = "0.3", default-features = false }
 //!
 //! [build-dependencies]
-//! trug-include = "0.1"
+//! trug-include = "0.2"
 //! ```
 //!
 //! ```rust,no_run
@@ -101,7 +109,7 @@
 //! requests and decodes `manual.json` in the browser instead:
 //!
 //! ```toml
-//! trug-manual = { version = "0.1", default-features = false, features = ["client"] }
+//! trug-manual = { version = "0.3", default-features = false, features = ["client"] }
 //! ```
 //!
 //! Elsewhere, [`Manual::from_json`] decodes it, with the `json` feature
