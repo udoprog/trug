@@ -13,7 +13,7 @@ it leaves in `dist`.
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |
 | `wasm-bindgen` | the page is an app | `wasm-bindgen --target web --no-typescript` on the wasm cargo built. |
 | `wasm-opt` | an app, `--release`, and `[build] wasm_opt` is not `false` | Runs `wasm-opt -Oz` on `wasm-bindgen`'s output. If `wasm-opt` is unavailable, trug prints a warning and stages the unoptimized `.wasm`. |
-| `output` | always | Copies the app's wasm and JS, the static files and icons into staging, and writes `index.html`. |
+| `output` | always | Copies the app's wasm and JS, the static files and icons into staging, writes `index.html` (and its `[build] not_found` copy), and writes the [manifest](#the-manifest). |
 | `swap` | always | Replaces `dist` with staging. |
 
 The page is an app when it has a `rel="rust"` directive or a `Cargo.toml`
@@ -48,12 +48,47 @@ are removed by the next build and by `trug clean`.
 | Directories | their `data-target-path` | `copy-dir` directives |
 | Files | their `href` or `data-target-path` | `copy-file` directives |
 | Module files | `<dir>/<path>` as the module names them | `[[module]]` entries |
+| Not-found page | `[build] not_found` | a copy of `index.html`, when it is set |
+| Manifest | `.trug/manifest.json` | what the build wrote; see below |
 
 - `<name>` is the stem of the wasm cargo built: for a `cdylib`, the library
   name with `-` written as `_`.
 - `<hash>` is the first 16 hex digits of the file's SHA-256 hash, so a filename
   changes whenever its contents change.
-- A module writing a file another step also writes is an error.
+- A module writing a file another step also writes is an error, and so is
+  any step writing the `not_found` path or anything under `.trug`.
+
+## The manifest
+
+`dist/.trug/manifest.json` describes the build for tools that put its output
+into something larger, such as a site generator that wraps its own pages
+around the app, so they need not parse `index.html` or guess at file names:
+
+```json
+{
+  "version": 1,
+  "public_url": "/",
+  "index": "index.html",
+  "not_found": "404.html",
+  "head": "<title>App</title>\n<link rel=\"modulepreload\" href=\"/app-1f2e….js\" crossorigin>…",
+  "app": { "js": "app-1f2e….js", "wasm": "app_bg-9a8b….wasm" },
+  "files": [
+    { "path": "404.html", "kind": "html", "size": 512, "sha256": "…" },
+    { "path": "app-1f2e….js", "kind": "js", "size": 20480, "sha256": "…" },
+    …
+  ]
+}
+```
+
+| Field | Holds |
+| --- | --- |
+| `version` | The manifest's format, `1`. It goes up when a field changes meaning or goes away; new fields may be added without it. |
+| `public_url` | The prefix of every URL in the page. |
+| `index` | The page, relative to `dist`: `index.html`. |
+| `not_found` | The `[build] not_found` copy, or `null`. |
+| `head` | What is between the page's `<head>` and `</head>`, trimmed: the stylesheets, the app's loader and the page's own head content, ready to put into another page's `<head>`. |
+| `app` | The app's `js` and `wasm`, relative to `dist`, or `null` when the page has no Rust app. |
+| `files` | Every file in `dist` but the manifest, by `path` (relative, `/`-separated): its `kind` (`html`, `js`, `wasm`, `style`, `icon`, `asset` for a file in a copied directory, `file` for a copied file or a hook's, `module`), its `size` in bytes, and the hex SHA-256 of its contents. |
 
 ## Build caches
 

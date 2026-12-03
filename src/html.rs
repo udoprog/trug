@@ -210,6 +210,30 @@ pub fn replace(html: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     out
 }
 
+/// What is between `<head>` and `</head>`, trimmed; `None` without a head element.
+pub fn head_inner(html: &str) -> Option<&str> {
+    let mut at = 0;
+    let open = loop {
+        let tag = next_tag(html, &mut at)?;
+        if tag.name == "head" {
+            break tag;
+        }
+    };
+    let close = loop {
+        let tag = next_tag(html, &mut at)?;
+        let text = html.get(tag.range.clone())?.as_bytes();
+        let name = text.get(2..).unwrap_or_default();
+        let name_len = name
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if text.starts_with(b"</") && name.get(..name_len)?.eq_ignore_ascii_case(b"head") {
+            break tag;
+        }
+    };
+    Some(html.get(open.range.end..close.range.start)?.trim())
+}
+
 /// Where to insert head content when there is no directive to take the place of: before `</head>`.
 pub fn head_end(html: &str) -> usize {
     find_ci(html, 0, "</head").unwrap_or(0)
@@ -308,5 +332,23 @@ mod tests {
             ),
             "aXc"
         );
+    }
+
+    #[test]
+    fn head_inner_is_the_head_elements_contents() {
+        let html = "<!DOCTYPE html><HTML><Head lang=x>\n<title>a</title>\n<script>'</head>'</script>\n</HEAD><body><header>h</header></body></html>";
+        assert_eq!(
+            head_inner(html),
+            Some("<title>a</title>\n<script>'</head>'</script>")
+        );
+        assert_eq!(
+            head_inner("<html><body><header></header></body></html>"),
+            None
+        );
+        assert_eq!(
+            head_inner("<head><a></header></head>"),
+            Some("<a></header>")
+        );
+        assert_eq!(head_inner("<head></head>"), Some(""));
     }
 }

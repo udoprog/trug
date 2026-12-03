@@ -47,6 +47,29 @@ Every URL trug writes into `index.html` then starts with `/app/`, and the
 attribute is dropped from the output. `--public-url /app/` does the same from
 the command line and wins over the page.
 
+## Publishing to a static host
+
+`trug build` prints the absolute path of `dist` as its one line on stdout, so
+a CI job can upload whatever `Trug.toml` names without repeating it:
+
+```sh
+dist=$(trug build --release | tail -n 1)
+```
+
+GitHub Pages and similar hosts have no single-page app fallback: a path with
+no file is a 404. Set `not_found` and trug writes a copy of `index.html` there,
+which those hosts serve for every unknown path, so the app can route on the
+path instead of the `#` fragment:
+
+```toml
+[build]
+not_found = "404.html"
+```
+
+The copy needs an absolute public URL, as above, since it is served at every
+path. Tools that build around the app read `dist/.trug/manifest.json` for its
+`<head>` content and files; see [The build and dist](reference/dist.md#the-manifest).
+
 ## Copying files and assets
 
 Only what the directives name ends up in `dist`. Everything else beside

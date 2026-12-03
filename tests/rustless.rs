@@ -463,3 +463,83 @@ fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&site);
 }
+
+#[test]
+fn not_found_copy_manifest_and_dist_on_stdout() {
+    let site = work_dir().join("outputs");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    let html = "<!DOCTYPE html>\n<html><head>\n<base data-trug-public-url href=\"/\">\n<title>t</title>\n<link data-trug rel=\"copy-file\" href=\"robots.txt\">\n</head><body>hi</body></html>\n";
+    std::fs::write(site.join("index.html"), html).unwrap();
+    std::fs::write(site.join("robots.txt"), "robots").unwrap();
+    std::fs::write(
+        site.join("Trug.toml"),
+        "[build]\ndist = \"out\"\nnot_found = \"404.html\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+        .current_dir(&site)
+        .env("TRUG_CACHE_DIR", site.join("cache"))
+        .args(["build", "--offline", "--public-url", "/app/"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dist = site.join("out");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().last().map(PathBuf::from), Some(dist.clone()));
+
+    let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
+    assert!(index.contains("<base href=\"/app/\">"), "{index}");
+    assert_eq!(
+        std::fs::read_to_string(dist.join("404.html")).unwrap(),
+        index
+    );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dist.join(".trug/manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["public_url"], "/app/");
+    assert_eq!(manifest["index"], "index.html");
+    assert_eq!(manifest["not_found"], "404.html");
+    assert_eq!(manifest["app"], serde_json::Value::Null);
+    let head = manifest["head"].as_str().unwrap();
+    assert!(head.starts_with("<base href=\"/app/\">"), "{head}");
+    assert!(head.ends_with("<title>t</title>"), "{head}");
+    let files: Vec<_> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("404.html", "html"),
+            ("index.html", "html"),
+            ("robots.txt", "file")
+        ]
+    );
+
+    // A copy-file of the same name conflicts with the not_found copy.
+    std::fs::write(site.join("404.html"), "mine").unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        html.replace("robots.txt", "404.html"),
+    )
+    .unwrap();
+    let output = run(&site);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`[build] not_found` writes 404.html"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dist.join("404.html")).unwrap(),
+        index
+    );
+}

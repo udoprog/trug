@@ -51,6 +51,9 @@ pub struct Build {
     pub dist: Option<PathBuf>,
     /// Run `wasm-opt -Oz` on `--release` builds; true by default.
     pub wasm_opt: Option<bool>,
+    /// A path inside dist, such as `404.html`, that gets a copy of the built index.html: the
+    /// page static hosts like GitHub Pages serve for unknown paths.
+    pub not_found: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -810,7 +813,7 @@ root = ".."
 
     #[test]
     fn keys_are_serdes_field_names() {
-        assert_eq!(keys::<Build>(), ["target", "dist", "wasm_opt"]);
+        assert_eq!(keys::<Build>(), ["target", "dist", "wasm_opt", "not_found"]);
         assert!(keys::<Config>().contains(&"module"));
         assert!(!keys::<Config>().contains(&"modules"));
         assert_eq!(keys::<ModuleLimits>().len(), 5);

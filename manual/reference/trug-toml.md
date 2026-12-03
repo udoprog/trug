@@ -27,6 +27,7 @@ version = ">=0.2"
 target = "web/index.html"
 dist = "web/dist"
 wasm_opt = true
+not_found = "404.html"
 
 [[hooks]]
 stage = "pre_build"
@@ -81,6 +82,17 @@ existed does not know it either, and reports `trug` as an unknown field.
 | `target` | path | `"index.html"` | The page to build. Its directives' `href`s are relative to it. |
 | `dist` | path | `dist` beside `target` | The output directory. `-d` on the command line overrides it. |
 | `wasm_opt` | bool | `true` | Run `wasm-opt -Oz` on `--release` builds. `false` stages the wasm as wasm-bindgen wrote it. Dev builds never run wasm-opt. |
+| `not_found` | path | none | A path inside `dist`, such as `"404.html"`, that gets a copy of the built `index.html`. See below. |
+
+Static hosts such as GitHub Pages serve `404.html` for a path that has no file,
+so with `not_found = "404.html"` the app loads at every path and can route on
+the path rather than on `location.hash`. The copy is the same page, so its
+URLs must not depend on where it is served from: give it an absolute public
+URL (`/`, or `/repo/` for a Pages project site; see `--public-url` and
+`<base data-trug-public-url>`). `not_found` must be a relative path inside
+`dist`; it cannot be `index.html` or anything under `.trug`, and a build step
+that writes the same path is an error. `trug serve` already answers such
+paths with `index.html` itself, so this only matters for the host.
 
 ## hooks
 

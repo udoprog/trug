@@ -253,6 +253,8 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             })?;
             term.finished(&report, release, start.elapsed(), true);
+            // The one line on stdout, for scripts: `dist=$(trug build | tail -n 1)`.
+            println!("{}", report.dist.display());
         }
         Command::Serve {
             config,

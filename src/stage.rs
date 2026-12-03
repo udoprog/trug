@@ -171,6 +171,16 @@ fn check(steps: &[(StepId, &Outputs)]) -> Result<(), Error> {
                 )));
             }
             let overlap = |other: &Path| path.starts_with(other) || other.starts_with(path);
+            if id == StepId::Output
+                && path != Path::new("index.html")
+                && let Some((other, ..)) = written.iter().find(|(other, ..)| overlap(other))
+            {
+                return Err(Error::Html(format!(
+                    "`[build] not_found` writes {}, which another build step already wrote as {}",
+                    path.display(),
+                    other.display()
+                )));
+            }
             if let StepId::Module(_) = id {
                 let earlier = written.iter().find(|(other, ..)| overlap(other));
                 if let Some((_, other_id, other)) = earlier {

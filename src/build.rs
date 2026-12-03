@@ -889,14 +889,34 @@ impl Pipeline {
                 &public_url,
                 extra,
             );
-            let output = Outputs::default().file(
-                "index.html",
-                Blob::Bytes(out.into_bytes().into()),
-                OutputKind::Html,
-            );
+            let not_found = request
+                .config
+                .build
+                .not_found
+                .as_deref()
+                .map(crate::manifest::not_found_path)
+                .transpose()?;
+            let page: Arc<[u8]> = out.as_bytes().into();
+            let mut output =
+                Outputs::default().file("index.html", Blob::Bytes(page.clone()), OutputKind::Html);
+            if let Some(path) = &not_found {
+                output = output.file(path.clone(), Blob::Bytes(page), OutputKind::Html);
+            }
+            let assets = assets.cloned();
             steps.push((StepId::Output, output));
             let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-            stage(&steps, staging.path())
+            let files = stage(&steps, staging.path())?;
+            crate::manifest::write(
+                staging.path(),
+                &crate::manifest::Input {
+                    public_url: &public_url,
+                    html: &out,
+                    not_found: not_found.as_deref(),
+                    assets: assets.as_ref(),
+                    outputs: &files,
+                },
+            )?;
+            Ok(files)
         })?;
 
         timer.step("swap", false, || {

@@ -78,7 +78,13 @@ fn full_app_dist_layout() {
     assert!(names.contains(&"static".to_owned()));
     assert!(!names.contains(&"data".to_owned()));
     assert!(names.contains(&"snippets".to_owned()));
-    assert_eq!(names.len(), 9, "{names:?}");
+    assert!(names.contains(&".trug".to_owned()));
+    assert_eq!(names.len(), 10, "{names:?}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dist.join(".trug/manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["app"]["js"], js.as_str());
+    assert_eq!(manifest["app"]["wasm"], wasm.as_str());
+    assert_eq!(manifest["public_url"], "/app/");
     let snippets = dist.join("snippets");
     let snippet_dir = listing(&snippets).remove(0);
     assert!(snippets.join(snippet_dir).join("inline0.js").exists());

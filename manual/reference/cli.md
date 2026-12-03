@@ -52,6 +52,14 @@ wasm-bindgen (and wasm-opt for `--release`), writes `index.html`, and swaps the
 result in for `dist`. A failure at any step leaves `dist` as it was. See
 [The build and dist](dist.md).
 
+Progress and the summary go to stderr. On success, the one line `trug build`
+prints to stdout (the last, if hooks print there too) is the absolute path of
+`dist`, so a script or CI job need not repeat `[build] dist`:
+
+```sh
+dist=$(trug build --release | tail -n 1)
+```
+
 | Flag | Default | Does |
 | --- | --- | --- |
 | `-c`, `--config FILE` | `Trug.toml` | The `Trug.toml` to build with. Without `-c`, a missing `Trug.toml` falls back to a `Trunk.toml` in the current directory (see [Trug.toml](trug-toml.md)); without either, the defaults are used, with the current directory as the project root. A file named with `-c` that does not exist is an error. |

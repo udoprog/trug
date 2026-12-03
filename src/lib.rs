@@ -162,6 +162,7 @@ pub mod hooks;
 pub mod html;
 pub mod importer;
 pub mod inputs;
+mod manifest;
 pub mod module;
 pub mod modules;
 pub mod packages;
