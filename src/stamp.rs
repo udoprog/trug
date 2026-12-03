@@ -90,14 +90,23 @@ impl Walk {
 
     /// Every file below `dir` with its metadata, in order; `None` when `dir` is missing.
     fn tree(&self, dir: &Path) -> Option<Hash> {
+        self.tree_newest(dir).map(|(hash, _)| hash)
+    }
+
+    /// [`Walk::tree`], with the newest mtime among the files and directories it walked. A
+    /// directory's mtime moves when an entry is added or removed, so a skipped child (dist's
+    /// staging sibling, say) moves its parent's; `dir`'s own counts only when it is a file.
+    fn tree_newest(&self, dir: &Path) -> Option<(Hash, Option<SystemTime>)> {
         let mut hasher = Sha256::new();
         if dir.is_file() {
-            hasher.update(format!("{:?}", meta(dir)));
-            return Some(hasher.finalize().into());
+            let meta = meta(dir);
+            hasher.update(format!("{meta:?}"));
+            return Some((hasher.finalize().into(), meta.and_then(|m| m.mtime)));
         }
         if !dir.is_dir() {
             return None;
         }
+        let mut newest = None;
         let mut pending = vec![dir.to_owned()];
         let mut files = Vec::new();
         while let Some(at) = pending.pop() {
@@ -110,17 +119,23 @@ impl Walk {
                     continue;
                 }
                 match entry.file_type() {
-                    Ok(t) if t.is_dir() => pending.push(path),
+                    Ok(t) if t.is_dir() => {
+                        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                        newest = newest.max(mtime);
+                        pending.push(path);
+                    }
                     _ => files.push(path),
                 }
             }
         }
         files.sort();
         for file in files {
+            let meta = meta(&file);
+            newest = newest.max(meta.and_then(|m| m.mtime));
             hasher.update(file.as_os_str().as_encoded_bytes());
-            hasher.update(format!("{:?}", meta(&file)));
+            hasher.update(format!("{meta:?}"));
         }
-        Some(hasher.finalize().into())
+        Some((hasher.finalize().into(), newest))
     }
 }
 
@@ -214,14 +229,22 @@ impl Stamps {
             .chain(inputs.dirs.iter().map(|p| (p, Kind::Dir)))
             .chain(inputs.trees.iter().map(|p| (p, Kind::Tree)));
         for (path, kind) in all {
-            if let Some(Meta {
-                mtime: Some(mtime), ..
-            }) = meta(path)
-                && mtime >= since
-            {
-                racy = true;
-            }
-            entries.push((path.clone(), kind, Stamp::take(kind, path, walk)));
+            let (stamp, mtime) = match kind {
+                // Its walked entries, not its root: see `Walk::tree_newest`.
+                Kind::Tree => {
+                    let tree = walk.tree_newest(path);
+                    (
+                        Stamp::Tree(tree.map(|(hash, _)| hash)),
+                        tree.and_then(|(_, t)| t),
+                    )
+                }
+                _ => (
+                    Stamp::take(kind, path, walk),
+                    meta(path).and_then(|m| m.mtime),
+                ),
+            };
+            racy |= mtime.is_some_and(|mtime| mtime >= since);
+            entries.push((path.clone(), kind, stamp));
         }
         for path in guards {
             entries.push((path.clone(), Kind::File, Stamp::File(meta(path), None)));
@@ -428,6 +451,50 @@ mod tests {
         assert!(tree.reuse(&key(), &walk()).is_none());
         std::fs::write(dir.join("new.txt"), "").unwrap();
         assert!(listed.reuse(&key(), &walk()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trees_are_racy_by_what_they_walk_not_their_root() {
+        let dir = temp("racy-tree");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "a").unwrap();
+        std::thread::sleep(RACY_MARGIN.saturating_mul(2));
+        let inputs = Inputs {
+            trees: [dir.clone()].into(),
+            ..Inputs::default()
+        };
+        let run = |slot: &mut Slot<u32>, during: &dyn Fn()| {
+            let _ = slot.run(
+                key(),
+                &walk(),
+                |seen| {
+                    during();
+                    seen.inputs = inputs.clone();
+                    Ok::<_, ()>(1)
+                },
+                |_| [0; 32],
+            );
+        };
+        // A staging sibling made and removed while it ran moves only the root's mtime.
+        let mut slot = Slot::default();
+        run(&mut slot, &|| {
+            let staging = dir.join(".dist.trug-1");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::remove_dir(&staging).unwrap();
+        });
+        assert!(slot.reuse(&key(), &walk()).is_some());
+        // A file added below it, or one removed, is racy.
+        std::thread::sleep(RACY_MARGIN.saturating_mul(2));
+        run(&mut slot, &|| {
+            std::fs::write(dir.join("sub/b.txt"), "b").unwrap()
+        });
+        assert!(slot.reuse(&key(), &walk()).is_none());
+        std::thread::sleep(RACY_MARGIN.saturating_mul(2));
+        run(&mut slot, &|| {
+            std::fs::remove_file(dir.join("sub/b.txt")).unwrap()
+        });
+        assert!(slot.reuse(&key(), &walk()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

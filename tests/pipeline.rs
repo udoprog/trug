@@ -385,6 +385,35 @@ fn declared_hooks_leave_cargo_reused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+// A build script makes the app's package a watched tree, and dist and its staging sibling sit in
+// that directory, moving its mtime as each build starts: with nothing before cargo, that falls
+// within cargo's racy margin, yet an unchanged rebuild still reuses cargo.
+#[test]
+#[ignore]
+fn dist_inside_a_built_package_leaves_cargo_reused() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut builder) = full_app_with("pipeline-dist-inside", Some(""), |app| {
+        std::fs::write(app.join("build.rs"), "fn main() {}\n").unwrap();
+        let html = std::fs::read_to_string(app.join("index.html")).unwrap();
+        let html: String = html
+            .lines()
+            .filter(|line| !line.contains("rel=\"scss\"") && !line.contains("rel=\"css\""))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(app.join("index.html"), html).unwrap();
+    });
+    let dist = builder.request.config.paths(&builder.request.root).dist;
+    assert_eq!(dist, root.join("app/dist"));
+    builder.build();
+    for _ in 0..3 {
+        let again = builder.build();
+        assert_eq!(again.started, ["output", "swap"], "{:?}", again.ran);
+        assert!(again.reused.contains(&StepId::Cargo), "{:?}", again.reused);
+    }
+    builder.assert_fresh();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The bytes of the wasm in `dist`.
 fn dist_wasm(dist: &Path) -> Vec<u8> {
     snapshot(dist)
