@@ -28,8 +28,11 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: site
-      - uses: udoprog/actions@trug
+          workspaces: |
+            .
+            site
+      - run: cargo install --path . --locked
+      - run: trug check -c site/Trug.toml --locked
       - run: trug build -c site/Trug.toml --release --locked --public-url /trug/
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5

@@ -7,7 +7,7 @@ repository = "https://github.com/udoprog/trug"
 [workspace]
 
 [dependencies]
-sockel = { version = "0.7", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual"] }
+sockel = { path = "/home/me/repo/sockel", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual"] }
 trug-manual = { version = "0.3.0", path = "../crates/trug-manual", default-features = false }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
@@ -15,11 +15,7 @@ web-sys = { version = "0.3.107", features = ["Clipboard", "Document", "Element",
 yew = { version = "0.23.0", features = ["csr"] }
 
 [build-dependencies]
-sockel-build = "0.7"
 trug-include = { version = "0.2.0", path = "../crates/trug-include" }
-
-[dev-dependencies]
-sockel-build = "0.7"
 
 # sockel's `manual` takes trug-manual from crates.io: share this repository's
 # copy, so the site's `include!()` manual is the type sockel's `ManualRef` takes.

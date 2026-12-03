@@ -2,6 +2,10 @@
 target = "index.html"
 dist = "dist"
 
+[style]
+classes = "src/style.rs"
+prefix = "site-"
+
 # install.sh is rendered by the reinstallme-trug module.
 [[module]]
 package = "reinstallme-trug"

@@ -44,3 +44,10 @@ jobs:
       with:
         components: rustfmt
     - run: cargo fmt --check --all
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo run --release --locked -- check -c site/Trug.toml --locked

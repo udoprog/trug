@@ -456,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinned"
@@ -546,12 +546,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "sasso"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de32df330f2607c02458791223064ee98752e719e6f85804953229533c32448"
-
-[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -625,25 +619,13 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sockel"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6ba26ae49194bb756bb5f94cef460ab0a1a189829cdfb4379634ea5d124531c"
+version = "0.10.1"
 dependencies = [
  "js-sys",
- "sockel-build",
  "trug-manual",
  "wasm-bindgen",
  "web-sys",
  "yew",
-]
-
-[[package]]
-name = "sockel-build"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbada1096fefcde5df1e2d9eeb1c1904f41ab439a791702e135d28ba099422ff"
-dependencies = [
- "sasso",
 ]
 
 [[package]]
@@ -828,7 +810,6 @@ name = "trug-site"
 version = "0.0.0"
 dependencies = [
  "sockel",
- "sockel-build",
  "trug-include",
  "trug-manual",
  "wasm-bindgen",
