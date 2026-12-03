@@ -11,6 +11,13 @@ fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests/rustless")
 }
 
+/// Locks `site`'s modules to this repo's `Cargo.lock`. A fresh offline resolve sees only the
+/// downloaded crates, and fails once the index has yanked the versions that were built here.
+fn seed_lock(site: &std::path::Path) {
+    let lock = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+    std::fs::copy(lock, site.join("Trug.lock")).unwrap();
+}
+
 fn run(site: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_trug"))
         .current_dir(site)
@@ -187,6 +194,7 @@ fn a_module_reads_above_trug_toml_through_root() {
     let _ = std::fs::remove_dir_all(&repo);
     let site = repo.join("site");
     std::fs::create_dir_all(&site).unwrap();
+    seed_lock(&site);
     let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/hello");
     std::fs::write(repo.join("name.txt"), "world\n").unwrap();
     std::fs::write(site.join("index.html"), "<html><head></head></html>").unwrap();
@@ -266,6 +274,7 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
     let _ = std::fs::remove_dir_all(&repo);
     let site = repo.join("site");
     std::fs::create_dir_all(&site).unwrap();
+    seed_lock(&site);
     let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/hello");
     std::fs::write(
         site.join("index.html"),
