@@ -19,79 +19,85 @@ impl Directive {
     }
 }
 
-pub fn directives(html: &str) -> Vec<Directive> {
-    let bytes = html.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while let Some(offset) = html[i..].find('<') {
-        let start = i + offset;
-        let rest = &html[start..];
+/// A tag found by [`next_tag`].
+struct Tag<'a> {
+    /// The tag name, lowercased.
+    name: String,
+    /// The whole tag, `<` to `>`.
+    range: Range<usize>,
+    /// The text between the name and the closing `>`.
+    attrs: &'a str,
+}
+
+/// The next tag at or after `*at` outside comments, scripts and styles, moving `*at` past it.
+/// `None` at the end of the document or at a tag that is never closed.
+fn next_tag<'a>(html: &'a str, at: &mut usize) -> Option<Tag<'a>> {
+    loop {
+        let offset = html.get(*at..)?.find('<')?;
+        let start = at.checked_add(offset)?;
+        let rest = html.get(start..)?;
         if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(html.len(), |end| start + end + 3);
-            continue;
-        }
-        let name_len = rest[1..]
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        let name = rest[1..1 + name_len].to_ascii_lowercase();
-        if name == "script" || name == "style" {
-            let close = format!("</{name}");
-            i = match find_ci(html, start, &close) {
-                Some(at) => at + close.len(),
+            *at = match rest.find("-->") {
+                Some(end) => start.checked_add(end)?.checked_add("-->".len())?,
                 None => html.len(),
             };
             continue;
         }
-        let Some(end) = tag_end(bytes, start) else {
-            break;
-        };
-        if name == "link" {
-            let attrs = attributes(&html[start + 5..end]);
+        let after = rest.strip_prefix('<')?;
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        let name = after.get(..name_len)?.to_ascii_lowercase();
+        if name == "script" || name == "style" {
+            let close = format!("</{name}");
+            *at = find_ci(html, start, &close)
+                .and_then(|found| found.checked_add(close.len()))
+                .unwrap_or(html.len());
+            continue;
+        }
+        let end = tag_end(html.as_bytes(), start)?;
+        let attrs_start = start.checked_add(1)?.checked_add(name_len)?;
+        let attrs = html.get(attrs_start..end)?;
+        *at = end.checked_add(1)?;
+        return Some(Tag {
+            name,
+            range: start..*at,
+            attrs,
+        });
+    }
+}
+
+pub fn directives(html: &str) -> Vec<Directive> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(tag) = next_tag(html, &mut at) {
+        if tag.name == "link" {
+            let attrs = attributes(tag.attrs);
             if attrs.iter().any(|(key, _)| key == "data-trug") {
                 found.push(Directive {
-                    range: start..end + 1,
+                    range: tag.range,
                     attrs,
                 });
             }
         }
-        i = end + 1;
     }
     found
 }
 
 /// The `<base data-trug-public-url>` tag, if the document has one.
 pub fn public_url_base(html: &str) -> Option<Directive> {
-    let bytes = html.as_bytes();
-    let mut i = 0;
-    while let Some(offset) = html[i..].find('<') {
-        let start = i + offset;
-        let rest = &html[start..];
-        if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(html.len(), |end| start + end + 3);
-            continue;
-        }
-        let name_len = rest[1..]
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        let name = rest[1..1 + name_len].to_ascii_lowercase();
-        if name == "script" || name == "style" {
-            let close = format!("</{name}");
-            i = find_ci(html, start, &close).map_or(html.len(), |at| at + close.len());
-            continue;
-        }
-        let end = tag_end(bytes, start)?;
-        if name == "base" {
-            let attrs = attributes(&html[start + 5..end]);
+    let mut at = 0;
+    while let Some(tag) = next_tag(html, &mut at) {
+        if tag.name == "base" {
+            let attrs = attributes(tag.attrs);
             if attrs.iter().any(|(key, _)| key == "data-trug-public-url") {
                 return Some(Directive {
-                    range: start..end + 1,
+                    range: tag.range,
                     attrs,
                 });
             }
         }
-        i = end + 1;
     }
     None
 }
@@ -123,9 +129,14 @@ fn push_attr(out: &mut String, key: &str, value: &str) {
 }
 
 fn find_ci(html: &str, from: usize, needle: &str) -> Option<usize> {
-    let hay = html.as_bytes();
-    (from..hay.len().saturating_sub(needle.len() - 1))
-        .find(|&at| hay[at..at + needle.len()].eq_ignore_ascii_case(needle.as_bytes()))
+    if needle.is_empty() {
+        return Some(from);
+    }
+    html.as_bytes()
+        .get(from..)?
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))?
+        .checked_add(from)
 }
 
 fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -141,68 +152,61 @@ fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn attributes(text: &str) -> Vec<(String, String)> {
-    let bytes = text.as_bytes();
+fn attributes(mut text: &str) -> Vec<(String, String)> {
     let mut attrs = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        let key_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if key_start == i {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        let key_len = text
+            .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+            .unwrap_or(text.len());
+        let Some((key, rest)) = text.split_at_checked(key_len) else {
+            break;
+        };
+        if key.is_empty() {
             break;
         }
-        let key = text[key_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                let from = i + 1;
-                i = from;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                value = text[from..i].to_owned();
-                i += 1;
+        text = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let mut value = "";
+        if let Some(rest) = text.strip_prefix('=') {
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let quoted = rest
+                .strip_prefix('"')
+                .map(|inner| (inner, '"'))
+                .or_else(|| rest.strip_prefix('\'').map(|inner| (inner, '\'')));
+            if let Some((inner, quote)) = quoted {
+                let (inside, after) = inner.split_once(quote).unwrap_or((inner, ""));
+                value = inside;
+                text = after;
             } else {
-                let from = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                value = text[from..i].to_owned();
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                (value, text) = rest.split_at_checked(end).unwrap_or((rest, ""));
             }
         }
-        attrs.push((key, value));
+        attrs.push((key.to_ascii_lowercase(), value.to_owned()));
     }
     attrs
 }
 
-/// Replaces each range with its text; ranges must not overlap.
+/// Replaces each range with its text; ranges must not overlap, and ranges that do or that fall
+/// outside the document are skipped.
 pub fn replace(html: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
     for (range, text) in edits {
-        out.push_str(&html[at..range.start]);
+        let Some(before) = html.get(at..range.start) else {
+            continue;
+        };
+        if html.get(range.clone()).is_none() {
+            continue;
+        }
+        out.push_str(before);
         out.push_str(&text);
         at = range.end;
     }
-    out.push_str(&html[at..]);
+    out.push_str(html.get(at..).unwrap_or_default());
     out
 }
 
@@ -267,5 +271,42 @@ mod tests {
     fn quoted_gt_does_not_end_a_tag() {
         let html = r#"<link data-trug rel="x" title="a>b">"#;
         assert_eq!(directives(html)[0].attr("title"), Some("a>b"));
+    }
+
+    #[test]
+    fn survives_unicode_and_truncated_input() {
+        let html = "é<link data-trug rel='ü' href=ä>ö<link data-trug rel=\"x";
+        let found = directives(html);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].attr("rel"), Some("ü"));
+        assert_eq!(found[0].attr("href"), Some("ä"));
+        for end in 0..=html.len() {
+            if let Some(prefix) = html.get(..end) {
+                directives(prefix);
+                public_url_base(prefix);
+                head_end(prefix);
+            }
+        }
+        assert_eq!(directives("<").len(), 0);
+        assert_eq!(directives("<!--").len(), 0);
+        assert_eq!(directives("<script>").len(), 0);
+        assert_eq!(
+            attributes("a b= c='d"),
+            vec![
+                ("a".to_owned(), String::new()),
+                ("b".to_owned(), "c='d".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_skips_bad_ranges() {
+        assert_eq!(
+            replace(
+                "abc",
+                vec![(1..2, "X".into()), (1..3, "Y".into()), (5..6, "Z".into())]
+            ),
+            "aXc"
+        );
     }
 }
