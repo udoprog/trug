@@ -59,6 +59,7 @@ so that trug loads it too. A trug speaking `H.h` loads a module built for
 |---|---|
 | `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
 | `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
+| `1.2` | [`Context::style_section`], [`Input::dir`], and `pkg:<crate>/<path>` reads with [`Input::packages`]; a module that calls `style_section` declares `abi = "1.2"` |
 
 [`Context`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html
 [`Context::write`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html#method.write
@@ -70,3 +71,6 @@ so that trug loads it too. A trug speaking `H.h` loads a module built for
 [`Input::config_lenient`]: https://docs.rs/trug-module/latest/trug_module/struct.Input.html#method.config_lenient
 [`export!`]: https://docs.rs/trug-module/latest/trug_module/macro.export.html
 [`ABI`]: https://docs.rs/trug-module/latest/trug_module/constant.ABI.html
+[`Context::style_section`]: https://docs.rs/trug-module/latest/trug_module/struct.Context.html#method.style_section
+[`Input::dir`]: https://docs.rs/trug-module/latest/trug_module/struct.Input.html#structfield.dir
+[`Input::packages`]: https://docs.rs/trug-module/latest/trug_module/struct.Input.html#structfield.packages

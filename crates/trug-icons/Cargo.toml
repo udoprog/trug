@@ -1,10 +1,10 @@
 [package]
 name = "trug-icons"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "A trug module that bundles a project's SVG icons into dist under hashed names and generates a typed style::Icon enum."
-documentation = "https://docs.rs/trug-icons"
+documentation = "https://docs.rs/trug"
 readme = "README.md"
 homepage = "https://udoprog.github.io/trug/"
 repository = "https://github.com/udoprog/trug"
@@ -24,7 +24,7 @@ capabilities = ["read"]
 [dependencies]
 musli = { version = "0.2.1", features = ["json"] }
 sha2 = "0.11.2"
-trug-module = { version = "0.3.0", path = "../trug-module" }
+trug-module = { version = "0.4.0", path = "../trug-module" }
 
 [lints.clippy]
 unwrap_used = "deny"
