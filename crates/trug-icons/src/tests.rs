@@ -1,0 +1,218 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use super::*;
+
+fn svg(set: Option<&str>, path: &str, bytes: &str) -> Svg {
+    let name = path.rsplit('/').next().unwrap();
+    Svg {
+        set: set.map(str::to_owned),
+        stem: name.strip_suffix(".svg").unwrap().to_owned(),
+        path: path.to_owned(),
+        bytes: bytes.as_bytes().to_vec(),
+    }
+}
+
+fn options<'a>(dynamic: &'a [String]) -> Options<'a> {
+    Options {
+        dir: ".",
+        out: "icons",
+        dynamic,
+    }
+}
+
+#[test]
+fn variant_names_from_stems() {
+    assert_eq!(variant_name("x-mark").unwrap(), "XMark");
+    assert_eq!(variant_name("arrow-down-24").unwrap(), "ArrowDown24");
+    assert_eq!(variant_name("chevron_up").unwrap(), "ChevronUp");
+    assert_eq!(variant_name("a--b").unwrap(), "AB");
+    assert_eq!(variant_name("eyeSlash").unwrap(), "EyeSlash");
+    assert_eq!(variant_name("x").unwrap(), "X");
+    for bad in ["", "-", "24-solid", "x.mark", "x mark", "é", "self", "_"] {
+        assert!(variant_name(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn an_invalid_stem_names_the_file() {
+    let error = plan(
+        vec![svg(None, "icons/24-solid.svg", "<svg/>")],
+        &options(&[]),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("icons/24-solid.svg: has no Rust variant name"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_clash_names_both_files() {
+    let error = plan(
+        vec![
+            svg(None, "icons/x-mark.svg", "a"),
+            svg(None, "icons/x_mark.svg", "b"),
+        ],
+        &options(&[]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "icons/x-mark.svg and icons/x_mark.svg both give the variant Icon::XMark; rename one"
+    );
+    let error = plan(
+        vec![
+            svg(None, "icons/x-mark.svg", "a"),
+            svg(Some("kit"), "pkg:kit/icons/x-mark.svg", "b"),
+        ],
+        &options(&[]),
+    )
+    .unwrap_err();
+    assert!(
+        error.ends_with("or leave it out of the set's filter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn hashed_names_follow_contents_only() {
+    let a = hashed_name("x-mark", b"<svg/>");
+    // `printf "<svg/>" | sha256sum`, as trug's own hashed_name gives.
+    assert_eq!(a, "x-mark-d4dc56669143034f.svg");
+    assert_eq!(hashed_name("x-mark", b"<svg/>"), a);
+    assert_ne!(hashed_name("x-mark", b"<svg />"), a);
+}
+
+#[test]
+fn from_name_only_for_dynamic_icons() {
+    let svgs = || {
+        vec![
+            svg(None, "icons/flag-red.svg", "r"),
+            svg(None, "icons/flag-blue.svg", "b"),
+            svg(None, "icons/x-mark.svg", "x"),
+        ]
+    };
+    let none = plan(svgs(), &options(&[])).unwrap();
+    assert!(!none.section.contains("from_name"), "{}", none.section);
+    let dynamic = ["flag-*".to_owned()];
+    let some = plan(svgs(), &options(&dynamic)).unwrap();
+    assert!(
+        some.section
+            .contains("\"flag-red\" => Some(Self::FlagRed),")
+    );
+    assert!(
+        some.section
+            .contains("\"flag-blue\" => Some(Self::FlagBlue),")
+    );
+    assert!(!some.section.contains("\"x-mark\""), "{}", some.section);
+}
+
+#[test]
+fn urls_carry_the_entry_dir_and_out() {
+    let svgs = || vec![svg(None, "icons/x.svg", "x")];
+    let at = |dir, out| {
+        let planned = plan(
+            svgs(),
+            &Options {
+                dir,
+                out,
+                dynamic: &[],
+            },
+        )
+        .unwrap();
+        let (file, _) = planned.files[0].clone();
+        let url = planned
+            .section
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Self::X => \""))
+            .unwrap()
+            .trim_end_matches("\",")
+            .to_owned();
+        (file, url)
+    };
+    let hashed = hashed_name("x", b"x");
+    assert_eq!(
+        at(".", "icons"),
+        (format!("icons/{hashed}"), format!("icons/{hashed}"))
+    );
+    assert_eq!(
+        at("static/app", "icons/"),
+        (
+            format!("icons/{hashed}"),
+            format!("static/app/icons/{hashed}")
+        )
+    );
+    assert_eq!(at(".", "."), (hashed.clone(), hashed.clone()));
+}
+
+#[test]
+fn section_snapshot() {
+    let dynamic = ["flag".to_owned()];
+    let planned = plan(
+        vec![
+            svg(None, "icons/x-mark.svg", "<svg>x</svg>"),
+            svg(None, "icons/flag.svg", "<svg>f</svg>"),
+        ],
+        &options(&dynamic),
+    )
+    .unwrap();
+    let x = hashed_name("x-mark", b"<svg>x</svg>");
+    let f = hashed_name("flag", b"<svg>f</svg>");
+    assert_eq!(
+        planned.files,
+        [
+            (format!("icons/{f}"), b"<svg>f</svg>".to_vec()),
+            (format!("icons/{x}"), b"<svg>x</svg>".to_vec()),
+        ]
+    );
+    assert_eq!(
+        planned.section,
+        format!(
+            r#"/// The project's icons, each a file in `dist`: render one as an element whose
+/// `--icon` custom property is `url(<url>)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Icon {{
+    /// `icons/flag.svg`
+    Flag,
+    /// `icons/x-mark.svg`
+    XMark,
+}}
+
+impl Icon {{
+    /// The icon's URL, relative to the app's public URL.
+    pub(crate) const fn url(self) -> &'static str {{
+        match self {{
+            Self::Flag => "icons/{f}",
+            Self::XMark => "icons/{x}",
+        }}
+    }}
+
+    /// The icon whose file stem is `name`, among those listed in `dynamic`.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {{
+        match name {{
+            "flag" => Some(Self::Flag),
+            _ => None,
+        }}
+    }}
+}}
+"#
+        )
+    );
+}
+
+#[test]
+fn no_icons_is_an_empty_enum() {
+    let planned = plan(Vec::new(), &options(&[])).unwrap();
+    assert!(planned.files.is_empty());
+    assert!(planned.section.contains("pub(crate) enum Icon {\n}"));
+}
+
+#[test]
+fn glob_matching() {
+    assert!(matches("chevron-*", "chevron-up"));
+    assert!(matches("*", "x"));
+    assert!(matches("a*b*c", "abxc"));
+    assert!(!matches("chevron-*", "x-mark"));
+    assert!(matches("x-mark", "x-mark"));
+    assert!(!matches("x-mark", "x-mark-2"));
+}

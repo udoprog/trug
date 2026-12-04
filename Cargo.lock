@@ -2702,6 +2702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "trug-icons"
+version = "0.1.0"
+dependencies = [
+ "musli",
+ "sha2 0.11.2",
+ "trug-module",
+]
+
+[[package]]
 name = "trug-include"
 version = "0.2.0"
 

@@ -1,0 +1,233 @@
+//! `trug-icons` is a [trug](https://crates.io/crates/trug) build module that
+//! bundles a project's SVG icons into `dist` under content-hashed names and
+//! adds a typed `Icon` enum to the app's generated style module
+//! (`src/style.rs`), so an icon is named in Rust and fetched by the browser.
+//!
+//! ```toml
+//! [[module]]
+//! package = "trug-icons"
+//! path = "../trug/crates/trug-icons"
+//! read = ["icons/*.svg"]
+//!
+//! [module.config]
+//! dir = "icons"           # the project's icon folder; "icons" by default
+//! out = "icons"           # where they go in dist, below the entry's `dir`
+//! dynamic = ["flag-*"]    # icons the app looks up by name at runtime
+//! ```
+//!
+//! Each `<name>.svg` in `dir` becomes `<out>/<name>-<hash>.svg` in `dist` and
+//! one variant of
+//!
+//! ```rust,ignore
+//! pub(crate) enum Icon { XMark, .. }
+//!
+//! impl Icon {
+//!     /// The icon's URL, relative to the app's public URL.
+//!     pub(crate) const fn url(self) -> &'static str;
+//!     /// Only when `dynamic` is set: the icons it matches, by file stem.
+//!     pub(crate) fn from_name(name: &str) -> Option<Self>;
+//! }
+//! ```
+//!
+//! Every icon in `dir` is bundled; the enum is `pub(crate)` so rustc warns of
+//! the variants the app never constructs. The app renders an icon as an
+//! element whose `--icon` custom property is `url(<url>)`, styled by a rule it
+//! owns, such as:
+//!
+//! ```scss
+//! .icon {
+//!     display: inline-block;
+//!     height: 1em;
+//!     aspect-ratio: 1;
+//!     mask: var(--icon) center / contain no-repeat;
+//!     background-color: currentColor;
+//! }
+//! ```
+//!
+//! Variant names are the file stem in UpperCamelCase, split at `-` and `_`:
+//! `x-mark.svg` is `XMark`. A stem that gives no Rust identifier, or two files
+//! giving the same variant, fail the build naming the files.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use sha2::{Digest, Sha256};
+
+mod module;
+
+/// One SVG file found for the enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Svg {
+    /// The set it came from: `None` for the project's own folder, else the
+    /// name of the crate that ships it.
+    pub set: Option<String>,
+    /// The file's name without `.svg`.
+    pub stem: String,
+    /// The path it was read from, as errors and doc comments name it.
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What a run produces: the files for `dist` and the style section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    /// Paths relative to the module's `dir` in `dist`, with their bytes.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The Rust items for the app's generated style module.
+    pub section: String,
+}
+
+/// How the enum is laid out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options<'a> {
+    /// The `[[module]]` entry's `dir` in `dist`, as trug passes it: `.` for
+    /// the root.
+    pub dir: &'a str,
+    /// Where the files go below `dir`; `icons` by default.
+    pub out: &'a str,
+    /// Patterns (`*` matches any run of characters) of the stems that get a
+    /// `from_name` arm.
+    pub dynamic: &'a [String],
+}
+
+/// `stem` in UpperCamelCase, split at `-` and `_`: `x-mark` is `XMark`.
+pub fn variant_name(stem: &str) -> Result<String, String> {
+    let bad = || {
+        "has no Rust variant name: use ASCII letters, digits, `-` and `_`, \
+             starting with a letter"
+            .to_owned()
+    };
+    let mut name = String::with_capacity(stem.len());
+    for part in stem.split(['-', '_']) {
+        let mut chars = part.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if !part.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(bad());
+        }
+        name.push(first.to_ascii_uppercase());
+        name.extend(chars);
+    }
+    match name.chars().next() {
+        Some(first) if first.is_ascii_alphabetic() && name != "Self" => Ok(name),
+        _ => Err(bad()),
+    }
+}
+
+/// `stem-<the first 16 hex digits of the sha256 of contents>.svg`, as trug
+/// names its own hashed assets.
+pub fn hashed_name(stem: &str, contents: &[u8]) -> String {
+    let digest = Sha256::digest(contents);
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("{stem}-{hex}.svg")
+}
+
+/// Whether `pattern`, where `*` matches any run of characters, matches all of
+/// `text`.
+pub fn matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return pattern == text;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => {
+                rest = rest
+                    .get(at.saturating_add(part.len())..)
+                    .unwrap_or_default()
+            }
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// The files and the style section for `svgs`.
+pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
+    let out = options.out.trim_matches('/');
+    let mut variants: BTreeMap<String, (Svg, String)> = BTreeMap::new();
+    for svg in svgs {
+        let name = variant_name(&svg.stem).map_err(|e| format!("{}: {e}", svg.path))?;
+        if let Some((other, _)) = variants.get(&name) {
+            return Err(format!(
+                "{} and {} both give the variant Icon::{name}; rename one{}",
+                other.path,
+                svg.path,
+                if other.set.is_some() || svg.set.is_some() {
+                    " or leave it out of the set's filter"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let file = hashed_name(&svg.stem, &svg.bytes);
+        let file = if out.is_empty() || out == "." {
+            file
+        } else {
+            format!("{out}/{file}")
+        };
+        variants.insert(name, (svg, file));
+    }
+
+    let prefix = match options.dir.trim_matches('/') {
+        "" | "." => String::new(),
+        dir => format!("{dir}/"),
+    };
+
+    let mut section = String::new();
+    section.push_str(
+        "/// The project's icons, each a file in `dist`: render one as an element whose\n\
+         /// `--icon` custom property is `url(<url>)`.\n",
+    );
+    section.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n");
+    section.push_str("pub(crate) enum Icon {\n");
+    for (name, (svg, _)) in &variants {
+        let _ = writeln!(section, "    /// `{}`", svg.path);
+        let _ = writeln!(section, "    {name},");
+    }
+    section.push_str("}\n\nimpl Icon {\n");
+    section.push_str("    /// The icon's URL, relative to the app's public URL.\n");
+    section.push_str("    pub(crate) const fn url(self) -> &'static str {\n");
+    section.push_str("        match self {\n");
+    for (name, (_, file)) in &variants {
+        let _ = writeln!(section, "            Self::{name} => \"{prefix}{file}\",");
+    }
+    section.push_str("        }\n    }\n");
+
+    let dynamic: Vec<_> = variants
+        .iter()
+        .filter(|(_, (svg, _))| options.dynamic.iter().any(|p| matches(p, &svg.stem)))
+        .collect();
+    if !options.dynamic.is_empty() {
+        section.push_str(
+            "\n    /// The icon whose file stem is `name`, among those listed in `dynamic`.\n",
+        );
+        section.push_str("    pub(crate) fn from_name(name: &str) -> Option<Self> {\n");
+        section.push_str("        match name {\n");
+        for (name, (svg, _)) in &dynamic {
+            let _ = writeln!(section, "            {:?} => Some(Self::{name}),", svg.stem);
+        }
+        section.push_str("            _ => None,\n        }\n    }\n");
+    }
+    section.push_str("}\n");
+
+    let files = variants
+        .into_values()
+        .map(|(svg, file)| (file, svg.bytes))
+        .collect();
+    Ok(Planned { files, section })
+}
+
+#[cfg(test)]
+mod tests;
