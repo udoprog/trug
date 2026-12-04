@@ -68,11 +68,11 @@ fn static_page_with_a_module() {
         serde_json::from_slice(&std::fs::read(dist.join("built/tiny.txt")).unwrap()).unwrap();
     assert_eq!(
         built,
-        serde_json::json!({ "config": { "n": 1 }, "package": null, "release": false, "dir": "built" })
+        serde_json::json!({ "config": { "n": 1 }, "package": null, "release": false, "dir": "built", "packages": {} })
     );
     assert_eq!(
         std::fs::read_to_string(dist.join("again/tiny.txt")).unwrap(),
-        r#"{"config":{"n":2},"package":null,"release":false,"dir":"again"}"#
+        r#"{"config":{"n":2},"package":null,"release":false,"dir":"again","packages":{}}"#
     );
     assert!(site.join("Trug.lock").is_file());
     assert!(!site.join("Cargo.toml").exists());

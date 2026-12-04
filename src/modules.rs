@@ -555,13 +555,17 @@ pub fn obtain(build: ModuleBuild, module: &Resolved) -> Result<Obtain, Error> {
     }
 }
 
-/// Whether a `[package.metadata.trug]` table ships styles: it has `dir`,
-/// `entry`, `gate`, `classes` or `unstyled`, or no `module` key (`docs/wasm-modules.md` §2).
+/// The `[package.metadata.trug]` keys that are about a package's styles.
+const STYLE_KEYS: [&str; 5] = ["dir", "entry", "gate", "classes", "unstyled"];
+
+/// Whether a `[package.metadata.trug]` table ships styles: it has `dir`, `entry`, `gate`,
+/// `classes` or `unstyled`, or is empty (`docs/wasm-modules.md` §2). A table with only other
+/// keys (`module`, or keys a module reads, like trug-icons' `icons`) ships none.
 pub fn ships_styles(table: &serde_json::Value) -> bool {
-    ["dir", "entry", "gate", "classes", "unstyled"]
-        .iter()
-        .any(|key| table.get(key).is_some())
-        || table.get(MODULE_KEY).is_none()
+    match table.as_object() {
+        Some(table) => table.is_empty() || STYLE_KEYS.iter().any(|key| table.contains_key(*key)),
+        None => true,
+    }
 }
 
 pub mod outdated;

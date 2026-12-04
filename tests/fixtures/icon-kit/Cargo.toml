@@ -1,0 +1,12 @@
+# Stands in for a UI library (sockel) that ships an icon set for trug-icons to pull from.
+[package]
+name = "icon-kit"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.trug]
+icons = "svg"

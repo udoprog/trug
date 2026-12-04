@@ -27,6 +27,9 @@ pub struct StepRequest<'a> {
     pub query: &'a Query,
     /// The app's root package as module input; `None` without a Rust app.
     pub package: Option<module::Package>,
+    /// The app's dependency graph by normalized crate name, the nearest packages by each
+    /// name, for `pkg:` grants; empty without a Rust app.
+    pub dependencies: &'a BTreeMap<String, Vec<crate::packages::Dependency>>,
     pub release: bool,
     pub jobs: Option<u32>,
     pub quiet: bool,
@@ -109,11 +112,14 @@ pub fn run(
         };
         let mut forbidden = vec![request.target, staging];
         forbidden.extend(request.forbidden);
+        let sandbox = sandbox(module_root, request.root, &grants, &forbidden)?;
+        let (dirs, packages) = granted_packages(module, &sandbox, request.dependencies)?;
         let sandbox = Arc::new(
-            sandbox(module_root, request.root, &grants, &forbidden)?
+            sandbox
+                .with_packages(&dirs)
                 .with_limits(limits(module.limits)),
         );
-        let input = input(module, request)?;
+        let input = input(module, request, &packages)?;
         let key = cache_key(&wasm, &input, &grants, &limits(module.limits));
         let (outcome, cached) = match cache.as_ref().and_then(|c| c.lookup(&key, &sandbox)) {
             Some(outcome) => (outcome, true),
@@ -257,8 +263,61 @@ fn limits(overrides: ModuleLimits) -> Limits {
     }
 }
 
+/// Where each crate `sandbox`'s `pkg:` grants name lives, and what the module is told of
+/// the app's graph: those crates and every one with a `[package.metadata.trug]` table, so
+/// a module can name the grant a crate's files need. A granted crate the graph lacks (an
+/// optional dependency turned off) is in neither. Two granted crates by one name equally
+/// near the app are ambiguous; an ungranted tie is left out.
+pub fn granted_packages(
+    module: &Module,
+    sandbox: &Sandbox,
+    dependencies: &BTreeMap<String, Vec<crate::packages::Dependency>>,
+) -> Result<
+    (
+        BTreeMap<String, PathBuf>,
+        BTreeMap<String, module::Dependency>,
+    ),
+    Error,
+> {
+    let input = |found: &crate::packages::Dependency| module::Dependency {
+        version: found.version.clone(),
+        metadata: module::JsonValue(found.metadata.clone()),
+    };
+    let mut dirs = BTreeMap::new();
+    let mut packages = BTreeMap::new();
+    for (name, found) in dependencies {
+        if let [found] = found.as_slice()
+            && !found.metadata.is_null()
+        {
+            packages.insert(name.clone(), input(found));
+        }
+    }
+    for name in sandbox.granted_packages() {
+        match dependencies.get(name).map(Vec::as_slice) {
+            None | Some([]) => {}
+            Some([found]) => {
+                dirs.insert(name.to_owned(), found.dir.clone());
+                packages.insert(name.to_owned(), input(found));
+            }
+            Some(found) => {
+                let versions: Vec<_> = found.iter().map(|d| d.version.as_str()).collect();
+                return Err(Error::Config(format!(
+                    "{}: pkg:{name} is ambiguous: versions {} are equally near the app",
+                    module.package,
+                    versions.join(" and ")
+                )));
+            }
+        }
+    }
+    Ok((dirs, packages))
+}
+
 /// The input JSON of one `[[module]]` entry.
-fn input(module: &Module, request: &StepRequest<'_>) -> Result<Vec<u8>, Error> {
+fn input(
+    module: &Module,
+    request: &StepRequest<'_>,
+    packages: &BTreeMap<String, module::Dependency>,
+) -> Result<Vec<u8>, Error> {
     let dir = output_dir(module)?;
     let dir: Vec<_> = dir
         .components()
@@ -274,6 +333,7 @@ fn input(module: &Module, request: &StepRequest<'_>) -> Result<Vec<u8>, Error> {
         package: request.package.as_ref(),
         release: request.release,
         dir: &dir,
+        packages,
     }
     .to_vec())
 }
@@ -324,17 +384,16 @@ pub fn grant_paths(modules: &[Module], project: &Path) -> Vec<PathBuf> {
 
 /// What a run observed and where `sandbox`'s grants could match a new file, absolute.
 fn watch_paths(trace: &[Observation], sandbox: &Sandbox) -> Vec<PathBuf> {
-    let root = sandbox.root();
     let mut out: Vec<PathBuf> = trace
         .iter()
         .filter_map(|o| match o {
             Observation::Read { path, .. }
             | Observation::List { path, .. }
-            | Observation::Stat { path, .. } => Some(root.join(path)),
+            | Observation::Stat { path, .. } => sandbox.absolute(path),
             Observation::Env { .. } => None,
         })
         .collect();
-    out.extend(sandbox.grant_prefixes().map(|prefix| root.join(prefix)));
+    out.extend(sandbox.grant_dirs());
     out.sort();
     out.dedup();
     out
@@ -342,19 +401,18 @@ fn watch_paths(trace: &[Observation], sandbox: &Sandbox) -> Vec<PathBuf> {
 
 /// What a run read, listed and stat'ed, absolute: the run is the same while these are.
 fn trace_inputs(trace: &[Observation], sandbox: &Sandbox) -> Inputs {
-    let root = sandbox.root();
     let mut inputs = Inputs::new();
     for observation in trace {
         match observation {
             Observation::Read { path, .. } | Observation::Stat { path, .. } => {
-                inputs
-                    .files
-                    .insert(crate::inputs::normalize(&root.join(path)));
+                if let Some(path) = sandbox.absolute(path) {
+                    inputs.files.insert(crate::inputs::normalize(&path));
+                }
             }
             Observation::List { path, .. } => {
-                inputs
-                    .dirs
-                    .insert(crate::inputs::normalize(&root.join(path)));
+                if let Some(path) = sandbox.absolute(path) {
+                    inputs.dirs.insert(crate::inputs::normalize(&path));
+                }
             }
             Observation::Env { .. } => {}
         }

@@ -213,6 +213,81 @@ pub struct Input<'a> {
     pub release: bool,
     /// The `[[module]]` entry's `dir` inside dist, `/`-separated; `.` by default (ABI 1.2).
     pub dir: &'a str,
+    /// The crates of the app's dependency graph that the entry's `pkg:` grants name or that
+    /// have a `[package.metadata.trug]` table, by normalized name (ABI 1.2).
+    pub packages: &'a BTreeMap<String, Dependency>,
+}
+
+/// A crate of the app's dependency graph, as module input.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Encode)]
+pub struct Dependency {
+    pub version: String,
+    /// Its `[package.metadata.trug]` table, `null` without one.
+    pub metadata: JsonValue,
+}
+
+/// A JSON value from `cargo metadata`, encoded as itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct JsonValue(pub serde_json::Value);
+
+impl<M> Encode<M> for JsonValue {
+    type Encode = Self;
+
+    fn encode<E>(&self, encoder: E) -> Result<(), E::Error>
+    where
+        E: Encoder<Mode = M>,
+    {
+        encode_json(&self.0, encoder)
+    }
+
+    fn as_encode(&self) -> &Self::Encode {
+        self
+    }
+}
+
+struct JsonRef<'a>(&'a serde_json::Value);
+
+impl<M> Encode<M> for JsonRef<'_> {
+    type Encode = Self;
+
+    fn encode<E>(&self, encoder: E) -> Result<(), E::Error>
+    where
+        E: Encoder<Mode = M>,
+    {
+        encode_json(self.0, encoder)
+    }
+
+    fn as_encode(&self) -> &Self::Encode {
+        self
+    }
+}
+
+fn encode_json<E: Encoder>(value: &serde_json::Value, encoder: E) -> Result<(), E::Error> {
+    match value {
+        serde_json::Value::Null => encoder.encode_none(),
+        serde_json::Value::Bool(b) => encoder.encode_bool(*b),
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(n), _, _) => encoder.encode_i64(n),
+            (_, Some(n), _) => encoder.encode_u64(n),
+            (_, _, Some(f)) if f.is_finite() => encoder.encode_f64(f),
+            _ => encoder.encode_none(),
+        },
+        serde_json::Value::String(s) => encoder.encode_string(s),
+        serde_json::Value::Array(items) => {
+            let mut seq = encoder.encode_sequence(items.len())?;
+            for item in items {
+                seq.push(JsonRef(item))?;
+            }
+            seq.finish_sequence()
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = encoder.encode_map(map.len())?;
+            for (key, value) in map {
+                out.insert_entry(key.as_str(), JsonRef(value))?;
+            }
+            out.finish_map()
+        }
+    }
 }
 
 impl Input<'_> {
@@ -337,11 +412,114 @@ struct ReadGrant {
     recursive: bool,
 }
 
+/// The read grants of one place a module may read: its root, or a package's directory.
+#[derive(Default)]
+struct Scope {
+    /// Where the scope's paths resolve, canonical; `None` for a `pkg:` package the app's
+    /// dependency graph doesn't hold, whose paths then read as not found.
+    dir: Option<PathBuf>,
+    read: GlobSet,
+    grants: Vec<ReadGrant>,
+}
+
+impl Scope {
+    fn file_granted(&self, rel: &str) -> bool {
+        !rel.is_empty() && self.read.is_match(rel)
+    }
+
+    /// A directory is granted when some read grant could match a path under it.
+    fn dir_granted(&self, rel: &str) -> bool {
+        if rel.is_empty() {
+            return !self.grants.is_empty();
+        }
+        let depth = rel.split('/').count();
+        self.grants.iter().any(|g| {
+            let ancestor = g
+                .prefix
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/') || (rest.is_empty() && g.wild));
+            let under = g.wild
+                && (g.prefix.is_empty()
+                    || rel
+                        .strip_prefix(g.prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+                && (g.recursive || depth < g.depth);
+            ancestor || under
+        })
+    }
+
+    fn granted(&self, rel: &str, want: Want) -> bool {
+        match want {
+            Want::File => self.file_granted(rel),
+            Want::Dir => self.dir_granted(rel),
+            Want::Any => self.file_granted(rel) || self.dir_granted(rel),
+        }
+    }
+}
+
+/// The scheme of guest paths inside a package of the app's dependency graph:
+/// `pkg:<crate>/<path>`.
+pub const PKG: &str = "pkg:";
+
+/// A guest path split into its package (for `pkg:<crate>/...`, normalized) and the
+/// normalized path inside it, `""` for its top.
+fn split_guest(path: &str) -> Option<(Option<String>, String)> {
+    let Some(rest) = path.strip_prefix(PKG) else {
+        return parse_path(path).map(|rel| (None, rel));
+    };
+    let (name, rel) = rest.split_once('/').unwrap_or((rest, ""));
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let rel = if rel.is_empty() {
+        String::new()
+    } else {
+        parse_path(rel).filter(|rel| !rel.is_empty())?
+    };
+    Some((Some(crate::packages::normalize(name)), rel))
+}
+
+/// The guest path of `rel` in package `package`, or in the root.
+fn join_guest(package: Option<&str>, rel: &str) -> String {
+    match (package, rel.is_empty()) {
+        (None, _) => rel.to_owned(),
+        (Some(name), true) => format!("{PKG}{name}"),
+        (Some(name), false) => format!("{PKG}{name}/{rel}"),
+    }
+}
+
+fn scope(patterns: &[&str]) -> Result<Scope, Error> {
+    let mut set = GlobSetBuilder::new();
+    let mut grants = Vec::new();
+    for pattern in patterns {
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| Error::Grant(format!("read grant {pattern:?}: {e}")))?;
+        set.add(glob);
+        grants.push(read_grant(pattern));
+    }
+    let read = set
+        .build()
+        .map_err(|e| Error::Grant(format!("read grants: {e}")))?;
+    Ok(Scope {
+        dir: None,
+        read,
+        grants,
+    })
+}
+
 /// The project a module runs against: its root, grants, forbidden paths and limits.
 pub struct Sandbox {
     root: PathBuf,
-    read: GlobSet,
-    grants: Vec<ReadGrant>,
+    /// Grants on paths under the root.
+    main: Scope,
+    /// Grants on `pkg:<crate>/...` paths, by normalized crate name.
+    packages: BTreeMap<String, Scope>,
     env: Vec<String>,
     forbidden: Vec<PathBuf>,
     limits: Limits,
@@ -350,34 +528,46 @@ pub struct Sandbox {
 
 impl Sandbox {
     /// `root` is the module's root: the directory of `Trug.toml`, or its
-    /// `[[module]] root`. A `Trug.lock` there is never readable.
+    /// `[[module]] root`. A `Trug.lock` there is never readable. A grant
+    /// `pkg:<crate>/<glob>` is on a package of the app's dependency graph, whose
+    /// directory [`Sandbox::with_packages`] gives.
     pub fn new(root: &Path, grants: &Grants) -> Result<Self, Error> {
         let root = root
             .canonicalize()
             .map_err(|e| Error::Io(root.to_owned(), e))?;
-        let mut set = GlobSetBuilder::new();
-        let mut read = Vec::new();
+        let mut main = Vec::new();
+        let mut packages: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for pattern in &grants.read {
-            if parse_path(pattern).is_none() {
-                return Err(Error::Grant(format!(
-                    "read grant {pattern:?} must be a relative `/`-separated glob without `..`"
-                )));
+            let invalid = || {
+                Error::Grant(format!(
+                    "read grant {pattern:?} must be a relative `/`-separated glob without `..`, \
+                     or `pkg:<crate>/<glob>`"
+                ))
+            };
+            match split_guest(pattern).ok_or_else(invalid)? {
+                (None, _) => main.push(pattern.as_str()),
+                (Some(name), rel) if !rel.is_empty() => {
+                    let glob = pattern
+                        .strip_prefix(PKG)
+                        .and_then(|rest| rest.split_once('/'))
+                        .map(|(_, glob)| glob)
+                        .ok_or_else(invalid)?;
+                    packages.entry(name).or_default().push(glob);
+                }
+                (Some(_), _) => return Err(invalid()),
             }
-            let glob = GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| Error::Grant(format!("read grant {pattern:?}: {e}")))?;
-            set.add(glob);
-            read.push(read_grant(pattern));
         }
-        let set = set
-            .build()
-            .map_err(|e| Error::Grant(format!("read grants: {e}")))?;
+        let mut main = scope(&main)?;
+        main.dir = Some(root.clone());
+        let packages = packages
+            .into_iter()
+            .map(|(name, patterns)| Ok((name, scope(&patterns)?)))
+            .collect::<Result<_, Error>>()?;
         let mut sandbox = Self {
             forbidden: Vec::new(),
             root,
-            read: set,
-            grants: read,
+            main,
+            packages,
             env: grants.env.clone(),
             limits: Limits::default(),
             lookup: Box::new(|name| std::env::var(name).ok()),
@@ -385,6 +575,22 @@ impl Sandbox {
         let lock = sandbox.root.join("Trug.lock");
         sandbox.forbid(&lock);
         Ok(sandbox)
+    }
+
+    /// The crates `pkg:` grants name, normalized.
+    pub fn granted_packages(&self) -> impl Iterator<Item = &str> {
+        self.packages.keys().map(String::as_str)
+    }
+
+    /// Where each granted `pkg:` crate lives, by normalized name; a granted crate left out
+    /// (not in the app's dependency graph) reads as not found.
+    pub fn with_packages(mut self, dirs: &BTreeMap<String, PathBuf>) -> Self {
+        for (name, scope) in &mut self.packages {
+            scope.dir = dirs
+                .get(name)
+                .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()));
+        }
+        self
     }
 
     /// Makes `path` and everything under it unreadable, whatever the grants say.
@@ -415,10 +621,39 @@ impl Sandbox {
         &self.root
     }
 
-    /// The literal leading path of each read grant, relative to the root
-    /// (`docs` for `docs/**/*.md`), for watching where new matches appear.
-    pub fn grant_prefixes(&self) -> impl Iterator<Item = &str> {
-        self.grants.iter().map(|g| g.prefix.as_str())
+    /// Where a guest path is on disk, if it names a place a scope resolves: the root's, or
+    /// a package's the dependency graph holds.
+    pub fn absolute(&self, guest: &str) -> Option<PathBuf> {
+        let (package, rel) = split_guest(guest)?;
+        let scope = match &package {
+            None => &self.main,
+            Some(name) => self.packages.get(name)?,
+        };
+        let dir = scope.dir.as_ref()?;
+        Some(if rel.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(rel)
+        })
+    }
+
+    /// The literal leading path of each read grant, absolute (`<root>/docs` for
+    /// `docs/**/*.md`, the package's directory joined for a `pkg:` grant), for watching
+    /// where new matches appear. A `pkg:` grant on a package the graph lacks has none.
+    pub fn grant_dirs(&self) -> Vec<PathBuf> {
+        let scopes = std::iter::once(&self.main).chain(self.packages.values());
+        scopes
+            .filter_map(|scope| Some((scope.dir.as_ref()?, scope)))
+            .flat_map(|(dir, scope)| {
+                scope.grants.iter().map(move |g| {
+                    if g.prefix.is_empty() {
+                        dir.clone()
+                    } else {
+                        dir.join(&g.prefix)
+                    }
+                })
+            })
+            .collect()
     }
 
     /// Repeats each observation of a run against the file system and
@@ -462,52 +697,61 @@ impl Sandbox {
         })
     }
 
-    fn file_granted(&self, rel: &str) -> bool {
-        !rel.is_empty() && self.read.is_match(rel)
-    }
-
-    /// A directory is granted when some read grant could match a path under it.
-    fn dir_granted(&self, rel: &str) -> bool {
-        if rel.is_empty() {
-            return !self.grants.is_empty();
-        }
-        let depth = rel.split('/').count();
-        self.grants.iter().any(|g| {
-            let ancestor = g
-                .prefix
-                .strip_prefix(rel)
-                .is_some_and(|rest| rest.starts_with('/') || (rest.is_empty() && g.wild));
-            let under = g.wild
-                && (g.prefix.is_empty()
-                    || rel
-                        .strip_prefix(g.prefix.as_str())
-                        .is_some_and(|rest| rest.starts_with('/')))
-                && (g.recursive || depth < g.depth);
-            ancestor || under
-        })
-    }
-
-    fn granted(&self, rel: &str, want: Want) -> bool {
-        match want {
-            Want::File => self.file_granted(rel),
-            Want::Dir => self.dir_granted(rel),
-            Want::Any => self.file_granted(rel) || self.dir_granted(rel),
+    /// Whether a normalized guest path is granted.
+    fn granted(&self, guest: &str, want: Want) -> bool {
+        match split_guest(guest) {
+            Some((None, rel)) => self.main.granted(&rel, want),
+            Some((Some(name), rel)) => self
+                .packages
+                .get(&name)
+                .is_some_and(|scope| scope.granted(&rel, want)),
+            None => false,
         }
     }
 
-    /// Resolves a guest path for a read-like call, or the error code and message.
+    /// Resolves a guest path for a read-like call to its normalized guest form and where it
+    /// is, or the error code and message.
     fn resolve(&self, raw: &str, want: Want) -> Result<(String, PathBuf), (i64, String)> {
-        let Some(rel) = parse_path(raw) else {
+        let Some((package, rel)) = split_guest(raw) else {
             return Err((
                 INVALID_PATH,
-                format!("invalid path {raw:?}: must be relative and `/`-separated, without `..`"),
+                format!(
+                    "invalid path {raw:?}: must be relative and `/`-separated, without `..`, \
+                     or `pkg:<crate>/<path>`"
+                ),
             ));
         };
-        let denied = || (DENIED, format!("{raw:?} is not covered by a read grant"));
-        if !self.granted(&rel, want) {
-            return Err(denied());
+        let guest = join_guest(package.as_deref(), &rel);
+        let scope = match &package {
+            None => &self.main,
+            Some(name) => match self.packages.get(name) {
+                Some(scope) => scope,
+                None => {
+                    return Err((
+                        DENIED,
+                        format!(
+                            "{raw:?} is not covered by a read grant; \
+                             add one like `read = [\"{PKG}{name}/...\"]`"
+                        ),
+                    ));
+                }
+            },
+        };
+        if !scope.granted(&rel, want) {
+            return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
         }
-        let path = self.root.join(&rel);
+        let Some(dir) = &scope.dir else {
+            let name = package.as_deref().unwrap_or_default();
+            return Err((
+                NOT_FOUND,
+                format!("{raw:?}: the app's dependency graph has no package {name}"),
+            ));
+        };
+        let path = if rel.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(&rel)
+        };
         let canonical = match path.canonicalize() {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -515,8 +759,12 @@ impl Sandbox {
             }
             Err(e) => return Err((NOT_FOUND, format!("{raw:?}: {e}"))),
         };
-        let Ok(inside) = canonical.strip_prefix(&self.root) else {
-            return Err((DENIED, format!("{raw:?} leads outside the project root")));
+        let Ok(inside) = canonical.strip_prefix(dir) else {
+            let place = match &package {
+                None => "the project root".to_owned(),
+                Some(name) => format!("package {name}"),
+            };
+            return Err((DENIED, format!("{raw:?} leads outside {place}")));
         };
         if self.forbidden.iter().any(|f| canonical.starts_with(f)) {
             return Err((DENIED, format!("{raw:?} is never readable by modules")));
@@ -527,13 +775,13 @@ impl Sandbox {
                 format!("{raw:?} resolves to a non-UTF-8 path"),
             ));
         };
-        if inside != rel && !self.granted(&inside, want) {
+        if inside != rel && !scope.granted(&inside, want) {
             return Err((
                 DENIED,
                 format!("{raw:?} links to {inside:?}, which no read grant covers"),
             ));
         }
-        Ok((rel, canonical))
+        Ok((guest, canonical))
     }
 }
 

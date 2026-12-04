@@ -355,6 +355,80 @@ pub fn style_packages(metadata: &Metadata) -> Result<Packages, Error> {
     Ok(out)
 }
 
+/// A package of the app's dependency graph, as a module's `pkg:<crate>` grant sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Dependency {
+    pub version: String,
+    /// The directory of its `Cargo.toml`.
+    pub dir: PathBuf,
+    /// Its `[package.metadata.trug]` table, `null` without one.
+    pub metadata: serde_json::Value,
+}
+
+/// For each normalized crate name, the packages by that name nearest `from` in a
+/// breadth-first walk over normal dependencies, `from` included: one, or more when
+/// they tie. `from` is the app's package; without one, the resolve's root or the
+/// workspace members.
+pub fn dependencies(
+    metadata: &Metadata,
+    from: Option<&PackageId>,
+) -> BTreeMap<String, Vec<Dependency>> {
+    let mut out: BTreeMap<String, (usize, Vec<Dependency>)> = BTreeMap::new();
+    let Some(resolve) = &metadata.resolve else {
+        return BTreeMap::new();
+    };
+    let nodes: HashMap<&PackageId, _> = resolve.nodes.iter().map(|node| (&node.id, node)).collect();
+    let packages: HashMap<&PackageId, &Package> = metadata
+        .packages
+        .iter()
+        .map(|package| (&package.id, package))
+        .collect();
+    let mut queue: VecDeque<(&PackageId, usize)> = match from.or(resolve.root.as_ref()) {
+        Some(root) => VecDeque::from([(root, 0)]),
+        None => metadata
+            .workspace_members
+            .iter()
+            .map(|id| (id, 0))
+            .collect(),
+    };
+    let mut seen: BTreeSet<&PackageId> = queue.iter().map(|(id, _)| *id).collect();
+    while let Some((id, depth)) = queue.pop_front() {
+        let Some(node) = nodes.get(id) else { continue };
+        if let Some(package) = packages.get(id) {
+            let entry = out
+                .entry(normalize(&package.name))
+                .or_insert_with(|| (depth, Vec::new()));
+            if entry.0 == depth {
+                entry.1.push(Dependency {
+                    version: package.version.to_string(),
+                    dir: package
+                        .manifest_path
+                        .parent()
+                        .map(|dir| dir.as_std_path().to_path_buf())
+                        .unwrap_or_default(),
+                    metadata: package
+                        .metadata
+                        .get(METADATA_KEY)
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        for dep in &node.deps {
+            let normal = dep
+                .dep_kinds
+                .iter()
+                .any(|kind| kind.kind == DependencyKind::Normal);
+            if normal && seen.insert(&dep.pkg) {
+                queue.push_back((&dep.pkg, depth.saturating_add(1)));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(name, (_, found))| (name, found))
+        .collect()
+}
+
 fn style_package<F: AsRef<str>>(
     package: &Package,
     features: &[F],

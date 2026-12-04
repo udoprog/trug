@@ -56,9 +56,10 @@
 //! |---|---|
 //! | `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
 //! | `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
-//! | `1.2` | [`Context::style_section`] and [`Input::dir`]; a module that calls `style_section` declares `abi = "1.2"` |
+//! | `1.2` | [`Context::style_section`], [`Input::dir`], and `pkg:<crate>/<path>` reads with [`Input::packages`]; a module that calls `style_section` declares `abi = "1.2"` |
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use musli::alloc::Global;
@@ -126,6 +127,44 @@ pub struct Input {
     /// 1.2; an older trug leaves it `.`.
     #[musli(default = default_dir)]
     pub dir: String,
+    /// The crates of the app's dependency graph that the entry's `pkg:` read
+    /// grants name or that have a `[package.metadata.trug]` table, by crate
+    /// name with `_` written `-`. A crate the graph lacks, such as an optional
+    /// dependency turned off, is absent, and the `pkg:` paths of a granted one
+    /// read as [`Error::NotFound`]. Reading a crate's files still needs a
+    /// grant. Sent from ABI 1.2.
+    #[musli(default)]
+    pub packages: BTreeMap<String, Dependency>,
+}
+
+/// A crate of the app's dependency graph. Its files, once a
+/// `pkg:<crate>/...` read grant covers them, are read with [`Context::read`] and the like at
+/// `pkg:<crate>/<path>`, relative to the directory of its `Cargo.toml`.
+#[derive(Debug, Clone, Decode)]
+pub struct Dependency {
+    pub version: String,
+    /// Its `[package.metadata.trug]` table, kept undecoded until
+    /// [`Dependency::metadata`] gives it a type.
+    #[musli(default)]
+    metadata: Value,
+}
+
+impl Dependency {
+    /// Decodes the crate's `[package.metadata.trug]` table as `T`, skipping
+    /// keys `T` has no field for (the table is shared by trug and every
+    /// module). A crate without one decodes as an empty table.
+    pub fn metadata<'de, T>(&'de self) -> Result<T, Error>
+    where
+        T: Decode<'de, Text, Global>,
+    {
+        let fields = Fields::default();
+        let decoded = if self.metadata.as_map().is_none() {
+            musli::json::Encoding::new().from_slice_with(&fields, b"{}")
+        } else {
+            musli::value::decode_text_with(&fields, &self.metadata)
+        };
+        decoded.map_err(|e| Error::Other(format!("bad [package.metadata.trug]: {e}")))
+    }
 }
 
 fn default_dir() -> String {
@@ -614,6 +653,26 @@ mod tests {
 
         let input: Input = musli::json::from_slice(br#"{"config":{},"dir":"static/x"}"#)?;
         assert_eq!(input.dir, "static/x");
+        assert!(input.packages.is_empty());
+
+        let input: Input = musli::json::from_slice(
+            br#"{"packages":{"kit":{"version":"0.2.0","metadata":{"icons":"svg","dir":"style","n":[1]}},"bare":{"version":"1.0.0","metadata":null}}}"#,
+        )?;
+        #[derive(Debug, PartialEq, Decode)]
+        struct Icons {
+            #[musli(default)]
+            icons: Option<String>,
+        }
+        let kit = input.packages.get("kit").ok_or("no kit")?;
+        assert_eq!(kit.version, "0.2.0");
+        assert_eq!(
+            kit.metadata::<Icons>()?,
+            Icons {
+                icons: Some("svg".into())
+            }
+        );
+        let bare = input.packages.get("bare").ok_or("no bare")?;
+        assert_eq!(bare.metadata::<Icons>()?, Icons { icons: None });
 
         let input: Input = musli::json::from_slice(br#"{"package":null}"#)?;
         assert!(input.package.is_none());

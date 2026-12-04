@@ -153,6 +153,16 @@ pub fn matches(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// The patterns of `patterns` that match none of `stems`, so a typo is not
+/// silently an empty match.
+pub fn unmatched<'a>(patterns: &'a [String], stems: &[&str]) -> Vec<&'a str> {
+    patterns
+        .iter()
+        .filter(|pattern| !stems.iter().any(|stem| matches(pattern, stem)))
+        .map(String::as_str)
+        .collect()
+}
+
 /// The files and the style section for `svgs`.
 pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
     let out = options.out.trim_matches('/');

@@ -1,6 +1,6 @@
 //! The build pipeline: hooks, cargo, wasm-bindgen, the output index.html, the dist swap.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::ops::Range;
@@ -747,9 +747,11 @@ impl Pipeline {
 
         if !request.config.modules.is_empty() {
             let package = module_package(&query, metadata.as_ref().map(|(m, _)| &**m));
+            let dependencies = module_dependencies(&query, metadata.as_ref().map(|(m, _)| &**m));
             let key = Key::new("modules")
                 .debug(&request.config.modules)
                 .debug(&package)
+                .debug(&dependencies)
                 .debug(&(&request.query, request.release))
                 .finish();
             let outputs = match records.modules.reuse(&key, &walk) {
@@ -765,17 +767,23 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let runs =
-                                    run_modules(request, &paths, package, metadata, staging.path())
-                                        .inspect_err(|error| {
-                                            if let Error::Modules(crate::modules::Error::Failed {
-                                                watch,
-                                                ..
-                                            }) = error
-                                            {
-                                                seen.watch.extend(watch.iter().cloned());
-                                            }
-                                        })?;
+                                let runs = run_modules(
+                                    request,
+                                    &paths,
+                                    package,
+                                    metadata,
+                                    &dependencies,
+                                    staging.path(),
+                                )
+                                .inspect_err(|error| {
+                                    if let Error::Modules(crate::modules::Error::Failed {
+                                        watch,
+                                        ..
+                                    }) = error
+                                    {
+                                        seen.watch.extend(watch.iter().cloned());
+                                    }
+                                })?;
                                 Ok(runs
                                     .into_iter()
                                     .map(|output| {
@@ -1124,6 +1132,7 @@ fn run_modules(
     paths: &Paths,
     package: Option<crate::module::Package>,
     metadata: Option<&Metadata>,
+    dependencies: &BTreeMap<String, Vec<crate::packages::Dependency>>,
     staging: &Path,
 ) -> Result<Vec<crate::modules::step::ModuleOutput>, Error> {
     let target = match metadata {
@@ -1136,6 +1145,7 @@ fn run_modules(
         forbidden: &[&paths.dist],
         query: &request.query,
         package,
+        dependencies,
         release: request.release,
         jobs: request.jobs,
         quiet: request.quiet,
@@ -1156,6 +1166,17 @@ fn module_metadata_package<'a>(
         .iter()
         .find(|p| p.manifest_path.as_std_path() == manifest)
         .or_else(|| m.root_package())
+}
+
+/// The app's dependency graph by crate name, for `pkg:` grants.
+fn module_dependencies(
+    query: &Query,
+    metadata: Option<&Metadata>,
+) -> BTreeMap<String, Vec<crate::packages::Dependency>> {
+    let Some(m) = metadata else {
+        return BTreeMap::new();
+    };
+    crate::packages::dependencies(m, module_metadata_package(query, metadata).map(|p| &p.id))
 }
 
 /// The app's package, as module input.

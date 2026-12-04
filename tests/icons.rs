@@ -296,3 +296,233 @@ fn the_entry_dir_prefixes_files_and_urls() {
     }
     let _ = std::fs::remove_dir_all(&app);
 }
+
+/// A copy of the icons app under `name` pulling the `icon-kit` fixture's set: the kit
+/// (copied beside it) an optional dependency behind the default feature `kit`, and
+/// `Trug.toml` from [`kit_toml`].
+fn kit_app(name: &str, read: &str, filter: &str) -> (PathBuf, PathBuf) {
+    let app = app(name, "");
+    let kit = work_dir().join(format!("{name}-kit"));
+    let _ = std::fs::remove_dir_all(&kit);
+    copy_dir(&fixture("icon-kit"), &kit);
+    let manifest = std::fs::read_to_string(app.join("Cargo.toml")).unwrap();
+    let manifest = format!(
+        "{manifest}icon-kit = {{ path = {:?}, optional = true }}\n\n\
+         [features]\ndefault = [\"kit\"]\nkit = [\"dep:icon-kit\"]\n",
+        kit.to_string_lossy()
+    );
+    std::fs::write(app.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(app.join("Trug.toml"), kit_toml(read, filter)).unwrap();
+    (app, kit)
+}
+
+/// The icons app's `Trug.toml` with `read` grants and the `icon-kit` set's `filter`.
+fn kit_toml(read: &str, filter: &str) -> String {
+    format!(
+        "[style]\nclasses = true\n\n\
+         [[module]]\npackage = \"trug-icons\"\npath = {:?}\nread = [{read}]\n\n\
+         [module.config]\ndynamic = [\"flag-*\"]\nsets = {{ icon-kit = [{filter}] }}\n",
+        icons_module()
+    )
+}
+
+const KIT_READ: &str = "\"icons/*.svg\", \"pkg:icon-kit/svg/*.svg\"";
+
+/// A request whose warnings and infos land in the returned list.
+fn logged(app: &Path) -> (BuildRequest, std::sync::Arc<Mutex<Vec<String>>>) {
+    let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let mut request = request(app);
+    request.reporter = Reporter::new({
+        let lines = lines.clone();
+        move |event| match event {
+            trug::Event::Warning(text) => lines.lock().unwrap().push(format!("warning: {text}")),
+            trug::Event::Info(text) => lines.lock().unwrap().push(format!("info: {text}")),
+            _ => {}
+        }
+    });
+    (request, lines)
+}
+
+fn names(style: &str) -> Vec<String> {
+    urls(style).into_iter().map(|(name, _)| name).collect()
+}
+
+fn sorted(mut items: Vec<String>) -> Vec<String> {
+    items.sort();
+    items
+}
+
+#[test]
+#[ignore]
+fn pulled_sets_come_through_pkg_grants_and_the_filter() {
+    let _lock = APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, kit) = kit_app("icons-kit", KIT_READ, "\"chevron-*\", \"bell\", \"nope-*\"");
+    let style_rs = app.join("src/style.rs");
+    let (request, lines) = logged(&app);
+    let mut pipeline = Pipeline::new(request);
+    build(&mut pipeline);
+
+    // The filter picks bell and the chevrons from the kit, not its x-mark; the project's
+    // own icons all come along.
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert_eq!(
+        names(&style),
+        [
+            "Bell",
+            "Check",
+            "ChevronDown",
+            "ChevronUp",
+            "FlagBlue",
+            "FlagRed",
+            "UnusedThing",
+            "XMark"
+        ]
+    );
+    assert!(style.contains("/// `pkg:icon-kit/svg/bell.svg`"), "{style}");
+    let dist = request_dist(&app);
+    for (name, url) in urls(&style) {
+        let from = match name.as_str() {
+            "Bell" => kit.join("svg/bell.svg"),
+            "ChevronUp" => kit.join("svg/chevron-up.svg"),
+            "ChevronDown" => kit.join("svg/chevron-down.svg"),
+            _ => continue,
+        };
+        assert_eq!(
+            std::fs::read(dist.join(&url)).unwrap(),
+            std::fs::read(from).unwrap(),
+            "{name}"
+        );
+    }
+    // A filter pattern matching nothing is a warning, so a typo isn't silent.
+    let logged = lines.lock().unwrap().clone();
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.starts_with("warning: ") && l.contains("\"nope-*\" matches no icon")),
+        "{logged:?}"
+    );
+    assert_eq!(
+        sorted(dead_code(&app)),
+        [
+            "variant `Bell` is never constructed",
+            "variant `ChevronDown` is never constructed",
+            "variant `ChevronUp` is never constructed",
+            "variant `UnusedThing` is never constructed",
+        ]
+    );
+
+    // A fresh pipeline replays the trace, pkg: reads included.
+    let mut fresh = Pipeline::new(self::request(&app));
+    let replayed = build(&mut fresh);
+    assert!(
+        replayed.modules.iter().all(|run| run.cached),
+        "{:?}",
+        replayed.modules
+    );
+
+    // Editing a kit icon reruns the module: the kit's files are inputs of the step.
+    let old = url_of(&style, "Bell");
+    std::fs::write(kit.join("svg/bell.svg"), "<svg><!-- rung --></svg>\n").unwrap();
+    let edited = build(&mut pipeline);
+    assert!(edited.ran.contains(&StepId::Module(0)), "{:?}", edited.ran);
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert_ne!(url_of(&style, "Bell"), old);
+    // So does adding one the filter takes.
+    std::fs::write(kit.join("svg/chevron-left.svg"), "<svg/>\n").unwrap();
+    build(&mut pipeline);
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(names(&style).contains(&"ChevronLeft".to_owned()), "{style}");
+
+    // Turning the optional dependency off drops the set: its pkg: paths read as not found.
+    let manifest = std::fs::read_to_string(app.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        manifest.replace("default = [\"kit\"]", "default = []"),
+    )
+    .unwrap();
+    let off = build(&mut pipeline);
+    assert!(off.ran.contains(&StepId::Module(0)), "{:?}", off.ran);
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert_eq!(
+        names(&style),
+        ["Check", "FlagBlue", "FlagRed", "UnusedThing", "XMark"]
+    );
+    let in_dist = files(&dist);
+    assert!(
+        !in_dist.iter().any(|f| f.starts_with("icons/bell-")),
+        "{in_dist:?}"
+    );
+    assert_eq!(
+        dead_code(&app),
+        ["variant `UnusedThing` is never constructed"]
+    );
+
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&kit);
+}
+
+#[test]
+#[ignore]
+fn pulled_set_clashes_and_missing_grants_fail_naming_the_fix() {
+    let _lock = APP.lock().unwrap_or_else(|e| e.into_inner());
+    // The kit's x-mark against the project's.
+    let (app, kit) = kit_app("icons-kit-bad", KIT_READ, "\"x-mark\"");
+    let error = Pipeline::new(request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains(
+            "icons/x-mark.svg and pkg:icon-kit/svg/x-mark.svg both give the variant Icon::XMark"
+        ),
+        "{error}"
+    );
+
+    // No pkg: grant: the read is refused, and the error names the grant to add.
+    std::fs::write(
+        app.join("Trug.toml"),
+        kit_toml("\"icons/*.svg\"", "\"bell\""),
+    )
+    .unwrap();
+    let error = Pipeline::new(request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains("grant it with read = [\"pkg:icon-kit/svg/*.svg\"]"),
+        "{error}"
+    );
+
+    // The grant, but a grant that doesn't cover the kit's folder, is refused the same way.
+    std::fs::write(
+        app.join("Trug.toml"),
+        kit_toml("\"icons/*.svg\", \"pkg:icon-kit/other/*.svg\"", "\"bell\""),
+    )
+    .unwrap();
+    let error = Pipeline::new(request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains("grant it with read = [\"pkg:icon-kit/svg/*.svg\"]"),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&kit);
+}
+
+fn request_dist(app: &Path) -> PathBuf {
+    request(app).config.paths(app).dist
+}
+
+fn url_of(style: &str, name: &str) -> String {
+    urls(style)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, url)| url)
+        .unwrap()
+}

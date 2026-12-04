@@ -216,3 +216,35 @@ fn glob_matching() {
     assert!(matches("x-mark", "x-mark"));
     assert!(!matches("x-mark", "x-mark-2"));
 }
+
+#[test]
+fn a_clash_with_a_set_names_both_files_and_the_filter() {
+    let error = plan(
+        vec![
+            svg(None, "icons/x-mark.svg", "a"),
+            svg(Some("kit"), "pkg:kit/icons/x-mark.svg", "b"),
+        ],
+        &options(&[]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "icons/x-mark.svg and pkg:kit/icons/x-mark.svg both give the variant Icon::XMark; \
+         rename one or leave it out of the set's filter"
+    );
+}
+
+#[test]
+fn unmatched_patterns() {
+    let patterns = [
+        "x-mark".to_owned(),
+        "chevron-*".to_owned(),
+        "nope-*".to_owned(),
+    ];
+    assert_eq!(
+        unmatched(&patterns, &["x-mark", "chevron-up", "bell"]),
+        ["nope-*"]
+    );
+    assert!(unmatched(&patterns[..1], &["x-mark"]).is_empty());
+    assert_eq!(unmatched(&patterns[..1], &[]), ["x-mark"]);
+}

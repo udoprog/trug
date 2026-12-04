@@ -164,6 +164,10 @@ fn logs(outcome: &Outcome) -> Vec<(Level, &str)> {
     outcome.logs.iter().map(|(l, m)| (*l, m.as_str())).collect()
 }
 
+fn info_owned(m: &str) -> (Level, String) {
+    (Level::Info, m.to_owned())
+}
+
 fn info(m: &str) -> (Level, &str) {
     (Level::Info, m)
 }
@@ -303,6 +307,119 @@ fn lists_and_stats_what_grants_lead_to() {
     assert!(out.logs[3].1.starts_with(r#"{"kind":"dir""#));
     warn(&out, 4, "not covered");
     warn(&out, 5, "not a directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn pkg_grants_read_a_package_of_the_graph() {
+    let base = temp("pkg");
+    let root = base.join("app");
+    let kit = base.join("kit");
+    file(&root, "a.txt", "a");
+    file(&kit, "icons/x-mark.svg", "<svg/>");
+    file(&kit, "icons/sub/deep.svg", "deep");
+    file(&kit, "src/lib.rs", "secret");
+    file(&base, "other/icons/y.svg", "other");
+    std::os::unix::fs::symlink(kit.join("src/lib.rs"), kit.join("icons/link.svg")).unwrap();
+    std::os::unix::fs::symlink(base.join("other/icons/y.svg"), kit.join("icons/out.svg")).unwrap();
+    let dirs = BTreeMap::from([("my-kit".to_owned(), kit.clone())]);
+    let sandbox = sandbox(&root, &["pkg:my_kit/icons/*.svg"], &[]).with_packages(&dirs);
+    let wat = Wat::default()
+        .call("read", "pkg:my-kit/icons/x-mark.svg")
+        // Crate names normalize `_` to `-`, as Sass's `pkg:` does.
+        .call("read", "pkg:my_kit/icons/x-mark.svg")
+        .call("list", "pkg:my-kit/icons")
+        .call("list", "pkg:my-kit")
+        .call("stat", "pkg:my-kit/icons/x-mark.svg")
+        .call("read", "pkg:my-kit/src/lib.rs")
+        .call("read", "pkg:my-kit/icons/link.svg")
+        .call("read", "pkg:my-kit/icons/out.svg")
+        .call("read", "pkg:my-kit/../app/a.txt")
+        .call("read", "pkg:other/icons/y.svg")
+        .call("read", "a.txt");
+    let out = run(sandbox, wat).unwrap();
+    assert_eq!(out.logs[0], info_owned("<svg/>"));
+    assert_eq!(out.logs[1], info_owned("<svg/>"));
+    assert_eq!(
+        out.logs[2].1,
+        concat!(
+            r#"[{"name":"link.svg","kind":"file"},{"name":"out.svg","kind":"file"},"#,
+            r#"{"name":"x-mark.svg","kind":"file"}]"#
+        )
+    );
+    assert_eq!(out.logs[3].1, r#"[{"name":"icons","kind":"dir"}]"#);
+    assert_eq!(out.logs[4].1, r#"{"kind":"file","len":6}"#);
+    warn(&out, 5, "not covered by a read grant");
+    warn(&out, 6, "no read grant covers");
+    warn(&out, 7, "leads outside package my-kit");
+    assert_eq!(answers(&out)[8], Answer::Error(INVALID_PATH));
+    warn(&out, 9, r#"add one like `read = ["pkg:other/..."]`"#);
+    // A pkg: grant grants nothing under the root.
+    warn(&out, 10, "not covered by a read grant");
+}
+
+#[test]
+fn pkg_grant_on_a_package_the_graph_lacks_reads_as_not_found() {
+    let root = temp("pkg-absent");
+    let sandbox = sandbox(&root, &["pkg:kit/icons/*.svg"], &[]).with_packages(&BTreeMap::new());
+    let wat = Wat::default()
+        .call("list", "pkg:kit/icons")
+        .call("read", "pkg:kit/icons/x.svg");
+    let out = run(sandbox, wat).unwrap();
+    warn(&out, 0, "the app's dependency graph has no package kit");
+    assert_eq!(
+        answers(&out),
+        [Answer::Error(NOT_FOUND), Answer::Error(NOT_FOUND)]
+    );
+    assert!(out.denied.is_empty());
+}
+
+#[test]
+fn pkg_grants_must_name_a_crate_and_a_glob() {
+    let root = temp("pkg-bad");
+    for bad in ["pkg:", "pkg:kit", "pkg:kit/", "pkg:k/it/../x", "pkg:k!t/x"] {
+        let grants = Grants {
+            read: vec![bad.to_owned()],
+            env: Vec::new(),
+        };
+        let error = Sandbox::new(&root, &grants).err().unwrap();
+        assert!(
+            error.to_string().contains("pkg:<crate>/<glob>"),
+            "{bad}: {error}"
+        );
+    }
+}
+
+#[test]
+fn pkg_paths_replay_against_the_graph() {
+    let base = temp("pkg-replay");
+    let root = base.join("app");
+    let kit = base.join("kit");
+    std::fs::create_dir_all(&root).unwrap();
+    file(&kit, "icons/a.svg", "a");
+    let dirs = BTreeMap::from([("kit".to_owned(), kit.clone())]);
+    let make = |dirs: &BTreeMap<String, PathBuf>| {
+        sandbox(&root, &["pkg:kit/icons/*.svg"], &[]).with_packages(dirs)
+    };
+    let wat = Wat::default()
+        .call("list", "pkg:kit/icons")
+        .call("read", "pkg:kit/icons/a.svg");
+    let out = run(make(&dirs), wat).unwrap();
+    assert!(make(&dirs).replay(&out.trace));
+    assert_eq!(
+        make(&dirs).absolute("pkg:kit/icons/a.svg"),
+        Some(kit.canonicalize().unwrap().join("icons/a.svg"))
+    );
+    assert_eq!(
+        make(&dirs).grant_dirs(),
+        [kit.canonicalize().unwrap().join("icons")]
+    );
+    // The package gated off: the trace no longer holds.
+    assert!(!make(&BTreeMap::new()).replay(&out.trace));
+    assert_eq!(make(&BTreeMap::new()).absolute("pkg:kit/icons/a.svg"), None);
+    // A new icon in it changes the listing.
+    file(&kit, "icons/b.svg", "b");
+    assert!(!make(&dirs).replay(&out.trace));
 }
 
 #[test]
@@ -683,25 +800,37 @@ fn input_is_json_with_toml_config() {
         package: Some(&package),
         release: true,
         dir: ".",
+        packages: &BTreeMap::new(),
     };
     assert_eq!(
         String::from_utf8(input.to_vec()).unwrap(),
         concat!(
             r#"{"config":{"b":true,"d":"1979-05-27T07:32:00Z","f":1.5,"list":[1,"two",[3]],"#,
             r#""n":-3,"nan":null,"s":"x\"y","t":{"k":"v"}},"#,
-            r#""package":{"name":"app","version":"0.1.0","repository":null},"release":true,"dir":"."}"#
+            r#""package":{"name":"app","version":"0.1.0","repository":null},"release":true,"dir":".","packages":{}}"#
         )
     );
     let empty = toml::Table::new();
+    let packages = BTreeMap::from([(
+        "kit".to_owned(),
+        Dependency {
+            version: "0.2.0".into(),
+            metadata: JsonValue(serde_json::json!({"icons": "icons", "n": 1, "x": [true, null]})),
+        },
+    )]);
     let input = Input {
         config: ModuleConfig(&empty),
         package: None,
         release: false,
         dir: "static/x",
+        packages: &packages,
     };
     assert_eq!(
-        input.to_vec(),
-        br#"{"config":{},"package":null,"release":false,"dir":"static/x"}"#
+        String::from_utf8(input.to_vec()).unwrap(),
+        concat!(
+            r#"{"config":{},"package":null,"release":false,"dir":"static/x","#,
+            r#""packages":{"kit":{"version":"0.2.0","metadata":{"icons":"icons","n":1,"x":[true,null]}}}}"#
+        )
     );
 }
 

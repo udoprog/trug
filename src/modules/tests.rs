@@ -148,6 +148,9 @@ fn style_opt_in_rule() {
     assert!(ships_styles(&json!({})));
     assert!(ships_styles(&json!({"gate": {}})));
     assert!(!ships_styles(&json!({"module": {"abi": "1.0"}})));
+    // Keys a module reads, like trug-icons' `icons`, ship no styles either.
+    assert!(!ships_styles(&json!({"icons": "icons"})));
+    assert!(ships_styles(&json!({"icons": "icons", "dir": "style"})));
     assert!(ships_styles(
         &json!({"module": {"abi": "1.0"}, "dir": "style"})
     ));
