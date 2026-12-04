@@ -25,6 +25,8 @@ struct Wat {
     body: String,
     /// Imports `include`; the module then exports this ABI, 1.1 unless set.
     include: Option<Abi>,
+    /// Imports `style`; the module then exports this ABI, 1.2 unless set.
+    style: Option<Abi>,
 }
 
 impl Wat {
@@ -67,6 +69,18 @@ impl Wat {
         self
     }
 
+    /// Calls `style` with `source` and checks it returned `code`, trapping otherwise.
+    fn style(mut self, source: &str, code: i32) -> Self {
+        let (p, l) = self.str(source);
+        writeln!(
+            self.body,
+            "(if (i32.ne (call $style (i32.const {p}) (i32.const {l})) (i32.const {code})) (then unreachable))"
+        )
+        .unwrap();
+        self.style.get_or_insert(STYLE_ABI);
+        self
+    }
+
     fn raw(mut self, body: &str) -> Self {
         self.body.push_str(body);
         self
@@ -74,13 +88,21 @@ impl Wat {
 
     fn build(self) -> Vec<u8> {
         let data: String = self.data.iter().map(|b| format!("\\{b:02x}")).collect();
-        let (include, abi) = match self.include {
-            Some(abi) => (
-                r#"(import "trug" "include" (func $include (param i32 i32 i32 i32) (result i32)))"#,
-                abi.encode(),
-            ),
-            None => ("", Abi::new(1, 0).encode()),
+        let include = match self.include {
+            Some(_) => {
+                r#"(import "trug" "include" (func $include (param i32 i32 i32 i32) (result i32)))"#
+            }
+            None => "",
         };
+        let style = match self.style {
+            Some(_) => r#"(import "trug" "style" (func $style (param i32 i32) (result i32)))"#,
+            None => "",
+        };
+        let abi = self
+            .style
+            .or(self.include)
+            .unwrap_or(Abi::new(1, 0))
+            .encode();
         let wat = format!(
             r#"(module
   (import "trug" "read" (func $read (param i32 i32) (result i64)))
@@ -92,6 +114,7 @@ impl Wat {
   (import "trug" "fail" (func $fail (param i32 i32)))
   (import "trug" "last_error" (func $last_error (result i64)))
   {include}
+  {style}
   (memory (export "memory") 2)
   (global $heap (mut i32) (i32.const 65536))
   (func (export "trug_abi") (result i32) (i32.const {abi}))
@@ -659,13 +682,14 @@ fn input_is_json_with_toml_config() {
         config: ModuleConfig(&config),
         package: Some(&package),
         release: true,
+        dir: ".",
     };
     assert_eq!(
         String::from_utf8(input.to_vec()).unwrap(),
         concat!(
             r#"{"config":{"b":true,"d":"1979-05-27T07:32:00Z","f":1.5,"list":[1,"two",[3]],"#,
             r#""n":-3,"nan":null,"s":"x\"y","t":{"k":"v"}},"#,
-            r#""package":{"name":"app","version":"0.1.0","repository":null},"release":true}"#
+            r#""package":{"name":"app","version":"0.1.0","repository":null},"release":true,"dir":"."}"#
         )
     );
     let empty = toml::Table::new();
@@ -673,9 +697,62 @@ fn input_is_json_with_toml_config() {
         config: ModuleConfig(&empty),
         package: None,
         release: false,
+        dir: "static/x",
     };
     assert_eq!(
         input.to_vec(),
-        br#"{"config":{},"package":null,"release":false}"#
+        br#"{"config":{},"package":null,"release":false,"dir":"static/x"}"#
+    );
+}
+
+#[test]
+fn style_sets_the_section_once() {
+    let root = temp("style");
+    let wat = Wat::default()
+        .style("pub(crate) enum Icon {}", 0)
+        .style("pub(crate) enum Other {}", -3)
+        .raw("(call $code (i32.const 1))");
+    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    assert_eq!(out.style.as_deref(), Some("pub(crate) enum Icon {}"));
+    warn(&out, 0, "one style section per run");
+}
+
+#[test]
+fn style_rejects_non_utf8() {
+    let root = temp("style-utf8");
+    let mut wat = Wat::default();
+    wat.data.extend_from_slice(&[0xff, 0xfe]);
+    wat.style = Some(STYLE_ABI);
+    let wat = wat
+        .raw("(if (i32.ne (call $style (i32.const 0) (i32.const 2)) (i32.const -3)) (then unreachable))\n");
+    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    assert_eq!(out.style, None);
+}
+
+#[test]
+fn style_shares_the_write_quota() {
+    let root = temp("style-quota");
+    let limits = Limits {
+        write_bytes: 4,
+        ..Limits::default()
+    };
+    let wat = Wat::default()
+        .write("a", "12")
+        .style("abc", -4)
+        .style("ab", 0);
+    let out = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap();
+    assert_eq!(out.style.as_deref(), Some("ab"));
+}
+
+#[test]
+fn style_needs_abi_1_2() {
+    let root = temp("style-abi");
+    let mut wat = Wat::default().style("x", 0);
+    wat.style = Some(Abi::new(1, 1));
+    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "module test: imports `trug::style`, added in module ABI 1.2, but declares ABI 1.1; \
+         declare abi = \"1.2\" or newer"
     );
 }

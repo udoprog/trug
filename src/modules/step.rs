@@ -47,6 +47,8 @@ pub struct ModuleRun {
     pub files: Vec<(PathBuf, u64)>,
     /// Included files relative to the include dir, with their sizes.
     pub includes: Vec<(PathBuf, u64)>,
+    /// Its section of the app's generated style module (ABI 1.2), if it sent one.
+    pub style: Option<String>,
     /// What the context denied, in call order.
     pub denied: Vec<String>,
     /// Paths to watch: what the module observed and its grants' prefixes.
@@ -111,7 +113,7 @@ pub fn run(
             sandbox(module_root, request.root, &grants, &forbidden)?
                 .with_limits(limits(module.limits)),
         );
-        let input = input(module, request);
+        let input = input(module, request)?;
         let key = cache_key(&wasm, &input, &grants, &limits(module.limits));
         let (outcome, cached) = match cache.as_ref().and_then(|c| c.lookup(&key, &sandbox)) {
             Some(outcome) => (outcome, true),
@@ -198,6 +200,7 @@ pub fn run(
                     .iter()
                     .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
                     .collect(),
+                style: outcome.style,
                 denied: outcome.denied,
                 watch,
                 inputs,
@@ -255,13 +258,24 @@ fn limits(overrides: ModuleLimits) -> Limits {
 }
 
 /// The input JSON of one `[[module]]` entry.
-fn input(module: &Module, request: &StepRequest<'_>) -> Vec<u8> {
-    module::Input {
+fn input(module: &Module, request: &StepRequest<'_>) -> Result<Vec<u8>, Error> {
+    let dir = output_dir(module)?;
+    let dir: Vec<_> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    let dir = if dir.is_empty() {
+        ".".to_owned()
+    } else {
+        dir.join("/")
+    };
+    Ok(module::Input {
         config: module::ModuleConfig(&module.config),
         package: request.package.as_ref(),
         release: request.release,
+        dir: &dir,
     }
-    .to_vec()
+    .to_vec())
 }
 
 /// `dir` of a `[[module]]` entry, checked to stay inside dist.
@@ -374,6 +388,9 @@ struct Entry {
     /// Include paths, in order; the bytes of the n-th are in `includes/<n>`.
     #[serde(default)]
     includes: Vec<String>,
+    /// The style section (ABI 1.2).
+    #[serde(default)]
+    style: Option<String>,
 }
 
 const ENTRY: &str = "entry.json";
@@ -407,6 +424,7 @@ impl Cache {
         Some(Outcome {
             files: stored("files", entry.files)?,
             includes: stored("includes", entry.includes)?,
+            style: entry.style,
             trace: entry.trace,
             logs: entry.logs,
             denied: entry.denied,
@@ -425,6 +443,7 @@ impl Cache {
             denied: outcome.denied.clone(),
             files: outcome.files.keys().cloned().collect(),
             includes: outcome.includes.keys().cloned().collect(),
+            style: outcome.style.clone(),
         };
         let written = (|| {
             for (sub, set) in [("files", &outcome.files), ("includes", &outcome.includes)] {

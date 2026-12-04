@@ -92,10 +92,10 @@ fn reads_module_metadata() {
     assert!(error(json!({"trug": {"module": {}}})).contains("`abi`"));
     assert_eq!(
         error(json!({"trug": {"module": {"abi": "2.0"}}})),
-        "m: [package.metadata.trug.module]: built for module ABI 2.0, but this trug speaks ABI 1.1; \
+        "m: [package.metadata.trug.module]: built for module ABI 2.0, but this trug speaks ABI 1.2; \
          the module is newer, upgrade trug"
     );
-    assert!(error(json!({"trug": {"module": {"abi": "1.2"}}})).contains("newer, upgrade trug"));
+    assert!(error(json!({"trug": {"module": {"abi": "1.3"}}})).contains("newer, upgrade trug"));
     let m = module_metadata("m", dir, &json!({"trug": {"module": {"abi": "1.1"}}})).unwrap();
     assert_eq!(m.abi, crate::module::INCLUDE_ABI);
     assert!(error(json!({"trug": {"module": {"abi": "0.4"}}})).contains("older, rebuild it"));

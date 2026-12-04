@@ -28,10 +28,13 @@ use wasmtime::{
 };
 
 /// The host ABI version.
-pub const ABI: Abi = Abi::new(1, 1);
+pub const ABI: Abi = Abi::new(1, 2);
 
 /// The ABI that added the `include` import; a module importing it must declare at least this.
 pub const INCLUDE_ABI: Abi = Abi::new(1, 1);
+
+/// The ABI that added the `style` import; a module importing it must declare at least this.
+pub const STYLE_ABI: Abi = Abi::new(1, 2);
 
 /// A module ABI version, `major.minor` (`docs/wasm-modules.md` §3).
 ///
@@ -108,6 +111,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("env", "ii->I"),
     ("write", "iiii->i"),
     ("include", "iiii->i"),
+    ("style", "ii->i"),
     ("log", "iii->"),
     ("fail", "ii->"),
     ("last_error", "->I"),
@@ -207,6 +211,8 @@ pub struct Input<'a> {
     /// The app's root package, `null` for a build without a Rust app.
     pub package: Option<&'a Package>,
     pub release: bool,
+    /// The `[[module]]` entry's `dir` inside dist, `/`-separated; `.` by default (ABI 1.2).
+    pub dir: &'a str,
 }
 
 impl Input<'_> {
@@ -313,6 +319,8 @@ pub struct Outcome {
     pub files: BTreeMap<String, Vec<u8>>,
     /// What `include` added, relative to the include dir the app's build reads.
     pub includes: BTreeMap<String, Vec<u8>>,
+    /// What `style` sent: Rust items for the app's generated style module (ABI 1.2).
+    pub style: Option<String>,
     pub trace: Vec<Observation>,
     pub logs: Vec<(Level, String)>,
     /// Paths and variable names that were denied, in call order, for the build report.
@@ -592,6 +600,8 @@ pub struct Loaded {
     declared: Option<Abi>,
     /// Whether it imports `include`, which needs [`INCLUDE_ABI`].
     includes: bool,
+    /// Whether it imports `style`, which needs [`STYLE_ABI`].
+    styles: bool,
 }
 
 impl Loaded {
@@ -661,12 +671,16 @@ impl Runtime {
         let includes = module
             .imports()
             .any(|i| i.module() == "trug" && i.name() == "include");
+        let styles = module
+            .imports()
+            .any(|i| i.module() == "trug" && i.name() == "style");
         Ok(Loaded {
             name: name.to_owned(),
             module,
             sha256,
             declared: None,
             includes,
+            styles,
         })
     }
 
@@ -791,6 +805,12 @@ impl Runtime {
             return Err(mismatch(format!(
                 "imports `trug::include`, added in module ABI {INCLUDE_ABI}, but declares ABI {abi}; \
                  declare abi = \"{INCLUDE_ABI}\" or newer"
+            )));
+        }
+        if loaded.styles && abi < STYLE_ABI {
+            return Err(mismatch(format!(
+                "imports `trug::style`, added in module ABI {STYLE_ABI}, but declares ABI {abi}; \
+                 declare abi = \"{STYLE_ABI}\" or newer"
             )));
         }
         let len = i32::try_from(input.len()).map_err(|_| Error::Trap {
@@ -1171,6 +1191,41 @@ fn write(
     Ok(0)
 }
 
+/// Sets the run's style section (ABI 1.2): once per run, sharing the write quotas.
+fn style(caller: &mut Caller<'_, State>, data: Vec<u8>) -> wasmtime::Result<i32> {
+    let state = caller.data_mut();
+    let limits = state.sandbox.limits;
+    let fail = |state: &mut State, code: i64, message: String| -> i32 {
+        state.error(code, message);
+        code as i32
+    };
+    if state.outcome.style.is_some() {
+        return Ok(fail(
+            state,
+            INVALID_PATH,
+            "a module sends one style section per run".into(),
+        ));
+    }
+    let Ok(source) = String::from_utf8(data) else {
+        return Ok(fail(
+            state,
+            INVALID_PATH,
+            "the style section is not UTF-8".into(),
+        ));
+    };
+    let total = state.write_bytes.saturating_add(source.len() as u64);
+    if total > limits.write_bytes {
+        return Ok(fail(
+            state,
+            QUOTA,
+            "the style section exceeds the write quota".into(),
+        ));
+    }
+    state.write_bytes = total;
+    state.outcome.style = Some(source);
+    Ok(0)
+}
+
 fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     let mut linker = Linker::new(engine);
     linker.func_wrap(
@@ -1221,6 +1276,14 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
             let path = guest_str(&mut caller, ptr, len)?;
             let data = guest_bytes(&mut caller, data, data_len)?;
             write(&mut caller, Set::Include, &path, data)
+        },
+    )?;
+    linker.func_wrap(
+        "trug",
+        "style",
+        |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
+            let data = guest_bytes(&mut caller, ptr, len)?;
+            style(&mut caller, data)
         },
     )?;
     linker.func_wrap(

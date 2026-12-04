@@ -742,10 +742,6 @@ impl Pipeline {
             }
         }
 
-        if let Some(path) = request.config.style.classes_path() {
-            write_classes(request, &plan, path, &steps, on_write.as_ref())?;
-        }
-
         // Only an app's metadata reaches cargo and the modules.
         let metadata = metadata.filter(|_| plan.rust_app);
 
@@ -824,6 +820,9 @@ impl Pipeline {
                 steps.push((StepId::Module(n), outputs));
             }
         }
+
+        // After the modules, whose style sections it holds, and before cargo, which reads it.
+        write_classes(request, &plan, &steps, on_write.as_ref())?;
 
         // Checked whether or not there is an app to read them.
         let includes = crate::stage::include_set(
@@ -1667,36 +1666,80 @@ fn compile_style(
     }
 }
 
-/// Writes `[style] classes` to `path`, relative to the app's package directory, from the
-/// styles' classes in `steps`, unless it already holds them; with `--locked` a stale file is
-/// an error instead.
+/// Writes the app's generated style module: `[style] classes` from the styles' classes in
+/// `steps`, then each module's style section (ABI 1.2), unless it already holds them; with
+/// `--locked` a stale file is an error instead. With classes off, it is written only when a
+/// module sent a section, at `[style] classes`' default path, and never over a file trug did
+/// not generate.
 fn write_classes(
     request: &BuildRequest,
     plan: &Plan,
-    path: &Path,
     steps: &[(StepId, Outputs)],
     on_write: Option<&OnWrite>,
 ) -> Result<(), Error> {
+    let style = &request.config.style;
+    let classes_on = style.classes_path();
+    let runs: Vec<&crate::modules::step::ModuleRun> = steps
+        .iter()
+        .filter_map(|(id, outputs)| match (id, &outputs.value) {
+            (StepId::Module(_), Value::Module(run)) => Some(run),
+            _ => None,
+        })
+        .collect();
+    let sections: Vec<(String, &str)> = runs
+        .iter()
+        .zip(&request.config.modules)
+        .filter_map(|(run, module)| {
+            let source = run.style.as_deref()?;
+            let twice = runs.iter().filter(|other| other.name == run.name).count() > 1;
+            let label = match (&module.dir, twice) {
+                (Some(dir), true) => format!("{} (dir {})", run.name, dir.display()),
+                _ => run.name.clone(),
+            };
+            Some((label, source))
+        })
+        .collect();
+    if classes_on.is_none() && sections.is_empty() {
+        return Ok(());
+    }
     if !plan.rust_app {
+        if classes_on.is_none() {
+            // Like includes: checked, and written nowhere without an app to read them.
+            return Ok(());
+        }
         return Err(Error::Classes(
             "[style] classes needs a Rust app: the page has no rel=\"rust\" link and no \
              Cargo.toml beside it"
                 .into(),
         ));
     }
+    let path = classes_on.unwrap_or(Path::new(crate::classes::DEFAULT_PATH));
     let package = absolute(&plan.manifest);
     let path = package.parent().unwrap_or(Path::new("")).join(path);
-    let classes = steps.iter().flat_map(|(_, outputs)| match &outputs.value {
-        Value::Style { classes, .. } => classes.iter().map(String::as_str).collect(),
-        _ => Vec::new(),
-    });
-    let style = &request.config.style;
-    let naming = crate::classes::Naming {
-        prefix: style.prefix.as_deref(),
-        foreign: &style.foreign,
+    let mut contents = if classes_on.is_some() {
+        let classes = steps.iter().flat_map(|(_, outputs)| match &outputs.value {
+            Value::Style { classes, .. } => classes.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        });
+        let naming = crate::classes::Naming {
+            prefix: style.prefix.as_deref(),
+            foreign: &style.foreign,
+        };
+        crate::classes::render(classes, &naming)
+            .map_err(|e| Error::Classes(format!("[style] classes: {e}")))?
+    } else {
+        if let Ok(existing) = std::fs::read_to_string(&path)
+            && !existing.starts_with(crate::classes::HEADER)
+        {
+            return Err(Error::Classes(format!(
+                "{} holds code trug did not generate, so module style sections cannot go \
+                 there; set [style] classes = \"<path>\" to write them elsewhere",
+                path.display()
+            )));
+        }
+        crate::classes::HEADER.to_owned()
     };
-    let contents = crate::classes::render(classes, &naming)
-        .map_err(|e| Error::Classes(format!("[style] classes: {e}")))?;
+    crate::classes::render_sections(&mut contents, &sections);
     if crate::classes::is_fresh(&path, &contents) {
         return Ok(());
     }
@@ -3043,7 +3086,6 @@ mod tests {
                 (StepId::Hooks, Outputs::default()),
             ]
         };
-        let path = request.config.style.classes_path().unwrap().to_owned();
         let target = root.join("gen/classes.rs");
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = written.clone();
@@ -3051,7 +3093,7 @@ mod tests {
             seen.lock().unwrap().push((path.to_owned(), bytes.len()));
         });
         let write = |request: &BuildRequest, steps: &[(StepId, Outputs)]| {
-            write_classes(request, &plan, &path, steps, Some(&on_write))
+            write_classes(request, &plan, steps, Some(&on_write))
         };
 
         write(&request, &classes(&["app-b", "app-a"])).unwrap();
@@ -3087,6 +3129,144 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(".other"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn module(package: &str, dir: Option<&str>) -> crate::config::Module {
+        crate::config::Module {
+            package: package.into(),
+            version: None,
+            path: Some("m".into()),
+            build: crate::config::ModuleBuild::Auto,
+            dir: dir.map(PathBuf::from),
+            root: None,
+            read: Vec::new(),
+            env: Vec::new(),
+            limits: crate::config::ModuleLimits::default(),
+            config: toml::Table::new(),
+        }
+    }
+
+    fn module_step(n: usize, name: &str, style: Option<&str>) -> (StepId, Outputs) {
+        let run = crate::modules::step::ModuleRun {
+            name: name.into(),
+            style: style.map(str::to_owned),
+            ..Default::default()
+        };
+        (
+            StepId::Module(n),
+            Outputs {
+                value: Value::Module(run),
+                ..Outputs::default()
+            },
+        )
+    }
+
+    #[test]
+    fn module_style_sections_follow_the_classes_in_module_order() {
+        let root = std::env::temp_dir().join(format!("trug-style-sections-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let config = Config {
+            modules: vec![
+                module("icons", Some("a")),
+                module("quiet", None),
+                module("icons", Some("b")),
+                module("other", None),
+            ],
+            ..Config::default()
+        };
+        let mut request = BuildRequest {
+            config,
+            root: root.clone(),
+            query: Query::default(),
+            release: false,
+            jobs: None,
+            public_url: None,
+            quiet: true,
+            color: false,
+            reporter: Reporter::default(),
+        };
+        let paths = request.config.paths(&root);
+        let plan = Plan::new(&[], &paths).unwrap();
+        let target = root.join(crate::classes::DEFAULT_PATH);
+        let steps = |first: &str| {
+            vec![
+                (
+                    StepId::Style(0),
+                    Outputs {
+                        value: Value::Style {
+                            classes: Arc::new(["app-a".to_owned()].into_iter().collect()),
+                            compiled: None,
+                            pruned: None,
+                        },
+                        ..Outputs::default()
+                    },
+                ),
+                module_step(0, "icons", Some(first)),
+                module_step(1, "quiet", None),
+                module_step(2, "icons", Some("pub(crate) enum B {}")),
+                module_step(3, "other", Some("pub(crate) const O: u8 = 1;\n")),
+            ]
+        };
+        let writes = Arc::new(std::sync::Mutex::new(0usize));
+        let seen = writes.clone();
+        let on_write: OnWrite = Box::new(move |_: &Path, _: &[u8]| {
+            *seen.lock().unwrap() += 1;
+        });
+        let write = |request: &BuildRequest, steps: &[(StepId, Outputs)]| {
+            write_classes(request, &plan, steps, Some(&on_write))
+        };
+
+        // Classes off: a file of sections only, at the default path.
+        write(&request, &steps("pub(crate) enum A {}")).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                "// @generated by trug from the app's stylesheets; do not edit.\n",
+                "\n// trug module `icons (dir a)`\npub(crate) enum A {}\n",
+                "\n// trug module `icons (dir b)`\npub(crate) enum B {}\n",
+                "\n// trug module `other`\npub(crate) const O: u8 = 1;\n",
+            )
+        );
+        assert_eq!(*writes.lock().unwrap(), 1);
+        assert_eq!(crate::classes::class_part(&text), crate::classes::HEADER);
+
+        // Unchanged: not written again; changed under --locked: an error, file untouched.
+        write(&request, &steps("pub(crate) enum A {}")).unwrap();
+        assert_eq!(*writes.lock().unwrap(), 1);
+        request.query.locked = true;
+        let error = write(&request, &steps("pub(crate) enum A { X }"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--locked"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        request.query.locked = false;
+
+        // Classes on: the constants, then the sections; the class part is what check compares.
+        request.config.style.classes = Some(crate::config::Classes::On(true));
+        write(&request, &steps("pub(crate) enum A {}")).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        let classes =
+            crate::classes::render(["app-a"], &crate::classes::Naming::default()).unwrap();
+        assert_eq!(crate::classes::class_part(&text), classes);
+        assert!(text.ends_with("pub(crate) const O: u8 = 1;\n"), "{text}");
+        assert_eq!(*writes.lock().unwrap(), 2);
+
+        // Classes off never overwrites a file trug did not generate.
+        request.config.style.classes = None;
+        std::fs::write(&target, "mod mine;\n").unwrap();
+        let error = write(&request, &steps("pub(crate) enum A {}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not generate"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mod mine;\n");
+
+        // No sections and classes off: nothing to do, whatever the file holds.
+        let none = vec![module_step(0, "icons", None)];
+        write(&request, &none).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

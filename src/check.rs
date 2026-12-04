@@ -320,7 +320,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         // A class it cannot name is the build's error, and `without_prefix` here.
         if let Ok(contents) =
             crate::classes::render(scanned.classes.iter().map(String::as_str), &naming)
-            && !crate::classes::is_fresh(&generated, &contents)
+            && !std::fs::read_to_string(&generated)
+                .is_ok_and(|text| crate::classes::class_part(&text) == contents)
         {
             report.stale_file = Some(path.to_owned());
         }

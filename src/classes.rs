@@ -138,6 +138,31 @@ pub(crate) fn matches(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// The line before each module's section of the generated file: `// trug module `<label>``.
+pub const SECTION: &str = "\n// trug module `";
+
+/// Appends the modules' style sections, each `(label, source)` under its [`SECTION`] line, to
+/// `out`, the generated file so far.
+pub fn render_sections(out: &mut String, sections: &[(String, &str)]) {
+    for (label, source) in sections {
+        out.push_str(SECTION);
+        out.push_str(label);
+        out.push_str("`\n");
+        out.push_str(source);
+        if !source.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+}
+
+/// The part of a generated file before the first module section: what the stylesheets give.
+pub fn class_part(text: &str) -> &str {
+    match text.find(SECTION) {
+        Some(at) => text.get(..at).unwrap_or(text),
+        None => text,
+    }
+}
+
 /// Whether `path` already holds `contents`.
 pub fn is_fresh(path: &Path, contents: &str) -> bool {
     std::fs::read(path).is_ok_and(|bytes| bytes == contents.as_bytes())

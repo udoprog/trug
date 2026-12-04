@@ -56,6 +56,7 @@
 //! |---|---|
 //! | `1.0` | `read`, `list`, `stat`, `env`, `write`, `info`, `warn` |
 //! | `1.1` | [`Context::include`]; a module that calls it declares `abi = "1.1"` |
+//! | `1.2` | [`Context::style_section`] and [`Input::dir`]; a module that calls `style_section` declares `abi = "1.2"` |
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -68,7 +69,7 @@ use musli::{Decode, DecodeOwned};
 pub use musli;
 
 /// The newest module ABI version this crate implements.
-pub const ABI: Abi = Abi::new(1, 1);
+pub const ABI: Abi = Abi::new(1, 2);
 
 /// A module ABI version, `major.minor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,6 +120,16 @@ pub struct Input {
     /// Whether this is a `--release` build.
     #[musli(default)]
     pub release: bool,
+    /// The `[[module]]` entry's `dir` inside `dist`, `/`-separated: `.` for
+    /// the root. What [`Context::write`] paths are relative to, so a module
+    /// that hands out URLs of its files prefixes them with it. Sent from ABI
+    /// 1.2; an older trug leaves it `.`.
+    #[musli(default = default_dir)]
+    pub dir: String,
+}
+
+fn default_dir() -> String {
+    ".".to_owned()
 }
 
 impl Input {
@@ -396,6 +407,24 @@ impl Context {
         }
     }
 
+    /// Sets the module's section of the app's generated style module, the
+    /// `[style] classes` file (`src/style.rs` by default): Rust items, such
+    /// as `pub(crate) enum Icon { .. }`, that trug writes under a line naming
+    /// the module, after the class constants and before the app's build reads
+    /// it. Inner attributes and inner doc comments (`//!`) do not belong in
+    /// it. One section per run: a second call fails with
+    /// [`Error::InvalidPath`]. It counts against the write quota.
+    ///
+    /// Added in ABI 1.2: a module that calls it must declare `abi = "1.2"` or
+    /// newer, and needs a trug that speaks 1.2.
+    pub fn style_section(&mut self, source: &str) -> Result<(), Error> {
+        let code = unsafe { sys::style(source.as_ptr(), source.len()) };
+        match code {
+            0 => Ok(()),
+            code => Err(error(i64::from(code))),
+        }
+    }
+
     pub fn info(&mut self, message: &str) {
         unsafe { sys::log(0, message.as_ptr(), message.len()) }
     }
@@ -517,6 +546,7 @@ mod sys {
         pub fn env(ptr: *const u8, len: usize) -> i64;
         pub fn write(ptr: *const u8, len: usize, data: *const u8, data_len: usize) -> i32;
         pub fn include(ptr: *const u8, len: usize, data: *const u8, data_len: usize) -> i32;
+        pub fn style(ptr: *const u8, len: usize) -> i32;
         pub fn log(level: i32, ptr: *const u8, len: usize);
         pub fn fail(ptr: *const u8, len: usize);
         pub fn last_error() -> i64;
@@ -543,6 +573,9 @@ mod sys {
         -1
     }
     pub unsafe fn include(_: *const u8, _: usize, _: *const u8, _: usize) -> i32 {
+        -1
+    }
+    pub unsafe fn style(_: *const u8, _: usize) -> i32 {
         -1
     }
     pub unsafe fn log(_: i32, _: *const u8, _: usize) {}
@@ -576,7 +609,11 @@ mod tests {
             }
         );
         assert!(input.release);
+        assert_eq!(input.dir, ".");
         assert_eq!(input.package.map(|p| p.name).as_deref(), Some("a"));
+
+        let input: Input = musli::json::from_slice(br#"{"config":{},"dir":"static/x"}"#)?;
+        assert_eq!(input.dir, "static/x");
 
         let input: Input = musli::json::from_slice(br#"{"package":null}"#)?;
         assert!(input.package.is_none());
