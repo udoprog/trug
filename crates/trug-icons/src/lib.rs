@@ -245,7 +245,12 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
     section.push_str("    pub(crate) const fn url(self) -> &'static str {\n");
     section.push_str("        match self {\n");
     for (name, (_, file)) in &variants {
-        let _ = writeln!(section, "            Self::{name} => \"{prefix}{file}\",");
+        arm(
+            &mut section,
+            &format!("Self::{name}"),
+            &format!("\"{prefix}{file}\""),
+            None,
+        );
     }
     section.push_str("        }\n    }\n");
 
@@ -260,7 +265,12 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
         section.push_str("    pub(crate) fn from_name(name: &str) -> Option<Self> {\n");
         section.push_str("        match name {\n");
         for (name, (svg, _)) in &dynamic {
-            let _ = writeln!(section, "            {:?} => Some(Self::{name}),", svg.stem);
+            arm(
+                &mut section,
+                &format!("{:?}", svg.stem),
+                &format!("Some(Self::{name})"),
+                Some(("Some(", &format!("Self::{name}"))),
+            );
         }
         section.push_str("            _ => None,\n        }\n    }\n");
     }
@@ -271,6 +281,36 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
         .map(|(svg, file)| (file, svg.bytes))
         .collect();
     Ok(Planned { files, section })
+}
+
+/// The widest line rustfmt's default config lays out.
+const MAX_WIDTH: usize = 100;
+
+/// Appends the match arm `pattern => body,`, indented 12 columns, as rustfmt (default config)
+/// lays it out, so the generated module is stable under `cargo fmt`: on one line when it fits
+/// in [`MAX_WIDTH`], else with the body in a block on the next line. `call`, a body of the form
+/// `<callee>(<argument>)`, instead keeps the call on the arm's line with its argument on the
+/// next when even the block's line would not fit, as rustfmt does. Arms rustfmt cannot fit at
+/// all make it leave the whole match as written.
+fn arm(section: &mut String, pattern: &str, body: &str, call: Option<(&str, &str)>) {
+    const INDENT: &str = "            ";
+    const INNER: &str = "                ";
+    let width = |parts: &[&str]| parts.iter().map(|part| part.chars().count()).sum::<usize>();
+    if width(&[INDENT, pattern, " => ", body, ","]) <= MAX_WIDTH {
+        let _ = writeln!(section, "{INDENT}{pattern} => {body},");
+    } else if let Some((callee, argument)) = call
+        && width(&[INNER, body]) > MAX_WIDTH
+    {
+        let _ = writeln!(
+            section,
+            "{INDENT}{pattern} => {callee}\n{INNER}{argument},\n{INDENT}),"
+        );
+    } else {
+        let _ = writeln!(
+            section,
+            "{INDENT}{pattern} => {{\n{INNER}{body}\n{INDENT}}}"
+        );
+    }
 }
 
 #[cfg(test)]

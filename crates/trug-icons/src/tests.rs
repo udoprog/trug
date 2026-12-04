@@ -248,3 +248,30 @@ fn unmatched_patterns() {
     assert!(unmatched(&patterns[..1], &["x-mark"]).is_empty());
     assert_eq!(unmatched(&patterns[..1], &[]), ["x-mark"]);
 }
+
+#[test]
+fn arms_too_long_for_one_line_are_wrapped_as_rustfmt_does() {
+    let long = "a".repeat(60);
+    let variant = format!("A{}", "a".repeat(59));
+    let dynamic = ["*".to_owned()];
+    let planned = plan(
+        vec![svg(None, &format!("icons/{long}.svg"), "x")],
+        &options(&dynamic),
+    )
+    .unwrap();
+    let file = hashed_name(&long, b"x");
+    assert!(
+        planned.section.contains(&format!(
+            "            Self::{variant} => {{\n                \"icons/{file}\"\n            }}\n"
+        )),
+        "{}",
+        planned.section
+    );
+    assert!(
+        planned.section.contains(&format!(
+            "            \"{long}\" => {{\n                Some(Self::{variant})\n            }}\n"
+        )),
+        "{}",
+        planned.section
+    );
+}

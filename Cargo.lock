@@ -2697,6 +2697,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "trug-icons",
  "wasmtime",
  "wat",
 ]

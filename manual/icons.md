@@ -53,6 +53,10 @@ the module's section. Commit it as you would the class constants: it changes
 only when an icon is added, removed or edited, and `--locked` fails a build
 that would change it.
 
+The whole file is laid out the way `cargo fmt` (rustfmt's default config)
+would lay it out, long names included, so formatting never changes it and it
+needs no `#[rustfmt::skip]`.
+
 Every SVG in the folder gets bundled and becomes a variant. Since the enum is
 `pub(crate)`, rustc warns `variant ... is never constructed` for each icon
 your app doesn't use. Delete the file or start using it.

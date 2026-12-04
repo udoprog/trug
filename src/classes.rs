@@ -105,11 +105,29 @@ pub fn render<'c>(
     }
     let mut out = String::from(HEADER);
     for (name, class) in consts {
-        out.push_str(&format!(
-            "\n/// `.{class}`\npub const {name}: &str = \"{class}\";\n"
-        ));
+        out.push_str(&format!("\n/// `.{class}`\n"));
+        out.push_str(&const_item(&name, class));
     }
     Ok(out)
+}
+
+/// The widest line rustfmt's default config lays out.
+const MAX_WIDTH: usize = 100;
+
+/// `pub const {name}: &str = "{class}";` as rustfmt (default config) lays it out, so the
+/// generated file is stable under `cargo fmt`: on one line when it fits in [`MAX_WIDTH`], else
+/// broken after the `=`, else after the `:`. A name too long for that is left as written.
+fn const_item(name: &str, class: &str) -> String {
+    let head = format!("pub const {name}: &str =");
+    let value = format!("\"{class}\";");
+    let width = |text: &str| text.chars().count();
+    if width(&head).saturating_add(1).saturating_add(width(&value)) <= MAX_WIDTH {
+        format!("{head} {value}\n")
+    } else if width(&head) <= MAX_WIDTH {
+        format!("{head}\n    {value}\n")
+    } else {
+        format!("pub const {name}:\n    &str = {value}\n")
+    }
 }
 
 /// Whether `pattern`, where `*` matches any run of characters, matches all of `text`.
