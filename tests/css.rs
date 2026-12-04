@@ -110,13 +110,14 @@ fn relative_to_the_entry() {
     assert!(css.contains(".sib"), "{css}");
 }
 
-/// sasso 0.21.0 drops an `@extend` of a private placeholder (`%-x`) when its
-/// module is loaded with `meta.load-css`: the extend pass only lets a private
-/// placeholder match rules scoped to the extending module itself, and
-/// load-css re-emits those rules under a separate copy scope. dart-sass
-/// gives the rule. Fails until sasso is fixed (kanban card 788f1ac2).
+/// sasso (0.21.0 through 0.22.1) drops an `@extend` of a private placeholder
+/// (`%-x`) when its module is loaded with `meta.load-css`: the extend pass
+/// only lets a private placeholder match rules scoped to the extending module
+/// itself, and load-css re-emits those rules under a separate copy scope.
+/// dart-sass gives the rule. Fails until sasso is fixed (kanban card
+/// 788f1ac2).
 #[test]
-#[ignore = "sasso 0.21.0 bug, card 788f1ac2"]
+#[ignore = "sasso bug through 0.22.1, card 788f1ac2"]
 fn load_css_extends_private_placeholder() {
     let part =
         "@media (width < 40rem) {\n  %-title { color: red; }\n  .a { @extend %-title; }\n}\n";
