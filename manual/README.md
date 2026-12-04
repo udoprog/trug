@@ -43,6 +43,8 @@ exact options in the reference.
 ## Reference
 
 * [Command line](reference/cli.md): every command and flag.
+* [Machine-readable output](reference/messages.md): `--message-format json`
+  and every message it writes.
 * [Trug.toml](reference/trug-toml.md): every table and key, with types and
   defaults.
 * [index.html directives](reference/directives.md): every `<link data-trug>`

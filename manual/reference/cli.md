@@ -3,9 +3,9 @@
 ```text
 trug [OUTPUT FLAGS] <COMMAND>
 
-trug build    [-c FILE] [-d DIR] [--release] [-j N] [--public-url URL] [CARGO FLAGS]
+trug build    [-c FILE] [-d DIR] [--release] [-j N] [--public-url URL] [--message-format FMT] [CARGO FLAGS]
 trug serve    [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [BUILD FLAGS]
-trug check    [-c FILE] [--inventory FILE] [CARGO FLAGS]
+trug check    [-c FILE] [--inventory FILE] [--message-format FMT] [CARGO FLAGS]
 trug clean    [-c FILE] [-d DIR] [--cargo [--manifest-path FILE]] [--tools]
 trug css      ENTRY [-o FILE] [-I DIR]... [--style STYLE] [--embed-source-map] [CARGO FLAGS]
 trug packages [CARGO FLAGS]
@@ -29,7 +29,12 @@ Every command takes these, before or after the command name.
 
 trug writes its progress and diagnostics to stderr. Only `trug css` (without
 `-o`), `trug packages`, `trug modules outdated` and `trug update` write to
-stdout.
+stdout, besides the `dist` line of `trug build`.
+
+`build`, `check` and `serve` also take `--message-format human|json`
+(default `human`): `json` replaces all of the above with one JSON message per
+line on stdout, for tools that run trug. See
+[Machine-readable output](messages.md).
 
 ## Cargo flags
 
@@ -69,6 +74,7 @@ dist=$(trug build --release | tail -n 1)
 | `--release` | off | cargo's release profile, wasm-opt, and no Sass source maps. |
 | `-j`, `--jobs N` | cargo's | Passed to cargo as `--jobs`, for the app and for modules built from source. |
 | `--public-url URL` | the page's `<base data-trug-public-url>`, else `/` | The prefix of every URL trug writes into `index.html`. A missing trailing `/` is added. |
+| `--message-format human\|json` | `human` | `json`: [JSON messages](messages.md) on stdout instead of the progress, summary and `dist` line. |
 
 Plus the [cargo flags](#cargo-flags).
 
@@ -123,6 +129,7 @@ styled and not in `unstyled`, two constants with the same class, and a stale
 | --- | --- | --- |
 | `-c`, `--config FILE` | `Trug.toml` | As for `build`. |
 | `--inventory FILE` | none | Write `class<TAB>uses` lines, one per class, sorted. |
+| `--message-format human\|json` | `human` | As for `build`; findings become `finding` messages. |
 
 Plus the [cargo flags](#cargo-flags). With `-v` it prints each class's use
 count and the classes used once. Findings go to stderr.

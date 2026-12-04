@@ -1,3 +1,4 @@
+mod json;
 mod term;
 
 use std::path::PathBuf;
@@ -66,6 +67,10 @@ enum Command {
         /// (default `/`).
         #[arg(long)]
         public_url: Option<String>,
+        /// `json` writes one JSON object per line to stdout instead of the progress on stderr;
+        /// see the manual's machine-readable output page.
+        #[arg(long, value_enum, default_value_t = json::MessageFormat::Human)]
+        message_format: json::MessageFormat,
         #[command(flatten)]
         cargo: CargoArgs,
     },
@@ -94,6 +99,10 @@ enum Command {
         /// Overrides `[serve] port`; 8080 by default.
         #[arg(long)]
         port: Option<u16>,
+        /// `json` writes one JSON object per line to stdout instead of the progress on stderr;
+        /// see the manual's machine-readable output page.
+        #[arg(long, value_enum, default_value_t = json::MessageFormat::Human)]
+        message_format: json::MessageFormat,
         #[command(flatten)]
         cargo: CargoArgs,
     },
@@ -107,6 +116,10 @@ enum Command {
         /// Write `class<TAB>uses` lines for every app class to this file.
         #[arg(long, value_name = "FILE")]
         inventory: Option<PathBuf>,
+        /// `json` writes one JSON object per line to stdout instead of the progress on stderr;
+        /// see the manual's machine-readable output page.
+        #[arg(long, value_enum, default_value_t = json::MessageFormat::Human)]
+        message_format: json::MessageFormat,
         #[command(flatten)]
         cargo: CargoArgs,
     },
@@ -206,14 +219,45 @@ impl From<CargoArgs> for Query {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let options = term::Options::stderr(cli.color, cli.quiet, cli.verbose);
-    let term = Term::new(Box::new(std::io::stderr()), options);
+    let (format, name) = match &cli.command {
+        Command::Build { message_format, .. } => (*message_format, "build"),
+        Command::Check { message_format, .. } => (*message_format, "check"),
+        Command::Serve { message_format, .. } => (*message_format, "serve"),
+        _ => (json::MessageFormat::Human, ""),
+    };
+    let term = match format {
+        json::MessageFormat::Human => Term::new(Box::new(std::io::stderr()), options),
+        json::MessageFormat::Json => match json::stdout() {
+            Ok(out) => Term::json(json::Json::new(out), options),
+            Err(error) => {
+                eprintln!("error: stdout for --message-format json: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    term.hello(name);
     match run(cli.command, &term) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            term.error(&error.to_string());
+            term.failed(&error_chain(error.as_ref()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// `error` and its sources, each after a `: ` unless the text before already ends with it.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        let line = next.to_string();
+        if !text.contains(&line) {
+            text.push_str(": ");
+            text.push_str(&line);
+        }
+        source = next.source();
+    }
+    text
 }
 
 fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Error>> {
@@ -250,6 +294,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             release,
             jobs,
             public_url,
+            message_format: _,
             cargo,
         } => {
             let (config, root) = load_config(config, dist, Some(term))?;
@@ -266,12 +311,16 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             })?;
             term.finished(&report, release, start.elapsed(), true);
-            // The one line on stdout, for scripts: `dist=$(trug build | tail -n 1)`.
-            println!("{}", report.dist.display());
+            // The one line on stdout, for scripts: `dist=$(trug build | tail -n 1)`. Under
+            // JSON, `build_finished` names dist instead.
+            if !term.is_json() {
+                println!("{}", report.dist.display());
+            }
         }
         Command::Check {
             config,
             inventory,
+            message_format: _,
             cargo,
         } => {
             let (config, root) = load_config(config, None, Some(term))?;
@@ -302,7 +351,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             }
             let findings = report.findings();
             for finding in &findings {
-                term.error(finding);
+                term.finding(finding);
             }
             let classes = match &report.library {
                 Some(library) => library.styled.len(),
@@ -317,8 +366,8 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 .into());
             }
             if let Some(library) = &report.library {
-                term.status(
-                    "Checked",
+                term.checked(
+                    classes,
                     &format!(
                         "{} constants in {} against {classes} classes of {}",
                         library.constants, library.module, library.name
@@ -326,8 +375,8 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 );
                 return Ok(());
             }
-            term.status(
-                "Checked",
+            term.checked(
+                classes,
                 &format!(
                     "{} classes against {} Rust files, {} single-use",
                     report.uses.len(),
@@ -346,6 +395,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             port,
             no_watch,
             ignore,
+            message_format: _,
             cargo,
         } => {
             let file = trug::build::ConfigFile {

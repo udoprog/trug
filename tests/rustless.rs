@@ -543,3 +543,106 @@ fn not_found_copy_manifest_and_dist_on_stdout() {
         index
     );
 }
+
+/// Each stdout line of `trug build --message-format json` in `site`, parsed, with the status.
+fn json_build(site: &std::path::Path) -> (Vec<serde_json::Value>, std::process::ExitStatus) {
+    let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+        .current_dir(site)
+        .env("TRUG_CACHE_DIR", site.join("cache"))
+        .args(["build", "--offline", "--message-format", "json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let messages = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line:?} in\n{stdout}"))
+        })
+        .collect();
+    (messages, output.status)
+}
+
+#[test]
+fn message_format_json_writes_only_json_lines_to_stdout() {
+    let site = work_dir().join("json");
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head><link data-trug rel=\"scss\" href=\"a.scss\"></head></html>",
+    )
+    .unwrap();
+    std::fs::write(site.join("a.scss"), ".a { b: c }\n@warn \"careful\";\n").unwrap();
+    // A hook writing to stdout must not break the stream.
+    std::fs::write(
+        site.join("Trug.toml"),
+        "[[hooks]]\nstage = \"pre_build\"\ncommand = [\"sh\", \"-c\", \"echo from-hook\"]\n",
+    )
+    .unwrap();
+    let (messages, status) = json_build(&site);
+    assert!(status.success(), "{messages:#?}");
+    let reasons: Vec<&str> = messages
+        .iter()
+        .map(|m| m["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons[0], "trug_version", "{reasons:?}");
+    assert_eq!(messages[0]["format"], 1);
+    assert_eq!(messages[0]["command"], "build");
+    assert_eq!(*reasons.last().unwrap(), "build_finished", "{reasons:?}");
+    for step in ["hooks", "styles", "output"] {
+        let started = messages
+            .iter()
+            .position(|m| m["reason"] == "step_started" && m["step"] == step);
+        let finished = messages
+            .iter()
+            .position(|m| m["reason"] == "step_finished" && m["step"] == step);
+        assert!(
+            matches!((started, finished), (Some(a), Some(b)) if a < b),
+            "{step}: {reasons:?}"
+        );
+    }
+    let warning = messages.iter().find(|m| m["reason"] == "warning").unwrap();
+    assert!(
+        warning["message"].as_str().unwrap().starts_with("careful"),
+        "{warning}"
+    );
+    assert_eq!(warning["location"]["file"], "a.scss");
+    assert_eq!(warning["location"]["line"], 2);
+    assert_eq!(warning["location"]["column"], 1);
+
+    let finished = messages.last().unwrap();
+    assert_eq!(finished["success"], true);
+    assert!(finished["took_ms"].is_u64());
+    assert_eq!(
+        finished["dist"].as_str().map(std::path::PathBuf::from),
+        Some(site.join("dist"))
+    );
+    let outputs = finished["outputs"].as_array().unwrap();
+    let css = outputs.iter().find(|o| o["kind"] == "css").unwrap();
+    assert!(css["path"].as_str().unwrap().ends_with(".css"), "{css}");
+    assert!(css["size"].as_u64().unwrap() > 0 && css["gzip_size"].is_u64());
+    assert!(outputs.iter().any(|o| o["path"] == "index.html"));
+    assert_eq!(finished["stylesheets"][0]["source"], "a.scss");
+
+    std::fs::write(site.join("a.scss"), ".a { b: $x }\n").unwrap();
+    let (messages, status) = json_build(&site);
+    assert!(!status.success());
+    let reasons: Vec<&str> = messages
+        .iter()
+        .map(|m| m["reason"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"step_failed"), "{reasons:?}");
+    let failed = messages.last().unwrap();
+    assert_eq!(failed["reason"], "build_failed", "{reasons:?}");
+    assert_eq!(failed["success"], false);
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("Undefined variable"),
+        "{failed}"
+    );
+    assert_eq!(failed["location"]["file"], "a.scss");
+    assert_eq!(failed["location"]["line"], 1);
+    assert_eq!(failed["location"]["column"], 9);
+}

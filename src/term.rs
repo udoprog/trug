@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use trug::build::{OutputKind, Report, StepId, WasmOpt};
 use trug::{Event, Reporter};
 
+use crate::json::{Json, Message, Proxy};
+
 /// Directories larger than this are not gzipped for the summary.
 const GZIP_LIMIT: u64 = 64 << 20;
 const TICK: Duration = Duration::from_millis(100);
@@ -93,10 +95,16 @@ struct State {
 pub struct Term {
     options: Options,
     state: Mutex<State>,
+    /// `--message-format json`: every message goes here, and nothing is written to `out`.
+    json: Option<Json>,
 }
 
 impl Term {
     pub fn new(out: Box<dyn Write + Send>, options: Options) -> Arc<Self> {
+        Self::with(out, options, None)
+    }
+
+    fn with(out: Box<dyn Write + Send>, options: Options, json: Option<Json>) -> Arc<Self> {
         Arc::new(Self {
             options,
             state: Mutex::new(State {
@@ -107,7 +115,57 @@ impl Term {
                 proxy: None,
                 unbuilt: false,
             }),
+            json,
         })
+    }
+
+    /// A term that writes JSON lines to `json` instead of text; `options` still say how
+    /// children (cargo) colour their output.
+    pub fn json(json: Json, options: Options) -> Arc<Self> {
+        Self::with(Box::new(io::sink()), options, Some(json))
+    }
+
+    pub fn is_json(&self) -> bool {
+        self.json.is_some()
+    }
+
+    /// The leading `trug_version` message under JSON; nothing for a person.
+    pub fn hello(&self, command: &str) {
+        if let Some(json) = &self.json {
+            json.send(&Message::TrugVersion {
+                format: crate::json::FORMAT,
+                version: env!("CARGO_PKG_VERSION"),
+                command,
+            });
+        }
+    }
+
+    /// The error a command ends with.
+    pub fn failed(&self, error: &str) {
+        match &self.json {
+            Some(json) => json.failed(error),
+            None => self.error(error),
+        }
+    }
+
+    /// One of `trug check`'s findings.
+    pub fn finding(&self, text: &str) {
+        match &self.json {
+            Some(json) => json.send(&Message::Finding { message: text }),
+            None => self.error(text),
+        }
+    }
+
+    /// `trug check` passed over `classes` classes; `text` says what it checked.
+    pub fn checked(&self, classes: usize, text: &str) {
+        match &self.json {
+            Some(json) => json.send(&Message::CheckFinished {
+                success: true,
+                classes: classes as u64,
+                message: text,
+            }),
+            None => self.status("Checked", text),
+        }
     }
 
     pub fn reporter(self: &Arc<Self>) -> Reporter {
@@ -140,7 +198,7 @@ impl Term {
 
     /// A cargo-style line: the verb right-aligned in colour, then `text`.
     pub fn status(&self, verb: &str, text: &str) {
-        if !self.options.quiet {
+        if !self.options.quiet && self.json.is_none() {
             self.write(&self.status_line(verb, Style::Green, text));
         }
     }
@@ -150,14 +208,26 @@ impl Term {
     }
 
     pub fn warning(&self, text: &str) {
+        if let Some(json) = &self.json {
+            json.event(&Event::Warning(text));
+            return;
+        }
         self.write(&format!("{} {text}", self.paint(Style::Yellow, "warning:")));
     }
 
     pub fn error(&self, text: &str) {
+        if let Some(json) = &self.json {
+            json.send(&Message::Error { message: text });
+            return;
+        }
         self.write(&format!("{} {text}", self.paint(Style::Red, "error:")));
     }
 
     fn event(self: &Arc<Self>, event: &Event<'_>) {
+        if let Some(json) = &self.json {
+            json.event(event);
+            return;
+        }
         let quiet = self.options.quiet;
         match *event {
             Event::StepStarted { step, child_output } => {
@@ -320,6 +390,10 @@ impl Term {
     /// The `Finished` line, after a table of what the build wrote when `files`.
     pub fn finished(&self, report: &Report, release: bool, took: Duration, files: bool) {
         self.set_unbuilt(false);
+        if let Some(json) = &self.json {
+            json.finished(report, release, took);
+            return;
+        }
         if self.options.quiet {
             return;
         }
@@ -347,17 +421,7 @@ impl Term {
             .map(|f| display_name(&f.path, f.kind).len())
             .max()
             .unwrap_or(0);
-        let gzips: Vec<_> = std::thread::scope(|scope| {
-            let handles: Vec<_> = report
-                .files
-                .iter()
-                .map(|f| scope.spawn(|| gzip_size(&report.dist.join(&f.path), f.size)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().ok().flatten())
-                .collect()
-        });
+        let gzips = gzip_sizes(report);
         let mut out = String::new();
         for (file, gzip) in report.files.iter().zip(gzips) {
             let name = display_name(&file.path, file.kind);
@@ -465,6 +529,20 @@ impl Term {
     /// The lines `trug serve` starts with: where it listens, what it proxies (mount and
     /// backend) and the paths it watches.
     pub fn banner(&self, urls: &[String], proxies: &[(String, String)], watching: &[String]) {
+        if let Some(json) = &self.json {
+            json.send(&Message::Serving {
+                urls,
+                proxies: proxies
+                    .iter()
+                    .map(|(mount, backend)| Proxy {
+                        mount: mount.clone(),
+                        backend: backend.clone(),
+                    })
+                    .collect(),
+                watching,
+            });
+            return;
+        }
         for url in urls {
             self.status("Serving", url);
         }
@@ -493,12 +571,24 @@ impl Term {
 
     /// After changes no build step reads: nothing is built.
     pub fn unread(&self, paths: &[std::path::PathBuf]) {
+        if let Some(json) = &self.json {
+            json.send(&Message::Skipped {
+                paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            });
+            return;
+        }
         let text = shown(paths, |p| format!("`{}`", p.display()));
         self.status("Skipped", &format!("no step reads {text}"));
     }
 
     /// After a good rebuild: how many connected pages were told to reload.
     pub fn reloaded(&self, pages: usize) {
+        if let Some(json) = &self.json {
+            json.send(&Message::Reloaded {
+                pages: pages as u64,
+            });
+            return;
+        }
         let plural = if pages == 1 { "" } else { "s" };
         self.status("Reloaded", &format!("{pages} page{plural}"));
     }
@@ -507,6 +597,10 @@ impl Term {
     /// rebuilds it.
     pub fn first_build_failed(&self, error: &str) {
         self.set_unbuilt(true);
+        if let Some(json) = &self.json {
+            json.failed(error);
+            return;
+        }
         self.build_failed(error);
     }
 
@@ -577,7 +671,22 @@ fn words(step: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn kind(kind: OutputKind) -> &'static str {
+/// The gzipped size of each of `report`'s files, gzipped in parallel.
+pub(crate) fn gzip_sizes(report: &Report) -> Vec<Option<u64>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = report
+            .files
+            .iter()
+            .map(|f| scope.spawn(|| gzip_size(&report.dist.join(&f.path), f.size)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}
+
+pub(crate) fn kind(kind: OutputKind) -> &'static str {
     match kind {
         OutputKind::Html => "html",
         OutputKind::Wasm => "wasm",
