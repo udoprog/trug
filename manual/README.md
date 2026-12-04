@@ -37,7 +37,9 @@ exact options in the reference.
 6. [Wasm modules](modules.md): generate files during a build (such as
    `install.sh` or compiled-in assets) with sandboxed WebAssembly modules, and
    write your own.
-7. [Moving from trunk](from-trunk.md): the three renames to start, what carries
+7. [Icons](icons.md): bundle your SVG icons with the `trug-icons` module and
+   name them in Rust through a generated `Icon` enum.
+8. [Moving from trunk](from-trunk.md): the three renames to start, what carries
    over, and how trug's output differs.
 
 ## Reference

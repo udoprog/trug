@@ -1,3 +1,4 @@
 /target
 /site/dist
 /site/target
+/crates/trug-icons/trug/module.wasm

@@ -106,8 +106,10 @@ cargo's registry or git checkout, so trug makes no copy of them. In both
 cases the compiled code is cached by the wasm's sha256 (section 5).
 
 For module authors: a published crate with a `wasm` entry must rebuild the
-file before each `cargo publish`. `trug-module` documents a `cargo xtask`
-pattern for this. Because path packages ignore the file, a stale file only
+file before each `cargo publish`. `kick publish` does this: it builds the
+crate for `wasm32-unknown-unknown` with trug's release settings and copies
+the output to the `wasm` path, which stays out of git. trug-icons is
+published this way. Because path packages ignore the file, a stale file only
 shows up once the crate is published.
 
 ## 2. Opt-in metadata in the module crate

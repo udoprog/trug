@@ -4,19 +4,21 @@ version = "0.1.0"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "A trug module that bundles a project's SVG icons into dist under hashed names and generates a typed style::Icon enum."
-documentation = "https://docs.rs/trug"
+documentation = "https://docs.rs/trug-icons"
+readme = "README.md"
 homepage = "https://udoprog.github.io/trug/"
 repository = "https://github.com/udoprog/trug"
 license = "MIT OR Apache-2.0"
 keywords = ["icons", "svg", "trug", "wasm"]
 categories = ["development-tools", "wasm"]
-publish = false
+include = ["src/**/*.rs", "trug/module.wasm", "README.md", "Cargo.toml"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [package.metadata.trug.module]
 abi = "1.2"
+wasm = "trug/module.wasm"
 capabilities = ["read"]
 
 [dependencies]

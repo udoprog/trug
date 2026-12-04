@@ -250,7 +250,10 @@ wasm = "trug/module.wasm"
 ```
 
 The file must be in the package's `include`, and rebuilt before every
-`cargo publish`. trug uses it for registry and git packages; a `path` package
+`cargo publish`. [kick](https://github.com/udoprog/kick)'s `kick publish` does
+that for you: it builds the crate for `wasm32-unknown-unknown` the way trug
+builds modules and copies the result to the `wasm` path, so keep the file out
+of git with `.gitignore`. trug uses it for registry and git packages; a `path` package
 still builds from source, so a crate you are working on never runs a stale
 binary. `build = "source"` or `build = "prebuilt"` on the `[[module]]` entry
 forces one or the other.
@@ -259,4 +262,4 @@ The full rules (the sandbox, the ABI and its versioning, limits, the cache)
 are in [Modules: sandbox, ABI and cache](reference/modules.md); the design
 and its reasoning are in [docs/wasm-modules.md](../docs/wasm-modules.md).
 
-Next: [Moving from trunk](from-trunk.md).
+Next: [Icons](icons.md).
