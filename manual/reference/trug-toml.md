@@ -210,6 +210,12 @@ pub const SIDE_BAR: &str = "app-side-bar";
 
 `classes` needs a Rust app: a page without one fails the build.
 
+A [module](modules.md#style-sections) can add its own items to the same file,
+after the constants. With `classes` off, such a module still gets
+`src/style.rs`, holding only the module sections; trug refuses to overwrite a
+file there it did not generate, so an app with its own `src/style.rs` sets
+`classes` to another path.
+
 `trug check` uses the same table: see [trug check](cli.md#trug-check) and
 [Checking classes in CI](../sass-from-crates.md#checking-classes-in-ci).
 

@@ -429,7 +429,9 @@ generated style module, the file `[style] classes` names:
   follow the styles step): the `@generated` header, the class constants when
   `[style] classes` is on, then each module's section in `[[module]]` order,
   each after a line `// trug module `<package>``. A package listed twice is
-  labelled `<package> (dir <dir>)`.
+  labelled `<package> (dir <dir>)`, `.` when it has none; two entries of a
+  package with the same dir are labelled `<package> ([[module]] <n>)`, by
+  their place in `[[module]]` from 1.
 - With `[style] classes` off, a module sending a section still gets one: trug
   writes only the sections, to `src/style.rs`, the default classes path. It
   refuses to overwrite a file there that does not start with the header,

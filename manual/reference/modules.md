@@ -60,7 +60,7 @@ Anything else is refused with the module's name and what is wrong.
 
 ## ABI versions
 
-The ABI version is `major.minor`; this trug speaks `1.1`. A trug speaking
+The ABI version is `major.minor`; this trug speaks `1.2`. A trug speaking
 `H.h` loads a module built for `M.m` when `M == H` and `m <= h`. Otherwise the
 error says which side is newer: an older module needs rebuilding against the
 current `trug-module`, a newer one needs a newer trug.
@@ -74,6 +74,7 @@ it: `trug_module::export!(run, abi = (1, 0))`.
 | --- | --- |
 | `1.0` | The exports, the input and the imports `read`, `list`, `stat`, `env`, `write`, `log`, `fail` and `last_error`. |
 | `1.1` | The `include` import. A module that imports it must declare `1.1` or newer; one declaring `1.0` is refused. |
+| `1.2` | The `style` import, `pkg:<crate>/<path>` reads and grants, and the input fields `dir` and `packages`. A module that imports `style` must declare `1.2` or newer. |
 
 ## Guest exports
 
@@ -92,7 +93,9 @@ it: `trug_module::export!(run, abi = (1, 0))`.
 {
   "config": { "platforms": ["x86_64-linux"] },
   "package": { "name": "app", "version": "0.1.0", "repository": "https://github.com/me/app" },
-  "release": true
+  "release": true,
+  "dir": "static",
+  "packages": { "sockel": { "version": "0.4.0", "metadata": { "icons": "icons" } } }
 }
 ```
 
@@ -101,6 +104,8 @@ it: `trug_module::export!(run, abi = (1, 0))`.
 | `config` | The entry's `config` table, `{}` without one. TOML tables become objects, arrays arrays; strings, integers, floats and booleans stay as they are; datetimes become strings and non-finite floats `null`. |
 | `package` | The app's package (`name`, `version`, `repository` or `null`), or `null` for a build without a Rust app. |
 | `release` | Whether this is a `--release` build. |
+| `dir` | ABI 1.2. The entry's [`dir`](trug-toml.md#module) inside `dist`, `/`-separated, `"."` by default: what `write` paths are relative to, for a module that hands out URLs of its files. |
+| `packages` | ABI 1.2. Every crate of the app's graph with a `[package.metadata.trug]` table, plus every crate a `pkg:` grant names, keyed by name with `_` written `-`: its `version` and that table (`null` without one). A crate the graph lacks is absent. `{}` without a Rust app. |
 
 ## The context (imports)
 
@@ -116,6 +121,7 @@ negative result is an error code, and `last_error` returns its message.
 | `env` | `(name_ptr, name_len) -> i64` | The value of a granted environment variable; `-2` when it is unset. |
 | `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | Adds a file to the module's output. `0` on success. |
 | `include` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | ABI 1.1. Adds a file to the module's [include set](#includes), for the app's build. `0` on success. |
+| `style` | `(ptr, len) -> i32` | ABI 1.2. Sets the module's [style section](#style-sections): UTF-8 Rust items. A second call, or a body that is not UTF-8, gets `-3`. `0` on success. |
 | `log` | `(level: i32, ptr, len)` | A line in the build output: level `0` info, `1` warning. |
 | `fail` | `(ptr, len)` | Sets the message the build fails with when `trug_run` returns non-zero. |
 | `last_error` | `() -> i64` | The message of the last error code. |
@@ -144,6 +150,11 @@ There is no clock, randomness, network or process spawning, and no way to read
 - **Never readable**, whatever the grants and however wide `root` is:
   `dist`, the app's cargo target directory (with trug's hidden module
   workspace), the staging directory and the project's `Trug.lock`.
+- **Packages** (ABI 1.2): a path `pkg:<crate>/<path>` is inside a crate of the
+  app's dependency graph, the one by that name nearest the app over normal
+  dependencies (`-` and `_` alike). A grant `pkg:<crate>/<glob>` grants it as
+  above, relative to the crate's directory. A granted crate the graph lacks
+  reads as not found (`-2`); without a Rust app every `pkg:` read is `-2`.
 - **Environment:** `env` succeeds only for names listed in the entry's `env`.
 - **Writes** go to `dist/<dir>/<path>` through staging. A path must be
   relative and inside `dist`; writing the same path twice fails the run. Two
@@ -157,8 +168,8 @@ There is no clock, randomness, network or process spawning, and no way to read
 - **Denied calls** fail the call, not the build. Each is also printed as a
   warning naming the grant that would allow it.
 - **Limits:** fuel (a run that uses it up fails with "out of fuel"), memory,
-  and quotas on bytes read, bytes written and files written. Writes and
-  includes count against the same write quotas. Defaults and keys are in
+  and quotas on bytes read, bytes written and files written. Writes,
+  includes and the style section count against the same write quotas. Defaults and keys are in
   [Trug.toml](trug-toml.md#module).
 
 A module built from source also runs its build scripts and proc macros when
@@ -203,6 +214,34 @@ app needs no runtime JSON decoding: the app's `build.rs` calls
 `trug_manual::include!()`. With `deliver = "dist"`, it writes `manual.json` to
 `dist` for the app to fetch at runtime instead.
 
+## Style sections
+
+A module's style section (ABI 1.2, `ctx.style_section` in `trug-module`) is
+Rust items for the app's generated style module, the file
+[`[style] classes`](trug-toml.md#style) names. When the build has a Rust app,
+trug writes that file after the modules run and before cargo:
+
+1. the `@generated` header;
+2. the class constants, when `classes` is on;
+3. each module's section, in `[[module]]` order, after a line
+   `// trug module `<label>``. The label is the package name. A package
+   listed twice is labelled `<package> (dir <dir>)` (`.` without one), or
+   `<package> ([[module]] <n>)`, its place from 1, when its entries share a
+   dir.
+
+- With `classes` off and at least one section, the file holds the header and
+  the sections and goes to `src/style.rs`. A file there that does not start
+  with the header is never overwritten: the build fails, saying to set
+  `classes = "<path>"`. With `classes` off and no sections, nothing is
+  written, and a file left from an earlier build stays as it is.
+- The file is written only when its bytes change; `--locked` fails the build
+  when it is stale; `trug serve` does not count its own write as an edit.
+- `trug check` does not run modules, so it compares only the class part: the
+  file up to the first `// trug module` line.
+- Without a Rust app, sections are dropped, as include sets are.
+- trug does not parse the section beyond checking it is UTF-8: a section that
+  does not compile fails cargo, not trug.
+
 ## Caching
 
 - **Compiled code** is cached under `$TRUG_CACHE_DIR/modules/compiled/`,
@@ -212,8 +251,8 @@ app needs no runtime JSON decoding: the app's `build.rs` calls
   the limits. While a module runs, every `read`, `list`, `stat` and `env` call
   is recorded with a hash of its answer. On a later build with the same key,
   trug repeats those calls against the file system and environment without
-  running wasm; when every answer matches, the stored files and includes are
-  used. On the
+  running wasm; when every answer matches, the stored files, includes and
+  style section are used. On the
   first mismatch the module runs again and the entry is replaced.
 - **Watching:** a module's `read` grants are what `trug serve` watches for
   it, so there is nothing else to declare. It watches the literal leading path

@@ -17,12 +17,12 @@ entry = "_index.scss"
 | `dir` | string | `"style"` | The style directory, relative to the crate root. `pkg:<crate>/<path>` resolves inside it. |
 | `entry` | string | `"_index.scss"` | The stylesheet `pkg:<crate>` loads, relative to `dir`. |
 
-A crate is treated as shipping styles when `[package.metadata.trug]` is present
-and either sets `dir`, `entry`, `gate`, `classes` or `unstyled`, or does not
-define a `module` table.
-An empty `[package.metadata.trug]` table opts in with the defaults; a module
-crate that also ships styles in the default directory sets `dir = "style"`
-explicitly.
+A crate is treated as shipping styles when its `[package.metadata.trug]` table
+sets a style key (`dir`, `entry`, `gate`, `classes` or `unstyled`) or is empty.
+An empty table opts in with the defaults. A table with only other keys ships
+no styles: a `module` table, or keys a module reads through `Input::packages`,
+such as trug-icons' `icons`. A crate with such a key that also ships styles in
+the default directory sets `dir = "style"` explicitly.
 
 - The style directory and the entry must exist, or every app depending on the
   crate fails to build. Keep the directory in the package's `include`.

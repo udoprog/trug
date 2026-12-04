@@ -1700,22 +1700,34 @@ fn write_classes(
 ) -> Result<(), Error> {
     let style = &request.config.style;
     let classes_on = style.classes_path();
-    let runs: Vec<&crate::modules::step::ModuleRun> = steps
+    // Each `[[module]]` entry's run, by its index in `[[module]]`.
+    let runs: Vec<(usize, &crate::modules::step::ModuleRun)> = steps
         .iter()
         .filter_map(|(id, outputs)| match (id, &outputs.value) {
-            (StepId::Module(_), Value::Module(run)) => Some(run),
+            (StepId::Module(n), Value::Module(run)) => Some((*n, run)),
             _ => None,
         })
         .collect();
+    let dir = |n: usize| {
+        let dir = request.config.modules.get(n).and_then(|m| m.dir.as_deref());
+        dir.unwrap_or(Path::new(".")).display().to_string()
+    };
     let sections: Vec<(String, &str)> = runs
         .iter()
-        .zip(&request.config.modules)
-        .filter_map(|(run, module)| {
+        .filter_map(|&(n, run)| {
             let source = run.style.as_deref()?;
-            let twice = runs.iter().filter(|other| other.name == run.name).count() > 1;
-            let label = match (&module.dir, twice) {
-                (Some(dir), true) => format!("{} (dir {})", run.name, dir.display()),
-                _ => run.name.clone(),
+            let same: Vec<usize> = runs
+                .iter()
+                .filter(|(_, other)| other.name == run.name)
+                .map(|&(m, _)| m)
+                .collect();
+            // A package listed twice is told apart by its dir, else by its place in [[module]].
+            let label = if same.len() < 2 {
+                run.name.clone()
+            } else if same.iter().filter(|&&m| dir(m) == dir(n)).count() < 2 {
+                format!("{} (dir {})", run.name, dir(n))
+            } else {
+                format!("{} ([[module]] {})", run.name, n.saturating_add(1))
             };
             Some((label, source))
         })
@@ -3195,6 +3207,8 @@ mod tests {
                 module("quiet", None),
                 module("icons", Some("b")),
                 module("other", None),
+                module("twice", None),
+                module("twice", Some(".")),
             ],
             ..Config::default()
         };
@@ -3229,6 +3243,8 @@ mod tests {
                 module_step(1, "quiet", None),
                 module_step(2, "icons", Some("pub(crate) enum B {}")),
                 module_step(3, "other", Some("pub(crate) const O: u8 = 1;\n")),
+                module_step(4, "twice", Some("pub(crate) const T: u8 = 4;")),
+                module_step(5, "twice", Some("pub(crate) const T2: u8 = 5;")),
             ]
         };
         let writes = Arc::new(std::sync::Mutex::new(0usize));
@@ -3250,6 +3266,8 @@ mod tests {
                 "\n// trug module `icons (dir a)`\npub(crate) enum A {}\n",
                 "\n// trug module `icons (dir b)`\npub(crate) enum B {}\n",
                 "\n// trug module `other`\npub(crate) const O: u8 = 1;\n",
+                "\n// trug module `twice ([[module]] 5)`\npub(crate) const T: u8 = 4;\n",
+                "\n// trug module `twice ([[module]] 6)`\npub(crate) const T2: u8 = 5;\n",
             )
         );
         assert_eq!(*writes.lock().unwrap(), 1);
@@ -3273,7 +3291,7 @@ mod tests {
         let classes =
             crate::classes::render(["app-a"], &crate::classes::Naming::default()).unwrap();
         assert_eq!(crate::classes::class_part(&text), classes);
-        assert!(text.ends_with("pub(crate) const O: u8 = 1;\n"), "{text}");
+        assert!(text.ends_with("pub(crate) const T2: u8 = 5;\n"), "{text}");
         assert_eq!(*writes.lock().unwrap(), 2);
 
         // Classes off never overwrites a file trug did not generate.
