@@ -806,6 +806,8 @@ version = "0.2.0"
 [[package]]
 name = "trug-manual"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "167cf7fb73b5842a95ef4914dd20ef96293ff8803dce16e5cde00b89ae15d650"
 
 [[package]]
 name = "trug-site"
