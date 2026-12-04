@@ -263,6 +263,11 @@ fn limits(overrides: ModuleLimits) -> Limits {
     }
 }
 
+/// The directory of each crate a `pkg:` grant names.
+pub type PackageDirs = BTreeMap<String, PathBuf>;
+/// The crates [`module::Input::packages`] tells a module of.
+pub type InputPackages = BTreeMap<String, module::Dependency>;
+
 /// Where each crate `sandbox`'s `pkg:` grants name lives, and what the module is told of
 /// the app's graph: those crates and every one with a `[package.metadata.trug]` table, so
 /// a module can name the grant a crate's files need. A granted crate the graph lacks (an
@@ -272,13 +277,7 @@ pub fn granted_packages(
     module: &Module,
     sandbox: &Sandbox,
     dependencies: &BTreeMap<String, Vec<crate::packages::Dependency>>,
-) -> Result<
-    (
-        BTreeMap<String, PathBuf>,
-        BTreeMap<String, module::Dependency>,
-    ),
-    Error,
-> {
+) -> Result<(PackageDirs, InputPackages), Error> {
     let input = |found: &crate::packages::Dependency| module::Dependency {
         version: found.version.clone(),
         metadata: module::JsonValue(found.metadata.clone()),

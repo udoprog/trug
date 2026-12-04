@@ -145,8 +145,25 @@ fn dead_code(app: &Path) -> Vec<String> {
         .lines()
         .filter(|line| line.contains("never constructed") || line.contains("never used"))
         .filter_map(|line| line.split_once("warning: "))
-        .map(|(_, warning)| warning.to_owned())
+        .flat_map(|(_, warning)| one_per_item(warning))
         .collect()
+}
+
+/// rustc folds several dead variants of one enum into one warning
+/// (``variants `A`, `B`, and `C` are never constructed``): split it back.
+fn one_per_item(warning: &str) -> Vec<String> {
+    let Some(rest) = warning.strip_prefix("variants ") else {
+        return vec![warning.to_owned()];
+    };
+    let (names, tail) = rest.split_once(" are ").unwrap();
+    let mut out: Vec<String> = names
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|name| format!("variant `{name}` is {tail}"))
+        .collect();
+    out.sort();
+    out
 }
 
 #[test]
