@@ -356,3 +356,48 @@ fn omitted_classes_written_by_constant_or_literal() {
     // Everything styled: nothing omitted.
     assert!(omitted(&[&module], &set(&["lib-button", "lib-busy"]), &files).is_empty());
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn reads_a_registry_dependency_shipping_styles() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.join("target/trug-tests/unit/registry-dependency");
+    let _ = std::fs::remove_dir_all(&root);
+    copy_dir(&manifest.join("tests/fixtures/dep-a"), &root.join("dep-a"));
+    copy_dir(
+        &manifest.join("tests/fixtures/check-app"),
+        &root.join("app"),
+    );
+    let mut metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(root.join("app/Cargo.toml"))
+        .other_options(vec!["--offline".to_owned()])
+        .exec()
+        .unwrap();
+    // As cargo lists a crate from crates.io.
+    let dep = metadata
+        .packages
+        .iter_mut()
+        .find(|p| p.name.as_str() == "dep-a")
+        .unwrap();
+    dep.source = Some(cargo_metadata::Source {
+        repr: "registry+https://github.com/rust-lang/crates.io-index".into(),
+    });
+    let packages = crate::packages::style_packages(&metadata).unwrap();
+    let dirs = style_package_dirs(&metadata, &packages);
+    assert!(
+        dirs.iter().any(|dir| dir.ends_with("dep-a/src")),
+        "{dirs:?}"
+    );
+}

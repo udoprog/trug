@@ -168,6 +168,9 @@ It fails on:
   (`var(--muted-text)`) that no rule of the compiled stylesheets, the crates'
   included, declares, and that no Rust source writes as `--muted-text` (a
   `style` attribute's `--muted-text: ..`, `set_property("--muted-text", ..)`);
+  besides the app's sources, this reads the libraries of every crate shipping
+  styles, whether from a path, a registry or git, so a crate setting its own
+  properties inline needs nothing listed (their classes are not checked);
   the finding names each Sass line using it. List ones set elsewhere, as by a
   dependency's JavaScript, in `[style] properties`;
 - **stale**: a `foreign`, `dynamic`, `unprefixed` or `properties` pattern that

@@ -104,7 +104,8 @@ without `[style] prefix`, a `[style]` pattern that matches nothing, a stale
 `[style] classes` file, a library class this build leaves out (its feature
 is off, or [`[style] prune`](trug-toml.md#pruning) drops it) that a source
 writes (omitted), a custom property a `var()` uses without a fallback that
-no compiled rule declares and no Rust source writes as `--name` (undefined),
+no compiled rule declares and no Rust source writes as `--name`, the
+libraries of crates shipping styles included (undefined),
 or a `scss` stylesheet over
 [`[style] budget`](trug-toml.md#style). See [Checking classes in
 CI](../sass-from-crates.md#checking-classes-in-ci) and

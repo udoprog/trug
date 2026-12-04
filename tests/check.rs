@@ -194,6 +194,37 @@ fn custom_properties_used_without_a_definition_are_undefined() {
 }
 
 #[test]
+fn a_dependency_shipping_styles_defines_properties_in_its_rust() {
+    // dep-a is not in `[style] crates`: its Rust is read for the properties it sets inline,
+    // not for classes.
+    let app = app(
+        "dependency-properties",
+        Some(
+            "[style]\nprefix = \"app-\"\ndynamic = [\"app-tone-*\"]\n\
+             foreign = [\"app-dead\", \"app-button\"]\nunprefixed = [\"button\"]\n",
+        ),
+    );
+    let root = app.parent().unwrap();
+    let base = root.join("dep-a/style/_base.scss");
+    let mut sass = std::fs::read_to_string(&base).unwrap();
+    sass.push_str(".a-base { width: var(--a-chars); height: var(--a-unset); }\n");
+    std::fs::write(&base, sass).unwrap();
+    let lib = root.join("dep-a/src/lib.rs");
+    let mut rust = std::fs::read_to_string(&lib).unwrap();
+    rust.push_str("pub fn chars(n: u8) -> String { format!(\"--a-chars: {n}\") }\n");
+    std::fs::write(&lib, rust).unwrap();
+
+    let report = check(&request(&app)).unwrap();
+    let undefined: Vec<_> = report.undefined.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(undefined, ["--a-unset"]);
+    assert!(
+        !report.files.iter().any(|f| f.ends_with("dep-a/src/lib.rs")),
+        "{:?}",
+        report.files
+    );
+}
+
+#[test]
 fn a_stylesheet_over_budget_is_a_finding() {
     let app = app("budget", None);
     let mut request = request(&app);

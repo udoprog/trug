@@ -239,6 +239,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         .filter_map(|package| package.classes.as_ref())
         .collect();
     let modules: BTreeSet<PathBuf> = libraries.iter().map(|m| canonical(&m.path)).collect();
+    // Every file read already, the generated one included.
+    let read = found.clone();
     let mut files = Vec::new();
     let mut module_files = BTreeSet::new();
     for file in found {
@@ -279,10 +281,25 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
             .unwrap_or_else(|_| path.clone());
         sass.push((shown, text));
     }
-    let codes: Vec<(PathBuf, String)> = files
+    let mut codes: Vec<(PathBuf, String)> = files
         .iter()
         .map(|(path, text)| (path.clone(), code(text)))
         .collect();
+    // A package shipping styles may set its own custom properties inline, whatever its source
+    // (path, registry or git): read its libraries for the `undefined` finding only.
+    if let (Some(packages), Some(metadata)) = (&scanned.packages, scanned.metadata.as_deref()) {
+        let mut shipped = BTreeSet::new();
+        for dir in style_package_dirs(metadata, packages) {
+            rust_files(&dir, &mut shipped)?;
+        }
+        for file in shipped {
+            if read.contains(&file) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
+            codes.push((file, code(&text)));
+        }
+    }
     let (undefined, stale) = properties::undefined(&scanned.css, &sass, &codes, style);
     report.undefined = undefined;
     report
@@ -401,6 +418,30 @@ fn crate_dirs(metadata: &Metadata, name: &str) -> Vec<PathBuf> {
         if package.name.replace('-', "_") != name {
             continue;
         }
+        for target in package.targets.iter().filter(|target| is_lib(target)) {
+            if let Some(dir) = target.src_path.parent() {
+                let dir = dir.as_std_path().to_owned();
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// The directory of each library root of every package in `packages`, the packages shipping
+/// styles, wherever cargo took it from.
+fn style_package_dirs(metadata: &Metadata, packages: &crate::packages::Packages) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for style_package in packages.iter() {
+        let Some(package) = metadata
+            .packages
+            .iter()
+            .find(|p| p.id.repr == style_package.id)
+        else {
+            continue;
+        };
         for target in package.targets.iter().filter(|target| is_lib(target)) {
             if let Some(dir) = target.src_path.parent() {
                 let dir = dir.as_std_path().to_owned();
