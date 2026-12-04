@@ -543,3 +543,70 @@ fn url_of(style: &str, name: &str) -> String {
         .map(|(_, url)| url)
         .unwrap()
 }
+
+// `trug serve` watches the icon folder and the pulled set's crate through the module's read
+// grants: adding or removing an SVG in either reruns the module and rewrites `style.rs`, with
+// no `[watch]` entry, and its own write of `style.rs` doesn't start another rebuild.
+#[test]
+#[ignore]
+fn serve_picks_up_added_and_removed_icons_without_watch_config() {
+    let _lock = APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, kit) = kit_app("icons-serve", KIT_READ, "\"chevron-*\"");
+    let style_rs = app.join("src/style.rs");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(&app)
+        .env("CARGO_TARGET_DIR", work_dir().join("target"))
+        .env("TRUG_CACHE_DIR", work_dir().join("cache"))
+        .args(["serve", "--offline", "--port", "0"]);
+    let mut serve = common::Serve::spawn(command);
+    serve.wait_for("Serving");
+    serve.wait_for("Watching");
+    let quiet = std::time::Duration::from_secs(3);
+    serve.expect_none("Rebuilding", quiet);
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(!names(&style).contains(&"Plus".to_owned()), "{style}");
+
+    std::fs::write(app.join("icons/plus.svg"), "<svg><!-- plus --></svg>\n").unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("plus.svg"), "{line}");
+    serve.wait_for("Reloaded");
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(names(&style).contains(&"Plus".to_owned()), "{style}");
+    let plus = url_of(&style, "Plus");
+    assert!(app.join("dist").join(&plus).is_file(), "{plus}");
+    serve.expect_none("Rebuilding", quiet);
+
+    std::fs::remove_file(app.join("icons/unused-thing.svg")).unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("unused-thing.svg"), "{line}");
+    serve.wait_for("Reloaded");
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(
+        !names(&style).contains(&"UnusedThing".to_owned()),
+        "{style}"
+    );
+    serve.expect_none("Rebuilding", quiet);
+
+    // The kit sits outside the app: its directory is watched because of the pkg: grant.
+    std::fs::write(
+        kit.join("svg/chevron-left.svg"),
+        "<svg><!-- left --></svg>\n",
+    )
+    .unwrap();
+    let line = serve.wait_for("Rebuilding");
+    assert!(line.contains("chevron-left.svg"), "{line}");
+    serve.wait_for("Reloaded");
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(names(&style).contains(&"ChevronLeft".to_owned()), "{style}");
+    std::fs::remove_file(kit.join("svg/chevron-up.svg")).unwrap();
+    serve.wait_for("Rebuilding");
+    serve.wait_for("Reloaded");
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert!(!names(&style).contains(&"ChevronUp".to_owned()), "{style}");
+    serve.expect_none("Rebuilding", quiet);
+
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&kit);
+}

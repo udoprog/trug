@@ -70,6 +70,28 @@ impl Serve {
     }
 }
 
+impl Serve {
+    /// Asserts no stderr line containing `text` arrives for `quiet`.
+    pub fn expect_none(&mut self, text: &str, quiet: std::time::Duration) {
+        let deadline = std::time::Instant::now().checked_add(quiet).unwrap();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push_str(&line);
+                    self.seen.push('\n');
+                    assert!(
+                        !line.contains(text),
+                        "unexpected {text:?} in:\n{}",
+                        self.seen
+                    );
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 impl Drop for Serve {
     fn drop(&mut self) {
         let _ = self.child.kill();
