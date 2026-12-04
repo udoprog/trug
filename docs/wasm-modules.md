@@ -2,6 +2,8 @@
 
 Status: design of card df7511eb; phases 1 and 2 (sections 1 to 7) are implemented.
 ABI 1.1 (the `include` import, section 4) is card 218c4ca2.
+ABI 1.2 (the `style` import, `pkg:` reads and the input's `dir` and `packages`,
+sections 3 and 4) is card 8395a5b4, prototyped with the `trug-icons` module.
 The four decisions the user made on card 3477607b (2026-11-29) are marked
 **(user)**. The rest are design calls made here, each with its alternatives.
 
@@ -141,13 +143,15 @@ capabilities = ["read"]     # optional, advisory (section 3)
 - A module is addressed by its package name, normalized as for `pkg:` (`-`
   and `_` are treated alike).
 
-**Change to the style opt-in rule.** Today any `[package.metadata.trug]`
-table makes a crate a style package, and a missing `style/` dir is an error.
-Under the new rule, a crate ships styles when its `trug` table has `dir`,
-`entry` or `gate`, or has no `module` key. No existing opt-in has a `module`
-key, so nothing that works today changes. A crate that ships both a module
-and styles in the default location writes `dir = "style"`. This is not
-breaking. Style discovery is otherwise unchanged. It still walks the app's
+**Change to the style opt-in rule.** Before modules, any
+`[package.metadata.trug]` table made a crate a style package, and a missing
+`style/` dir was an error. Now a crate ships styles when its `trug` table has
+a style key (`dir`, `entry`, `gate`, `classes` or `unstyled`) or is empty. A
+table with only other keys (`module`, or keys a module reads from
+`Input::packages`, such as trug-icons' `icons`) ships none. A crate that ships
+styles in the default location beside such a key writes `dir = "style"`.
+Every existing opt-in either has a style key or is empty, so nothing that
+works today changes. Style discovery is otherwise unchanged. It still walks the app's
 `cargo metadata` over normal edges only, and modules never come from there
 (section 6).
 
@@ -185,9 +189,21 @@ because files are now read through the context:
 {
   "config": { "...": "the [[module]] entry's config table" },
   "package": { "name": "trug", "version": "0.1.3", "repository": "https://github.com/udoprog/trug" },
-  "release": true
+  "release": true,
+  "dir": "static",
+  "packages": { "sockel": { "version": "0.4.0", "metadata": { "icons": "icons", "...": "..." } } }
 }
 ```
+
+`dir` (1.2) is the entry's output dir, `/`-separated, `"."` by default: a
+module that writes URLs into the app (trug-icons) prefixes them with it.
+`packages` (1.2) holds every crate of the app's graph that has a
+`[package.metadata.trug]` table, plus every crate a `pkg:` grant names, keyed
+by normalized name, each with its `version` and that table (`null` without
+one); a crate by one name at several versions is the one nearest the app.
+A module finds a crate's files from it (trug-icons reads `icons`). A granted
+crate the graph lacks, such as an optional dependency turned off, is absent.
+A 1.0 or 1.1 module never sees either field; the guest crate defaults them.
 
 `package` is the app's root package when the build has a Rust app, and
 `null` when it does not (section 7). `config` is the `[[module]]` entry's
@@ -211,6 +227,7 @@ error code has a matching `last_error` message.
 | `env` | `(name_ptr, name_len) -> i64` | the value of a granted environment variable, or `-2` if it is unset |
 | `write` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | adds a file to the module's output set |
 | `include` | `(path_ptr, path_len, data_ptr, data_len) -> i32` | **1.1.** adds a file to the module's include set, for the app's build (section 4) |
+| `style` | `(ptr, len) -> i32` | **1.2.** sets the module's section of the app's generated `style.rs` (section 4): UTF-8 Rust items; a second call or a body that is not UTF-8 gets `-3` |
 | `log` | `(level: i32, ptr, len)` | a warning or info line in the build report |
 | `fail` | `(ptr, len)` | sets the failure message |
 | `last_error` | `() -> i64` | the message for the last error code |
@@ -234,6 +251,15 @@ what the cache records (section 5).
   any directory that leads to a match. `dist`, the target dir (and the
   hidden workspace under it), staging and the project's `Trug.lock` are
   never readable, whatever the grants say, however wide `root` is.
+- **Packages** (1.2): a path `pkg:<crate>/<path>` is inside a crate of the
+  app's dependency graph, the one by that name nearest the app over normal
+  dependencies (names normalized as for styles). A grant `pkg:<crate>/<glob>`
+  grants it as above, relative to the crate's directory; links out of the
+  crate get `-1`, as do reads of a crate no grant names, and the build report
+  names the grant to add. A granted crate the graph lacks reads as `-2`, so a
+  feature that turns a dependency off reads as a missing folder, not an
+  error. Two granted crates by one name equally near the app are a config
+  error. Without a Rust app there is no graph and every `pkg:` read is `-2`.
 - **Environment**: `env` succeeds only for the names listed in `env`.
 - **Writes** only add to the output set. The paths are relative and are
   checked as `data-target-path` is today. They land in `dist/<dir>`
@@ -243,6 +269,8 @@ what the cache records (section 5).
   rules, relative to the include dir; `dir` does not apply. Including a path
   twice is an error, as is two modules including the same path (or one a
   directory above the other's). They share the write quotas.
+- **The style section** (1.2) is one string per run and counts against the
+  write quotas like a file. trug does not read it beyond checking it is UTF-8.
 - **Denials** fail the call, not the build. The module decides what to do
   with the error. trug also lists each denied path in the build report
   ("module X was denied `docs/a.md`; grant it with `read = [...]`"), so a
@@ -392,6 +420,36 @@ having modules write into the app's source tree (breaks the sandbox's
 write-only-to-dist rule and dirties the checkout); a `TRUG_INCLUDE_DIR` per
 module (more variables, no gain once collisions are checked).
 
+**Style sections: Rust the app compiles in (ABI 1.2).** A module that
+generates a typed API for its outputs (trug-icons' `enum Icon`, whose
+`url()` names the hashed files it wrote) hands it to the app through the
+generated style module, the file `[style] classes` names:
+
+- trug writes the file after the modules step and before cargo (it used to
+  follow the styles step): the `@generated` header, the class constants when
+  `[style] classes` is on, then each module's section in `[[module]]` order,
+  each after a line `// trug module `<package>``. A package listed twice is
+  labelled `<package> (dir <dir>)`.
+- With `[style] classes` off, a module sending a section still gets one: trug
+  writes only the sections, to `src/style.rs`, the default classes path. It
+  refuses to overwrite a file there that does not start with the header,
+  saying to set `[style] classes = "<path>"`. With classes off and no
+  sections nothing is written, as before. Without a Rust app sections are
+  dropped, like includes.
+- The rules of the generated file hold: it is written only when its bytes
+  change, `--locked` fails when it is stale, and `trug serve` does not take
+  its own write for an edit.
+- `trug check` does not run modules, so it compares only the class part, the
+  file up to the first module marker.
+- The section is part of the run's outputs: stored in the output cache entry
+  and replayed with it (section 5).
+
+Alternatives: an include plus `include!` in the app (works today, but the API
+lands in `OUT_DIR`, out of sight of rust-analyzer and code review, and every
+app needs a `build.rs` line); a separate generated file per module (one more
+`mod` line and committed file per module, for no gain); modules writing into
+the source tree (breaks the write-only-to-dist rule).
+
 There is no `data-trug` directive in this phase, because nothing a module
 emits yet needs a tag in index.html. A later `<link data-trug rel="module"
 data-package=...>`, replaced by markup the module returns, can be added
@@ -452,7 +510,9 @@ without breaking anything.
   is under a watched path. No step reads it, so a change under the module's
   directory reruns every step, and cargo decides whether its wasm changed.
   Other changes no step reads build nothing unless they are under an explicit
-  `[watch] watch` path or there is a hook without `inputs`. A registry module only
+  `[watch] watch` path or there is a hook without `inputs`. A `pkg:` grant is
+  watched in the crate's directory, so a set a module reads from another
+  crate (a path dependency, or a vendored one) rebuilds like a project file. A registry module only
   changes when `Trug.lock` or `Trug.toml` does. Both are watched, and each
   rebuild reads `Trug.toml` again, so an edited or added `[[module]]` entry
   runs on the next build and its grants are watched from then on.
@@ -638,6 +698,12 @@ style opt-in that works today changes. New surface:
   `export!(run)` exports 1.1: a module whose metadata still says `"1.0"` and
   that calls `export!(run)` without `abi = (1, 0)` is refused after it
   upgrades `trug-module`, until it declares one or the other.
+- ABI 1.2, additive: the `style` import (`ctx.style_section`), `pkg:<crate>/...`
+  read paths and grants, and the input's `dir` and `packages`. Older modules
+  load and run unchanged. A module importing `style` must declare
+  `abi = "1.2"`. The generated style module may now be written with
+  `[style] classes` off, when a module sends a section. The style opt-in rule
+  narrows to tables with a style key or none at all (section 2).
 
 `Trug.toml` is parsed with `deny_unknown_fields`, so older trug releases
 reject a `Trug.toml` that uses `[[module]]`. `[build] manifest` from the

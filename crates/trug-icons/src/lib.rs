@@ -7,18 +7,32 @@
 //! [[module]]
 //! package = "trug-icons"
 //! path = "../trug/crates/trug-icons"
-//! read = ["icons/*.svg"]
+//! read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
 //!
 //! [module.config]
 //! dir = "icons"           # the project's icon folder; "icons" by default
 //! out = "icons"           # where they go in dist, below the entry's `dir`
 //! dynamic = ["flag-*"]    # icons the app looks up by name at runtime
+//! sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 //! ```
+//!
+//! A crate ships a set by naming its icon folder in its `Cargo.toml`:
+//!
+//! ```toml
+//! [package.metadata.trug]
+//! icons = "icons"
+//! ```
+//!
+//! A set is read through a `pkg:<crate>/<folder>/*.svg` read grant on the
+//! crate as the app's dependency graph has it, and only the stems its filter
+//! matches are bundled. A crate the graph lacks (an optional dependency turned
+//! off) drops its set with an info line; a filter or `dynamic` pattern that
+//! matches nothing is a warning.
 //!
 //! Each `<name>.svg` in `dir` becomes `<out>/<name>-<hash>.svg` in `dist` and
 //! one variant of
 //!
-//! ```rust,ignore
+//! ```text
 //! pub(crate) enum Icon { XMark, .. }
 //!
 //! impl Icon {
@@ -44,9 +58,18 @@
 //! }
 //! ```
 //!
+//! The URL is relative, so the public URL never ends up in the committed
+//! `style.rs`. Browsers resolve a relative `url()` held in a custom property
+//! against the stylesheet whose `var(--icon)` uses it (Chrome 155 and Firefox
+//! 161, measured on a nested route under a public URL prefix, with and without
+//! `<base>`), so the rule belongs in a stylesheet trug compiles into the root
+//! of `dist`. An app that sets `mask-image: url(..)` inline instead resolves
+//! against the document and needs `<base data-trug-public-url href="/">`.
+//!
 //! Variant names are the file stem in UpperCamelCase, split at `-` and `_`:
 //! `x-mark.svg` is `XMark`. A stem that gives no Rust identifier, or two files
-//! giving the same variant, fail the build naming the files.
+//! giving the same variant (within the project's folder, or between it and a
+//! set), fail the build naming the files.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
