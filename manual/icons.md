@@ -131,6 +131,55 @@ An icon reached only through `from_name` doesn't get a "never constructed"
 warning. A pattern that matches no icon is a warning in the build report, so a
 typo doesn't silently match nothing.
 
+## Icons from other crates
+
+A crate, such as your UI library, can ship a set of icons for apps to take
+from. It names its icon folder in its `Cargo.toml` (see
+[crate metadata](reference/crate-metadata.md#icons)):
+
+```toml
+[package.metadata.trug]
+icons = "icons"
+```
+
+The app picks the icons it wants under `sets`, keyed by the crate's name, and
+grants the module the crate's folder with a `pkg:` read grant:
+
+```toml
+[[module]]
+package = "trug-icons"
+version = "0.1"
+read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
+config = { sets = { sockel = ["x-mark", "chevron-*"] } }
+```
+
+Only the icons a pattern matches are bundled and become variants, so the app
+ships just what it names rather than the whole set. They join the project's
+own icons in the one `Icon` enum, and their doc comments name where they came
+from:
+
+```rust
+    /// `pkg:sockel/icons/chevron-down.svg`
+    ChevronDown,
+```
+
+- The crate is the one by that name in the app's dependency graph, nearest
+  the app, with the app's features applied. `-` and `_` in its name match
+  alike.
+- If the graph lacks the crate, such as an optional dependency whose feature
+  is off, its set is left out and the build report says so.
+- Without the `pkg:` grant, the build fails and names the grant to add.
+- If the crate has no `icons` key, or its folder doesn't exist, the build
+  fails naming it.
+- A pattern that matches no icon in the set is a warning.
+- A set's icon that gives the same variant as another icon (yours or another
+  set's) fails the build, naming both files. Rename yours, or narrow the set's
+  pattern so it leaves that icon out.
+- With sets, the project's own `icons` folder may be absent.
+- `dynamic` patterns cover a set's icons like your own.
+- `trug serve` picks up icons added to or removed from a set's folder, such as
+  a path dependency you are editing.
+
 ## Configuration
 
 Everything is optional:
@@ -140,6 +189,7 @@ Everything is optional:
 dir = "icons"         # the project's icon folder
 out = "icons"         # where the files go in dist
 dynamic = ["flag-*"]  # the icons Icon::from_name knows
+sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 ```
 
 | Key | Default | Meaning |
@@ -147,11 +197,12 @@ dynamic = ["flag-*"]  # the icons Icon::from_name knows
 | `dir` | `"icons"` | The folder the SVGs are read from, relative to `Trug.toml`. Only `.svg` files directly in it are read; grant them with `read = ["<dir>/*.svg"]`. |
 | `out` | `"icons"` | The folder in `dist` the files are written to, below the `[[module]]` entry's `dir`. `"."` writes them beside it. |
 | `dynamic` | none | Patterns of the stems `Icon::from_name` returns. Without `dynamic` there is no `from_name`. |
+| `sets` | none | For each crate shipping icons, the patterns of the stems to take from it. Each needs a `read = ["pkg:<crate>/<folder>/*.svg"]` grant. |
 
 With `dir = "app"` on the `[[module]]` entry, the files go to
 `dist/app/icons/` and each URL starts with `app/icons/`.
 
-The module reads only the icon folder, so a build reruns it only when an icon
+The module reads only the icon folders, so a build reruns it only when an icon
 changes, and `trug serve` picks up icons you add or remove without any
 `[watch]` setting.
 

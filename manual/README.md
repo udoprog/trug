@@ -37,8 +37,9 @@ exact options in the reference.
 6. [Wasm modules](modules.md): generate files during a build (such as
    `install.sh` or compiled-in assets) with sandboxed WebAssembly modules, and
    write your own.
-7. [Icons](icons.md): bundle your SVG icons with the `trug-icons` module and
-   name them in Rust through a generated `Icon` enum.
+7. [Icons](icons.md): bundle your SVG icons, and those you pick from your
+   dependencies' sets, with the `trug-icons` module, and name them in Rust
+   through a generated `Icon` enum.
 8. [Moving from trunk](from-trunk.md): the three renames to start, what carries
    over, and how trug's output differs.
 
@@ -52,7 +53,8 @@ exact options in the reference.
 * [index.html directives](reference/directives.md): every `<link data-trug>`
   `rel` and its attributes, and the public URL.
 * [Crate metadata](reference/crate-metadata.md): `[package.metadata.trug]` for
-  crate styles, feature-gated stylesheets (`gate`), and module crates.
+  crate styles, feature-gated stylesheets (`gate`), module crates, and icon
+  sets (`icons`).
 * [Sass: `pkg:` URLs and the features module](reference/sass.md): how URLs
   resolve and what the features module holds.
 * [The build and dist](reference/dist.md): the build's steps, the staging swap

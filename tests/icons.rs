@@ -528,6 +528,29 @@ fn pulled_set_clashes_and_missing_grants_fail_naming_the_fix() {
         "{error}"
     );
 
+    // The kit's metadata names a folder it lacks: an error naming the folder, not a
+    // silently empty set.
+    let manifest = std::fs::read_to_string(kit.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        kit.join("Cargo.toml"),
+        manifest.replace("icons = \"svg\"", "icons = \"gone\""),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Trug.toml"),
+        kit_toml("\"icons/*.svg\", \"pkg:icon-kit/gone/*.svg\"", "\"bell\""),
+    )
+    .unwrap();
+    let error = Pipeline::new(request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains("set icon-kit: cannot list \"pkg:icon-kit/gone\""),
+        "{error}"
+    );
+
     let _ = std::fs::remove_dir_all(&app);
     let _ = std::fs::remove_dir_all(&kit);
 }

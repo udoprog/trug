@@ -153,8 +153,11 @@ There is no clock, randomness, network or process spawning, and no way to read
 - **Packages** (ABI 1.2): a path `pkg:<crate>/<path>` is inside a crate of the
   app's dependency graph, the one by that name nearest the app over normal
   dependencies (`-` and `_` alike). A grant `pkg:<crate>/<glob>` grants it as
-  above, relative to the crate's directory. A granted crate the graph lacks
-  reads as not found (`-2`); without a Rust app every `pkg:` read is `-2`.
+  above, relative to the crate's directory; a symlink out of the crate is
+  denied. A granted crate the graph lacks reads as not found (`-2`), so an
+  optional dependency turned off reads as a missing folder; without a Rust app
+  every `pkg:` read is `-2`. Two versions of a granted crate equally near the
+  app fail the build as ambiguous.
 - **Environment:** `env` succeeds only for names listed in the entry's `env`.
 - **Writes** go to `dist/<dir>/<path>` through staging. A path must be
   relative and inside `dist`; writing the same path twice fails the run. Two

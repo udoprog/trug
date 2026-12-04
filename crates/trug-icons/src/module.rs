@@ -82,7 +82,14 @@ fn set(
         format!("set {name}: the crate's [package.metadata.trug] has no `icons` folder")
     })?;
     let dir = format!("pkg:{key}/{}", icons.trim_matches('/'));
-    Ok(folder(ctx, Some(name), &dir, Some(filter))?.unwrap_or_default())
+    // The crate is in the graph, so a missing folder is the crate's mistake, not a
+    // feature turned off: an empty set would hide it.
+    folder(ctx, Some(name), &dir, Some(filter))?.ok_or_else(|| {
+        format!(
+            "set {name}: cannot list {dir:?}: the crate's [package.metadata.trug] icons \
+             names a folder that does not exist"
+        )
+    })
 }
 
 /// The `.svg` files directly in `dir`, read through the context, those whose

@@ -1,8 +1,8 @@
 # Crate metadata
 
 A crate tells trug what it ships in its `Cargo.toml`, under
-`[package.metadata.trug]`: Sass for apps that depend on it, a wasm module, or
-both.
+`[package.metadata.trug]`: Sass for apps that depend on it, a wasm module, an
+icon set, or several of these.
 
 ## Styles
 
@@ -139,3 +139,26 @@ capabilities = ["read"]
 | `capabilities` | array of `"read"`, `"env"` | `[]` | Advisory list of context features the module expects to use. Grants no permissions on its own (the app's `Trug.toml` controls grants). Any other value is an error. |
 
 The crate also needs `crate-type = ["cdylib", "rlib"]` in its `[lib]`.
+
+## icons
+
+A crate ships an icon set for [trug-icons](../icons.md#icons-from-other-crates)
+by naming the folder its SVGs are in:
+
+```toml
+[package.metadata.trug]
+icons = "icons"
+```
+
+| Key | Type | Default | Does |
+| --- | --- | --- | --- |
+| `icons` | string | none | The folder of the crate's icons, relative to the crate root. trug-icons reads the `.svg` files directly in it as `pkg:<crate>/<icons>/<name>.svg`. |
+
+- trug itself does not read the key: it reaches trug-icons through
+  [`Input::packages`](modules.md#input). So `icons` alone doesn't make the crate
+  ship styles; with styles in the default directory as well, set
+  `dir = "style"` (see [Styles](#styles)).
+- The folder must exist and be in the package's `include`. An app that takes a
+  set from a crate whose folder is missing fails to build, naming the folder.
+- Draw the icons in `currentColor`, or any single color: trug-icons renders
+  them as a mask, so only their shape counts.

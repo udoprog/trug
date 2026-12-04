@@ -36,7 +36,8 @@
 //! A set is read through a `pkg:<crate>/<folder>/*.svg` read grant on the
 //! crate as the app's dependency graph has it, and only the stems its filter
 //! matches are bundled. A crate the graph lacks (an optional dependency turned
-//! off) drops its set with an info line; a filter or `dynamic` pattern that
+//! off) drops its set with an info line, while a crate whose `icons` folder
+//! does not exist fails the build naming it; a filter or `dynamic` pattern that
 //! matches nothing is a warning.
 //!
 //! Each `<name>.svg` in `dir` becomes `<out>/<name>-<hash>.svg` in `dist` and
