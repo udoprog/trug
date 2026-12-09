@@ -24,14 +24,17 @@ default = ["module"]
 json = ["dep:musli"]
 module = ["json", "dep:pulldown-cmark", "dep:trug-module"]
 client = ["json", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+sockel-core024 = ["dep:sockel-core024", "dep:yew023"]
 
 [dependencies]
 musli = { version = "0.2.1", features = ["json"], optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
+sockel-core024 = { package = "sockel-core", version = "0.24.0", optional = true }
 trug-module = { version = "0.4.0", path = "../trug-module", optional = true }
 wasm-bindgen = { version = "0.2.130", optional = true }
 wasm-bindgen-futures = { version = "0.4.80", optional = true }
 web-sys = { version = "0.3.107", features = ["Response", "Window", "console"], optional = true }
+yew023 = { package = "yew", version = "0.23.0", default-features = false, optional = true }
 
 [lints.clippy]
 unwrap_used = "deny"
