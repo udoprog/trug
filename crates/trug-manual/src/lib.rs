@@ -180,6 +180,9 @@
 //! (which `client` turns on):
 //!
 //! ```
+//! # #[cfg(not(feature = "json"))]
+//! # fn main() {}
+//! # #[cfg(feature = "json")]
 //! # fn main() -> Result<(), trug_manual::Error> {
 //! # let json = r##"{"prefix":"#/manual/","pages":[{"route":"installing","path":"installing.md","title":"Installing","heading":true,"html":"<h1>Installing</h1>","blob":null}],"navigation":[]}"##;
 //! let manual = trug_manual::Manual::from_json(json)?;
