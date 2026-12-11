@@ -1,11 +1,12 @@
 # Wasm modules
 
-Status: design of card df7511eb; phases 1 and 2 (sections 1 to 7) are implemented.
-ABI 1.1 (the `include` import, section 4) is card 218c4ca2.
-ABI 1.2 (the `style` import, `pkg:` reads and the input's `dir` and `packages`,
-sections 3 and 4) is card 8395a5b4, prototyped with the `trug-icons` module.
-The four decisions the user made on card 3477607b (2026-11-29) are marked
-**(user)**. The rest are design calls made here, each with its alternatives.
+Status: implemented. Sections 1 to 8 describe ABI 1.0, the runtime, discovery,
+caching, Rust-less builds and the `install.sh` module. ABI 1.1 adds the
+`include` import (section 4) and ABI 1.2 adds the `style` import, `pkg:` reads
+and the input's `dir` and `packages` (sections 3 and 4), first used by the
+`trug-icons` module. Still planned: the network import (section 3) and a
+reproducible-build check for prebuilt modules (section 1). Each design call
+below names the alternatives and why it went the way it did.
 
 A *module* is a small program, distributed as a Rust crate, that trug runs in
 wasmtime during a build to produce files for `dist`. The first one renders a
@@ -35,7 +36,7 @@ Trug.toml [[module]] ── hidden manifest (<target>/trug/modules/Cargo.toml)
                                          output files ── staging dir ── swap over dist
 ```
 
-## 1. How a module crate becomes wasm **(user: both)**
+## 1. How a module crate becomes wasm
 
 trug builds the module from source by default. A module crate may also ship
 a prebuilt `.wasm` that trug uses in place of the build.
@@ -112,6 +113,14 @@ the output to the `wasm` path, which stays out of git. trug-icons is
 published this way. Because path packages ignore the file, a stale file only
 shows up once the crate is published.
 
+**Why both.** Building only from source would make every site that uses a
+module install the `wasm32-unknown-unknown` target and compile the module
+and its dependencies, even a static site with no Rust of its own. Using only
+prebuilt files would make a module under development need a manual rebuild
+after every change, and would leave no way to run a module whose binary you
+distrust. Supporting both, with source as the default for path packages,
+keeps published modules cheap to use and local ones always current.
+
 ## 2. Opt-in metadata in the module crate
 
 ```toml
@@ -157,7 +166,7 @@ works today changes. Style discovery is otherwise unchanged. It still walks the 
 `cargo metadata` over normal edges only, and modules never come from there
 (section 6).
 
-## 3. Host ABI and the runtime context **(user: core module + sandboxed context)**
+## 3. Host ABI and the runtime context
 
 A module is a core wasm module for `wasm32-unknown-unknown`. It is not
 WASI and not a component. All I/O goes through host functions that trug
@@ -328,8 +337,10 @@ interpreter feature is a fallback if that becomes a problem.
 ### Alternatives considered
 
 - **Import-free JSON in and out**, with files passed in through a `Trug.toml`
-  `inputs` list. This was the first draft. The user chose a context instead,
-  so a module can decide at run time what to read.
+  `inputs` list. This was the first draft. It is simpler to sandbox, but
+  every file has to be named up front in `Trug.toml`. A context lets a module
+  decide at run time what to read, while grants still bound what it may
+  read and the recorded reads keep the cache exact.
 - **WASI p1 with a preopened dir.** The standard API could be denied call by
   call, but WASI exposes clocks, randomness and more that would each have to
   be stubbed. Reads through `std::fs` would need a shim to be recorded.
@@ -340,7 +351,7 @@ interpreter feature is a fallback if that becomes a problem.
 
 ### Network (reserved)
 
-The user's sandbox rule allows network access only when it is granted. No
+Like file access, network access would be allowed only when granted. No
 first module needs it, so ABI 1.0 has no network import. If it is added later:
 a `net = ["https://api.github.com/"]` grant (URL prefixes, GET only) and a
 `fetch` import. Any run that used `fetch` is never served from the output
@@ -523,10 +534,17 @@ without breaking anything.
 - Outputs go to the staging dir like every other file. A failing module
   therefore leaves the served `dist` as it was and nothing is reloaded.
 
-## 6. Discovery: a hidden manifest **(user: Trug.toml names the crate)**
+## 6. Discovery: a hidden manifest
 
 Modules are not dependencies of the app's crate. `Trug.toml` names them
-(section 4), and trug turns that list into a cargo package of its own:
+(section 4), and trug turns that list into a cargo package of its own.
+
+The alternative, from the first draft, was to search the app crate's
+dependency graph for crates carrying module metadata. That ties a module's
+version to the app's `Cargo.lock`, adds a build-time-only crate to the app's
+dependencies, and cannot work for a site with no Rust app (section 7).
+Naming modules in `Trug.toml` keeps them out of the app's build, at the cost
+of a second dependency list with its own lock file:
 
 ```toml
 # <target>/trug/modules/Cargo.toml, written by trug; do not edit
@@ -595,20 +613,22 @@ A project with no `[[module]]` entries writes no hidden manifest and no
 that is a crate in the app's own workspace is named with `path = "..."`. It
 builds in the hidden workspace against `Trug.lock`, so its dependencies can
 resolve to versions other than the app's `Cargo.lock`. This is the "second
-dependency list" the user accepted. Workspace inheritance in a path module's
+dependency list" this design accepts. Workspace inheritance in a path module's
 manifest (`version.workspace = true` and so on) still resolves against that
 module's own workspace, as cargo does for any path dependency.
 
-## 7. Sites without a Rust app **(user: Rust-less build)**
+## 7. Sites without a Rust app
 
 trug's own `site/` and the sites of jpv, kick, livemix and the rest are
-static pages deployed as checked in. Today `trug build` always builds a
-crate.
+static pages deployed as checked in. Before modules, `trug build` always
+built a crate. Rather than keep generated files like `install.sh` checked in
+by hand, or give each static site a placeholder crate, trug builds a page
+with no Rust app and runs only its modules.
 
 - If index.html has no `rel="rust"` link and there is no `Cargo.toml`
   beside it, the cargo, wasm-bindgen and wasm-opt steps are skipped and no
-  loader is inserted. Today that case is an error, so nothing that works
-  today changes.
+  loader is inserted. That case used to be an error, so nothing that worked
+  before changes.
 - **`[build] manifest` is dropped** from the first draft. It existed only to
   name a crate whose dependency graph would be searched for modules, and the
   hidden manifest (section 6) replaced that search. As a result, a Rust-less
@@ -626,9 +646,9 @@ crate.
 ## 8. The first module: install.sh
 
 The crate is `reinstallme-trug`. It lives in the reinstallme repository,
-beside the library it wraps (a lead decision, not a user one). It is a
-`cdylib` that depends on `reinstallme` (default features, the pure
-generator) and on `trug-module`. It uses no context capabilities: the
+beside the library it wraps, so it is versioned and released with the
+generator it calls. It is a `cdylib` that depends on `reinstallme` (default
+features, the pure generator) and on `trug-module`. It uses no context capabilities: the
 generator needs only its config.
 
 - `config` holds what the generator needs: `platforms`, the version format
@@ -653,9 +673,10 @@ config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "a
 
 ## 9. Phases
 
-1. **This design** (3477607b).
-2. **Runtime and discovery** (50337806), split into three cards of about 30
-   minutes each:
+All three phases are done.
+
+1. **This design.**
+2. **Runtime and discovery**, in three steps:
    - **2a. Host runtime and guest crate.** Make the repo a workspace. Add
      `trug-module` (types, `Context`, `export!`). Add `src/module.rs`: load
      a module, run the shape checks, link the `trug` context with path
@@ -678,10 +699,10 @@ config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "a
      update the README sections. Test a cache hit, a miss after an observed
      file changes, a miss after a grant changes, and a static page built
      with the tiny module.
-3. **install.sh module** (6ae0940d). Covers `reinstallme-trug` with a
+3. **install.sh module.** Covers `reinstallme-trug` with a
    prebuilt `wasm`, `site/Trug.toml` and `Trug.lock`, `pages.yml`, deleting
-   `site/install.sh`, and the byte-identical check. It waits on phase 2 and
-   on reinstallme card 3cb300f6.
+   `site/install.sh`, and the byte-identical check. It needed phase 2 and
+   the pure generator in the `reinstallme` library.
 
 ## Breaking changes, summarized
 

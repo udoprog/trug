@@ -112,7 +112,7 @@ fn relative_to_the_entry() {
 
 /// `@extend` of a private placeholder (`%-x`) inside a module loaded with
 /// `meta.load-css` keeps the extending rule (fixed in sasso 0.22.2,
-/// momiji-rs/sasso#321; card 788f1ac2).
+/// momiji-rs/sasso#321).
 #[test]
 fn load_css_extends_private_placeholder() {
     let part =
