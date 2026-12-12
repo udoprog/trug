@@ -7,6 +7,7 @@ It takes every flag `trug build` takes.
 trug serve                       # 127.0.0.1:8080
 trug serve --port 3000 --address 0.0.0.0
 trug serve --release             # serve an optimized build
+trug serve --open                # open the page in your browser
 ```
 
 If the first build fails, `trug serve` prints the error, still starts the

@@ -1,6 +1,7 @@
 mod json;
 mod term;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -99,6 +100,9 @@ enum Command {
         /// Overrides `[serve] port`; 8080 by default.
         #[arg(long)]
         port: Option<u16>,
+        /// Open the served page in the default browser once the server is listening.
+        #[arg(long)]
+        open: bool,
         /// `json` writes one JSON object per line to stdout instead of the progress on stderr;
         /// see the manual's machine-readable output page.
         #[arg(long, value_enum, default_value_t = json::MessageFormat::Human)]
@@ -393,6 +397,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             public_url,
             addresses,
             port,
+            open,
             no_watch,
             ignore,
             message_format: _,
@@ -500,6 +505,9 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                     .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
                     .collect::<std::io::Result<Vec<_>>>()?;
                 term.banner(&urls, &proxied, &watching);
+                if open && let Some(listener) = listeners.first() {
+                    open_browser(browser_url(listener.local_addr()?, &public_url), term);
+                }
                 tokio::select! {
                     result = site.serve(listeners) => result?,
                     _ = tokio::signal::ctrl_c() => {}
@@ -705,6 +713,44 @@ fn shown_path(root: &std::path::Path, path: &std::path::Path) -> String {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_owned(),
         Ok(rel) => rel.display().to_string(),
         Err(_) => path.display().to_string(),
+    }
+}
+
+/// The URL a browser on this machine reaches the served page at: a wildcard address is one to
+/// listen on, not to connect to, so it becomes loopback.
+fn browser_url(mut addr: SocketAddr, public_url: &str) -> String {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => addr.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => addr.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    // With a public URL on another host the page is still served from the root here.
+    let path = if public_url.starts_with('/') {
+        public_url
+    } else {
+        "/"
+    };
+    format!("http://{addr}{path}")
+}
+
+/// Opens `url` on a thread of its own, since a text browser in `$BROWSER` blocks until it exits.
+fn open_browser(url: String, term: &Arc<Term>) {
+    let warn = {
+        let term = term.clone();
+        move |url: &str, error: &dyn std::fmt::Display| {
+            term.warning(&format!("cannot open {url} in a browser: {error}"));
+        }
+    };
+    let opened = std::thread::Builder::new().spawn({
+        let (url, warn) = (url.clone(), warn.clone());
+        move || {
+            if let Err(error) = webbrowser::open(&url) {
+                warn(&url, &error);
+            }
+        }
+    });
+    if let Err(error) = opened {
+        warn(&url, &error);
     }
 }
 
@@ -1080,6 +1126,19 @@ mod tests {
             panic!("expected serve");
         };
         assert_eq!(ignore, ["a/**", "*.wgsl"]);
+    }
+
+    #[test]
+    fn browser_url_is_reachable() {
+        let url = |addr: &str, public_url| browser_url(addr.parse().unwrap(), public_url);
+        assert_eq!(url("127.0.0.1:8080", "/"), "http://127.0.0.1:8080/");
+        assert_eq!(url("192.168.1.2:80", "/app/"), "http://192.168.1.2:80/app/");
+        assert_eq!(url("0.0.0.0:3000", "/"), "http://127.0.0.1:3000/");
+        assert_eq!(url("[::]:3000", "/app/"), "http://[::1]:3000/app/");
+        assert_eq!(
+            url("127.0.0.1:8080", "https://example.com/app/"),
+            "http://127.0.0.1:8080/"
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@
 trug [OUTPUT FLAGS] <COMMAND>
 
 trug build    [-c FILE] [-d DIR] [--release] [-j N] [--public-url URL] [--message-format FMT] [CARGO FLAGS]
-trug serve    [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [BUILD FLAGS]
+trug serve    [--no-watch] [--ignore GLOB]... [--address ADDR]... [--port N] [--open] [BUILD FLAGS]
 trug check    [-c FILE] [--inventory FILE] [--message-format FMT] [CARGO FLAGS]
 trug clean    [-c FILE] [-d DIR] [--cargo [--manifest-path FILE]] [--tools]
 trug css      ENTRY [-o FILE] [-I DIR]... [--style STYLE] [--embed-source-map] [CARGO FLAGS]
@@ -91,6 +91,7 @@ the error overlay on open pages, and waits for a fix. See
 | `--ignore GLOB` | none | Repeatable. Paths whose changes are ignored, relative to `Trug.toml`; adds to `[watch] ignore` for this run. |
 | `--address ADDR` | `[serve] addresses`, else `127.0.0.1` | Repeatable. An IP address to listen on (not a host name). |
 | `--port N` | `[serve] port`, else `8080` | The port to listen on. |
+| `--open` | off | Open the page in the default browser once the server is listening. See [Opening a browser](serve.md#opening-a-browser). |
 
 Plus every `trug build` flag and the [cargo flags](#cargo-flags).
 

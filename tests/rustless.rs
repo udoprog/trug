@@ -324,6 +324,58 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// `$BROWSER` is a script that records the URL it is given, and the first build fails, which
+/// must not keep the page from opening.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_open_opens_the_page_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let site = std::env::temp_dir().join(format!("trug-serve-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&site);
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(
+        site.join("Trug.toml"),
+        "[watch]\nwatch = [\"index.html\"]\n",
+    )
+    .unwrap();
+    let opened = site.join("opened.txt");
+    let browser = site.join("browser.sh");
+    std::fs::write(&browser, "#!/bin/sh\necho \"$1\" >> \"$OPENED\"\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(&site)
+        .env("TRUG_CACHE_DIR", site.join("cache"))
+        .env("BROWSER", &browser)
+        .env("OPENED", &opened)
+        .args(["serve", "--offline", "--port", "0", "--open"])
+        .args(["--address", "0.0.0.0", "--public-url", "/app/"]);
+    let mut serve = Serve::spawn(command);
+    let line = serve.wait_for("Serving");
+    let url = line.split_whitespace().last().unwrap();
+    let expected = format!("{}\n", url.replace("0.0.0.0", "127.0.0.1"));
+    assert!(expected.ends_with("/app/\n"), "{expected}");
+    let read = || std::fs::read_to_string(&opened).unwrap_or_default();
+    for _ in 0..100 {
+        if read() == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(read(), expected);
+
+    std::fs::write(
+        site.join("index.html"),
+        "<html><head></head><body>hi</body></html>",
+    )
+    .unwrap();
+    serve.wait_for("Reloaded");
+    assert_eq!(read(), expected);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&site);
+}
+
 /// What `/_trug/reload` sends a page that connects now, read until `until` appears.
 fn events(addr: &str, until: &str) -> String {
     use std::io::{Read, Write};

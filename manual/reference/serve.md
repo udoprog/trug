@@ -11,6 +11,16 @@ address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 On start it prints the URLs it serves, each proxy prefix and the backend URL it goes to, and
 the paths it watches.
 
+## Opening a browser
+
+`trug serve --open` opens the page in the default browser once the server is
+listening, also when the first build failed and the page shows its error. It
+opens once, not on rebuilds. The URL is the first address with the page's
+public URL path; `0.0.0.0` and `::` are opened as `127.0.0.1` and `::1`.
+
+On Linux and the BSDs, the `BROWSER` environment variable picks another browser. If
+none can be opened, trug prints a warning and keeps serving.
+
 ## Routing
 
 Each request is answered by the first of these that applies:

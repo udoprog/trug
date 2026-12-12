@@ -51,6 +51,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "fs", "macro
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 toml = "1.2.1"
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }
+webbrowser = "1.2.8"
 
 [dev-dependencies]
 trug-icons = { path = "crates/trug-icons" }
