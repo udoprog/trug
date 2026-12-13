@@ -98,7 +98,13 @@ fn resolves_path_modules_and_round_trips_the_lock() {
     let error = workspace
         .resolve(&config(&root).modules, &offline(true))
         .unwrap_err();
-    assert!(error.to_string().contains("cargo metadata"), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains(&root.join("Trug.lock").display().to_string())
+            && message.contains("out of date")
+            && !message.contains("Cargo.lock"),
+        "{message}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("Trug.lock")).unwrap(),
         lock
@@ -113,10 +119,12 @@ fn resolves_path_modules_and_round_trips_the_lock() {
 
     // The committed lock wins over a stale working copy.
     std::fs::remove_file(root.join("Trug.lock")).unwrap();
+    let error = workspace
+        .resolve(&config(&root).modules, &offline(true))
+        .unwrap_err();
     assert!(
-        workspace
-            .resolve(&config(&root).modules, &offline(true))
-            .is_err()
+        error.to_string().contains("Trug.lock does not exist"),
+        "{error}"
     );
 
     workspace

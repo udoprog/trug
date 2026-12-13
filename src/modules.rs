@@ -190,9 +190,34 @@ impl Workspace {
             other.push("--offline".to_owned());
         }
         command.other_options(other);
-        let metadata = command.exec()?;
+        let metadata = command
+            .exec()
+            .map_err(|error| self.resolve_error(error, query))?;
         self.save_lock()?;
         resolved(&metadata, modules)
+    }
+
+    /// Cargo's own message for a stale lock names the working lock under
+    /// `target`, which is not the file to update.
+    fn resolve_error(&self, error: cargo_metadata::Error, query: &Query) -> Error {
+        match &error {
+            cargo_metadata::Error::CargoMetadata { stderr }
+                if query.locked && stderr.contains("because --locked was passed") =>
+            {
+                let lock = self.lock_path();
+                let state = if lock.is_file() {
+                    "is out of date"
+                } else {
+                    "does not exist"
+                };
+                Error::Command(format!(
+                    "{} {state} and --locked was passed; run `trug build` without --locked to \
+                     write it, then commit it",
+                    lock.display()
+                ))
+            }
+            _ => Error::Cargo(error),
+        }
     }
 
     /// `cargo update` in the hidden workspace, for one package or all, then
