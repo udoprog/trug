@@ -30,8 +30,6 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-    # The fixtures and what tests compare them with have LF line endings.
-    - run: git config --global core.autocrlf false
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
       with:
