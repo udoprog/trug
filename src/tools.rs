@@ -82,7 +82,10 @@ pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
 fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
     let platform = binaryen_platform(OS, ARCH)
         .ok_or_else(|| format!("no prebuilt wasm-opt for {OS}-{ARCH}"))?;
-    let (name, version) = ("wasm-opt", BINARYEN_VERSION);
+    let version = BINARYEN_VERSION
+        .strip_prefix("version_")
+        .unwrap_or(BINARYEN_VERSION);
+    let name = "wasm-opt";
     reporter.emit(&Event::Downloading { name, version });
     let url = binaryen_url(BINARYEN_VERSION, platform);
     let progress = Progress::new(reporter, name);
@@ -327,6 +330,14 @@ pub(crate) fn download(
     let mut buf = vec![0; 1 << 16];
     let total = response.content_length();
     let (mut done, mut last) = (0u64, Instant::now());
+    let mut sent = None;
+    let report = |done| {
+        progress.reporter.emit(&Event::DownloadProgress {
+            name: progress.name,
+            done,
+            total,
+        });
+    };
     loop {
         let n = response.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
         if n == 0 {
@@ -341,12 +352,12 @@ pub(crate) fn download(
         done = done.saturating_add(n as u64);
         if last.elapsed() >= Duration::from_millis(100) {
             last = Instant::now();
-            progress.reporter.emit(&Event::DownloadProgress {
-                name: progress.name,
-                done,
-                total,
-            });
+            sent = Some(done);
+            report(done);
         }
+    }
+    if sent != Some(done) {
+        report(done);
     }
     Ok(hex(&hasher.finalize()))
 }
@@ -434,6 +445,57 @@ mod tests {
             bindgen_url("0.2.130", "x86_64-apple-darwin"),
             "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-apple-darwin.tar.gz"
         );
+    }
+
+    /// The progress of downloading `body`, its second half served after `pause`.
+    fn progress_of(name: &str, body: &[u8], pause: Duration) -> Vec<(u64, Option<u64>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tool", listener.local_addr().unwrap());
+        let served = body.to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            )
+            .unwrap();
+            let (first, second) = served.split_at(served.len() / 2);
+            stream.write_all(first).unwrap();
+            std::thread::sleep(pause);
+            stream.write_all(second).unwrap();
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let reporter = Reporter::new(move |event| {
+            if let Event::DownloadProgress { done, total, .. } = *event {
+                sink.lock().unwrap().push((done, total));
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let dir = temp(name);
+        let progress = Progress::new(&reporter, "tool");
+        download(&client, &url, &dir.join("tool"), &progress).unwrap();
+        server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn download_progress_ends_at_the_full_size_once() {
+        let body = [7; 1000];
+        let full = (1000, Some(1000));
+        for (name, pause) in [("fast", 0), ("slow", 150)] {
+            let seen = progress_of(name, &body, Duration::from_millis(pause));
+            assert_eq!(seen.last(), Some(&full), "{name}: {seen:?}");
+            let ends = seen.iter().filter(|p| **p == full).count();
+            assert_eq!(ends, 1, "{name}: {seen:?}");
+        }
     }
 
     #[test]

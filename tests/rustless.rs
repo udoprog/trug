@@ -687,6 +687,7 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     let failed = messages.last().unwrap();
     assert_eq!(failed["reason"], "build_failed", "{reasons:?}");
     assert_eq!(failed["success"], false);
+    assert_eq!(failed["step"], "styles");
     assert!(
         failed["message"]
             .as_str()
@@ -697,4 +698,11 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     assert_eq!(failed["location"]["file"], "a.scss");
     assert_eq!(failed["location"]["line"], 1);
     assert_eq!(failed["location"]["column"], 9);
+
+    std::fs::write(site.join("Trug.toml"), "nonsense = [").unwrap();
+    let (messages, status) = json_build(&site);
+    assert!(!status.success());
+    let failed = messages.last().unwrap();
+    assert_eq!(failed["reason"], "build_failed", "{failed}");
+    assert!(failed["step"].is_null(), "{failed}");
 }

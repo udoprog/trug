@@ -159,6 +159,7 @@ pub enum Message<'a> {
     #[musli(name_all = "snake_case")]
     BuildFailed {
         success: bool,
+        step: Option<&'a str>,
         message: &'a str,
         location: Option<Location>,
     },
@@ -185,12 +186,15 @@ pub enum Message<'a> {
 /// Writes messages as lines, flushing each.
 pub struct Json {
     out: Mutex<Box<dyn Write + Send>>,
+    /// The step that failed, until the next one starts or the build ends.
+    failed_step: Mutex<Option<&'static str>>,
 }
 
 impl Json {
     pub fn new(out: Box<dyn Write + Send>) -> Self {
         Self {
             out: Mutex::new(out),
+            failed_step: Mutex::new(None),
         }
     }
 
@@ -207,16 +211,20 @@ impl Json {
     pub fn event(&self, event: &Event<'_>) {
         let message = match *event {
             Event::StepStarted { step, child_output } => {
+                self.set_failed_step(None);
                 Message::StepStarted { step, child_output }
             }
             Event::StepFinished { step, took } => Message::StepFinished {
                 step,
                 took_ms: millis(took),
             },
-            Event::StepFailed { step, took } => Message::StepFailed {
-                step,
-                took_ms: millis(took),
-            },
+            Event::StepFailed { step, took } => {
+                self.set_failed_step(Some(step));
+                Message::StepFailed {
+                    step,
+                    took_ms: millis(took),
+                }
+            }
             Event::Command(command) => Message::Command { command },
             Event::Tool { name, path } => Message::Tool {
                 name,
@@ -270,7 +278,7 @@ impl Json {
                 message: text,
                 location: location(text),
             },
-            Event::BuildFailed(message) => failed(message),
+            Event::BuildFailed(message) => return self.failed(message),
             Event::Changed(paths) => Message::Changed {
                 paths: paths.iter().map(|p| p.display().to_string()).collect(),
             },
@@ -282,6 +290,7 @@ impl Json {
 
     /// `build_finished` with what `report` holds; gzips the outputs as the summary does.
     pub fn finished(&self, report: &Report, release: bool, took: Duration) {
+        self.set_failed_step(None);
         let gzips = crate::term::gzip_sizes(report);
         let outputs = report
             .files
@@ -336,16 +345,23 @@ impl Json {
         });
     }
 
+    /// `build_failed`, naming the step that failed if the error came from one.
     pub fn failed(&self, message: &str) {
-        self.send(&failed(message));
+        let step = self
+            .failed_step
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.send(&Message::BuildFailed {
+            success: false,
+            step,
+            message,
+            location: location(message),
+        });
     }
-}
 
-fn failed(message: &str) -> Message<'_> {
-    Message::BuildFailed {
-        success: false,
-        message,
-        location: location(message),
+    fn set_failed_step(&self, step: Option<&'static str>) {
+        *self.failed_step.lock().unwrap_or_else(|e| e.into_inner()) = step;
     }
 }
 
@@ -450,6 +466,64 @@ mod tests {
         );
         assert_eq!(location("`cargo build` failed: exit status: 101"), None);
         assert_eq!(location("a\n  not a frame"), None);
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn build_failed_names_only_the_step_that_just_failed() {
+        let lines = Lines::default();
+        let json = Json::new(Box::new(lines.clone()));
+        let took = Duration::ZERO;
+        let fail = Event::StepFailed {
+            step: "cargo",
+            took,
+        };
+        json.event(&fail);
+        json.failed("first");
+        json.failed("second");
+        json.event(&fail);
+        json.event(&Event::StepStarted {
+            step: "styles",
+            child_output: false,
+        });
+        json.event(&Event::BuildFailed("third"));
+        json.event(&fail);
+        json.finished(&Report::default(), false, took);
+        json.failed("fourth");
+        json.event(&fail);
+        json.event(&Event::BuildFailed("fifth"));
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let failed: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(r#""reason":"build_failed""#))
+            .collect();
+        let expected = [
+            (r#""cargo""#, "first"),
+            ("null", "second"),
+            ("null", "third"),
+            ("null", "fourth"),
+            (r#""cargo""#, "fifth"),
+        ]
+        .map(|(step, message)| {
+            format!(
+                r#"{{"reason":"build_failed","success":false,"step":{step},"message":"{message}","location":null}}"#
+            )
+        });
+        assert_eq!(failed, expected);
     }
 
     #[test]

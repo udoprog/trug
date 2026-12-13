@@ -100,7 +100,10 @@ is a tool found and about to be used.
 {"reason":"installing","name":"wasm-bindgen-cli","version":"0.2.100"}
 ```
 
-`total` is `null` when the server does not say. A failed download is followed
+`total` is `null` when the server does not say. `download_progress` comes at
+most every 100 ms, and once more when the last byte has arrived unless that
+count was already sent. `version` is the release's number, so binaryen's
+`version_133` is `"133"`. A failed download is followed
 by a `warning` or the `build_failed` that names its error. `installing` means
 the tool is being built with `cargo install`, whose output goes to stderr.
 
@@ -188,12 +191,14 @@ It holds what the human summary shows:
   `output`.
 
 ```json
-{"reason":"build_failed","success":false,"message":"style/app.scss: Undefined variable.\n  ╷\n1 │ .a { b: $x }\n  │         ^^\n  ╵\n  style/app.scss 1:9  root stylesheet","location":{"file":"style/app.scss","line":1,"column":9}}
+{"reason":"build_failed","success":false,"step":"styles","message":"style/app.scss: Undefined variable.\n  ╷\n1 │ .a { b: $x }\n  │         ^^\n  ╵\n  style/app.scss 1:9  root stylesheet","location":{"file":"style/app.scss","line":1,"column":9}}
 ```
 
 `build_failed` is the error a command ends with, and under `serve` a failed
 build or rebuild, after which the server keeps serving the last good build (or
-waits for a change). `message` is the whole error, with its causes. For a cargo
+waits for a change). `step` is the step that failed, named as in `step_failed`,
+or `null` when the error came from no step, such as a bad `Trug.toml` or the
+findings of `trug check`. `message` is the whole error, with its causes. For a cargo
 failure, cargo's own diagnostics went to stderr as it ran, and rustc's came as
 `compiler_message`.
 
