@@ -115,7 +115,7 @@ impl Packages {
     pub fn containing(&self, path: &Path) -> Option<&StylePackage> {
         self.packages
             .values()
-            .filter(|p| path.starts_with(&p.dir))
+            .filter(|p| crate::inputs::path_starts_with(path, &p.dir))
             .max_by_key(|p| p.dir.components().count())
     }
 
@@ -735,6 +735,15 @@ mod tests {
             (found.name.as_str(), found.version.as_str()),
             ("x", "2.0.0")
         );
+        #[cfg(windows)]
+        {
+            let lower = PathBuf::from(file.to_string_lossy().to_lowercase());
+            let found = packages.containing(&lower).unwrap();
+            assert_eq!(
+                (found.name.as_str(), found.version.as_str()),
+                ("x", "2.0.0")
+            );
+        }
         assert!(
             packages
                 .containing(&two().join("app/style/app.scss"))

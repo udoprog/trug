@@ -173,7 +173,9 @@ impl PackageImporter {
                 inputs.dirs.insert(path);
             }
             if let Some(dir) = dir {
-                let done = found_in.as_ref() == Some(&dir);
+                let done = found_in
+                    .as_ref()
+                    .is_some_and(|found| crate::inputs::path_eq(found, &dir));
                 inputs.dirs.insert(dir);
                 if done {
                     break;

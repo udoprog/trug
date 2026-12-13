@@ -108,6 +108,76 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path` starts with `base`, ignoring case on Windows.
+///
+/// `sasso::FsImporter` lowercases canonical URLs on Windows to match dart-sass, whereas
+/// `cargo metadata` and `std::path::absolute` keep the filesystem's casing; Rust's
+/// [`Path::starts_with`] compares normal path components case-sensitively on every platform.
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path_starts_with_ignore_case(path, base)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+/// Whether `a` and `b` name the same path, ignoring case on Windows (see [`path_starts_with`]).
+pub(crate) fn path_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path_eq_ignore_case(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[cfg(any(windows, test))]
+fn component_eq_ignore_case(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => {
+            a == b
+                || a.as_os_str().to_string_lossy().to_lowercase()
+                    == b.as_os_str().to_string_lossy().to_lowercase()
+        }
+        (Component::Normal(a), Component::Normal(b)) => {
+            a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
+        (a, b) => a == b,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn path_starts_with_ignore_case(path: &Path, base: &Path) -> bool {
+    let mut path = path.components();
+    for expected in base.components() {
+        let Some(actual) = path.next() else {
+            return false;
+        };
+        if !component_eq_ignore_case(actual, expected) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(windows, test))]
+fn path_eq_ignore_case(a: &Path, b: &Path) -> bool {
+    let mut a = a.components();
+    let mut b = b.components();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if component_eq_ignore_case(x, y) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +242,29 @@ mod tests {
     fn normalizes_lexically() {
         assert_eq!(normalize(Path::new("/a/./b/../c")), Path::new("/a/c"));
         assert_eq!(normalize(Path::new("a/../../b")), Path::new("../b"));
+    }
+
+    #[test]
+    fn compares_paths_ignoring_case() {
+        assert!(path_starts_with_ignore_case(
+            Path::new("/users/runneradmin/.cargo/sockel/style/_index.scss"),
+            Path::new("/Users/runneradmin/.cargo/sockel/style"),
+        ));
+        assert!(!path_starts_with_ignore_case(
+            Path::new("/users/runneradmin/.cargo/sockel/style-extra/_index.scss"),
+            Path::new("/Users/runneradmin/.cargo/sockel/style"),
+        ));
+        assert!(!path_starts_with_ignore_case(
+            Path::new("/users/runneradmin"),
+            Path::new("/Users/runneradmin/.cargo"),
+        ));
+        assert!(path_eq_ignore_case(
+            Path::new("/users/runneradmin/.cargo/sockel/style"),
+            Path::new("/Users/RunnerAdmin/.cargo/sockel/Style"),
+        ));
+        assert!(!path_eq_ignore_case(
+            Path::new("/users/runneradmin/.cargo/sockel/style/_index.scss"),
+            Path::new("/Users/runneradmin/.cargo/sockel/style"),
+        ));
     }
 }
