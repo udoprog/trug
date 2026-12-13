@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "trug"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
