@@ -38,6 +38,26 @@ pub enum Event<'a> {
     DownloadFailed { name: &'a str },
     /// A tool is being built with `cargo install`, whose output goes to the terminal.
     Installing { name: &'a str, version: &'a str },
+    /// The `cargo` step finished a unit: a crate compiled or found fresh, or a build script
+    /// run. `version` when cargo's package id has one, `fresh` for a crate, `total` (cargo's
+    /// count of units) when [`Reporter::cargo_total`] asks for it and cargo has shown it.
+    CargoProgress {
+        package: &'a str,
+        version: Option<&'a str>,
+        fresh: Option<bool>,
+        done: u64,
+        total: Option<u64>,
+    },
+    /// A rustc diagnostic, which also goes to stderr: `message` is its short text, `rendered`
+    /// the whole of it without colours.
+    CompilerMessage {
+        level: &'a str,
+        message: &'a str,
+        code: Option<&'a str>,
+        rendered: &'a str,
+        package: &'a str,
+        location: Option<SourceLocation<'a>>,
+    },
     /// A warning: Sass `@warn` and deprecations, a missing tool, a watch error.
     Warning(&'a str),
     /// An informational line, such as a module's info log.
@@ -52,19 +72,45 @@ pub enum Event<'a> {
     ProxyError(&'a str),
 }
 
+/// A place in a Rust source file: the file as rustc names it, 1-based line and column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceLocation<'a> {
+    pub file: &'a str,
+    pub line: u64,
+    pub column: u64,
+}
+
 type Callback = dyn Fn(&Event<'_>) + Send + Sync;
 
 /// Where events go; [`Reporter::default`] drops them.
 #[derive(Clone, Default)]
-pub struct Reporter(Option<Arc<Callback>>);
+pub struct Reporter {
+    callback: Option<Arc<Callback>>,
+    cargo_total: bool,
+}
 
 impl Reporter {
     pub fn new(callback: impl Fn(&Event<'_>) + Send + Sync + 'static) -> Self {
-        Self(Some(Arc::new(callback)))
+        Self {
+            callback: Some(Arc::new(callback)),
+            cargo_total: false,
+        }
+    }
+
+    /// Has [`Event::CargoProgress`] carry a `total` when stderr is not a terminal too. Cargo
+    /// is then made to draw its progress bar, the only place it gives the count; the bar is
+    /// kept from stderr.
+    pub fn cargo_total(mut self) -> Self {
+        self.cargo_total = true;
+        self
+    }
+
+    pub(crate) fn wants_cargo_total(&self) -> bool {
+        self.cargo_total
     }
 
     pub fn emit(&self, event: &Event<'_>) {
-        if let Some(callback) = &self.0 {
+        if let Some(callback) = &self.callback {
             callback(event);
         }
     }
@@ -72,7 +118,7 @@ impl Reporter {
 
 impl fmt::Debug for Reporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.is_some() {
+        f.write_str(if self.callback.is_some() {
             "Reporter(..)"
         } else {
             "Reporter(silent)"

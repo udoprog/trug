@@ -55,6 +55,31 @@ last. `child_output` is `true` when a program the step runs (cargo, a hook)
 writes to the terminal while it runs. A step whose last result is reused
 neither starts nor finishes; `build_finished` lists it under `reused`.
 
+### Cargo's progress
+
+```json
+{"reason":"cargo_progress","package":"syn","version":"3.0.10","fresh":false,"done":8,"total":12}
+{"reason":"cargo_progress","package":"serde_core","version":"1.0.230","fresh":null,"done":9,"total":12}
+```
+
+During the `cargo` step, one for each unit of work cargo finishes: a crate
+compiled, or found up to date (`fresh` is `true`), or a build script run
+(`fresh` is `null`, since cargo does not say). A package can have several
+units: its build script, that script's run, and the crate itself for the host
+and for wasm. `version` is `null` when cargo's package id has none.
+
+`done` counts the units finished in this step, this one included, and goes up
+by one each time. `total` is how many units the step has, or `null` when not
+known: cargo gives it only in the progress bar it draws once it has something
+to compile, so units that are up to date usually come before it, and a step
+where everything is has none. `done` is never more than a `total` in the same
+message.
+
+To get the count when stderr is not a terminal, trug has cargo draw its bar
+and takes it out of what it passes on to stderr. Cargo's
+`Downloading crates ...` line is left out with it; the `Downloaded` lines are
+not.
+
 ### Commands and tools
 
 ```json
@@ -102,6 +127,30 @@ none. `build_failed` has the same `location`.
 `error` is any other error line, which `--message-format human` shows as
 `error:`; the command's own final error is `build_failed`.
 
+```json
+{"reason":"compiler_message","level":"warning","message":"function `unused` is never used","code":"dead_code",
+ "rendered":"warning: function `unused` is never used\n --> src/lib.rs:12:4\n…","package":"app",
+ "location":{"file":"src/lib.rs","line":12,"column":4}}
+```
+
+(Shown on several lines here; trug writes it on one.)
+
+`compiler_message` is a diagnostic from rustc, for any crate in the build.
+Cargo repeats the warnings of a crate that is up to date. The same text still
+goes to stderr, so a reader that shows stderr should not show these too; that
+is why they are not `warning` messages.
+
+- `level`: as rustc names it: `error`, `warning`, `note`, `help`,
+  `failure-note` (such as the pointer to `rustc --explain`) or
+  `error: internal compiler error`.
+- `message`: the short text; `rendered` is the whole diagnostic as rustc
+  prints it, without colours.
+- `code`: the error code or lint, such as `E0308` or `dead_code`, or `null`.
+- `package`: the package being compiled.
+- `location`: the start of the diagnostic's first primary span, or `null`.
+  `file` is as rustc names it: relative to the workspace root for the
+  workspace's own crates, absolute for most others.
+
 ### End of a build
 
 ```json
@@ -145,7 +194,8 @@ It holds what the human summary shows:
 `build_failed` is the error a command ends with, and under `serve` a failed
 build or rebuild, after which the server keeps serving the last good build (or
 waits for a change). `message` is the whole error, with its causes. For a cargo
-failure, cargo's own diagnostics went to stderr as it ran.
+failure, cargo's own diagnostics went to stderr as it ran, and rustc's came as
+`compiler_message`.
 
 ### trug check
 

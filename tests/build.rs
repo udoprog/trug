@@ -172,6 +172,103 @@ fn build_swap_and_failures() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Generating bindings"));
 }
 
+#[test]
+#[ignore]
+fn json_reports_cargo_progress_and_diagnostics() {
+    let root = work_dir().join("json");
+    let _ = std::fs::remove_dir_all(&root);
+    let app = root.join("app");
+    copy_dir(&fixture("wasm-app"), &app);
+    let lib = app.join("src/lib.rs");
+    let good = std::fs::read_to_string(&lib).unwrap();
+    let run = || {
+        // A pipe and colours: cargo's hidden progress bar must leave no trace on stderr.
+        let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+            .current_dir(&app)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("TRUG_CACHE_DIR", work_dir().join("cache"))
+            .args(["build", "--message-format", "json", "--color", "always"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stderr.contains('\r') && !stderr.contains("\x1b[K"),
+            "{stderr:?}"
+        );
+        assert!(!stderr.contains("Building"), "{stderr}");
+        let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (output.status.success(), messages, stderr)
+    };
+    let of = |messages: &[serde_json::Value], reason: &str| -> Vec<serde_json::Value> {
+        let found = messages.iter().filter(|m| m["reason"] == reason);
+        found.cloned().collect()
+    };
+    // `done` counts up by one, and any total is the number of units there turn out to be.
+    let check_counts = |progress: &[serde_json::Value]| {
+        for (at, message) in progress.iter().enumerate() {
+            assert_eq!(message["done"], at + 1, "{message}");
+            let total = &message["total"];
+            assert!(total.is_null() || *total == progress.len(), "{message}");
+        }
+    };
+
+    // Clean.
+    let (success, messages, stderr) = run();
+    assert!(success, "{stderr}");
+    let clean = of(&messages, "cargo_progress");
+    check_counts(&clean);
+    assert!(clean.iter().any(|m| !m["total"].is_null()), "{clean:?}");
+    let compiled = clean
+        .iter()
+        .find(|m| m["package"] == "wasm-bindgen" && m["fresh"] == false)
+        .unwrap();
+    assert_eq!(compiled["version"], "0.2.130");
+    assert!(clean.iter().any(|m| m["fresh"].is_null()), "{clean:?}");
+    assert!(of(&messages, "compiler_message").is_empty());
+
+    // Only the app is compiled again, with a warning.
+    std::fs::write(&lib, format!("{good}\nfn unused() {{}}\n")).unwrap();
+    let line = good.lines().count() + 2;
+    let (success, messages, stderr) = run();
+    assert!(success, "{stderr}");
+    let partly = of(&messages, "cargo_progress");
+    check_counts(&partly);
+    assert_eq!(partly.len(), clean.len());
+    let last = partly.last().unwrap();
+    assert_eq!(last["package"], "wasm-app");
+    assert_eq!(last["fresh"], false);
+    assert_eq!(last["total"], partly.len());
+    let warnings = of(&messages, "compiler_message");
+    let warning = warnings.iter().find(|m| m["code"] == "dead_code").unwrap();
+    assert_eq!(warning["level"], "warning");
+    assert_eq!(warning["message"], "function `unused` is never used");
+    assert_eq!(warning["package"], "wasm-app");
+    assert_eq!(
+        warning["location"],
+        serde_json::json!({"file": "src/lib.rs", "line": line, "column": 4})
+    );
+    let rendered = warning["rendered"].as_str().unwrap();
+    assert!(rendered.starts_with("warning: function"), "{rendered}");
+    assert!(!rendered.contains('\x1b'), "{rendered}");
+    assert!(stderr.contains("is never used"), "{stderr}");
+    assert!(of(&messages, "warning").is_empty());
+
+    std::fs::write(&lib, format!("{good}\nfn bad() -> u32 {{ \"\" }}\n")).unwrap();
+    let (success, messages, _) = run();
+    assert!(!success);
+    let errors = of(&messages, "compiler_message");
+    assert!(
+        errors
+            .iter()
+            .any(|m| m["level"] == "error" && m["code"] == "E0308"),
+        "{errors:?}"
+    );
+}
+
 // `dep-a` sits beside the app, outside every `[watch]` root; its partials are watched because
 // the styles step read them, and its sources because cargo's `.d` lists them.
 #[test]

@@ -7,9 +7,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cargo_metadata::diagnostic::DiagnosticLevel;
+use cargo_metadata::diagnostic::{Diagnostic, DiagnosticLevel};
 use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
@@ -19,7 +20,7 @@ use crate::hooks::Declared;
 use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
 use crate::packages::{Packages, Query};
-use crate::report::{Event, Reporter, command_line};
+use crate::report::{Event, Reporter, SourceLocation, command_line};
 use crate::stage::{Blob, Outputs, Value, stage};
 use crate::stamp::{Hash, Key, Seen, Slot, Walk};
 
@@ -2058,10 +2059,16 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
         }
     }
     command.env(INCLUDE_DIR_ENV, include_dir);
-    if io::stderr().is_terminal() {
+    let terminal = io::stderr().is_terminal();
+    let hidden_bar = !terminal && request.reporter.wants_cargo_total();
+    if terminal || hidden_bar {
         // Cargo draws no progress bar when its stderr is a pipe.
+        let width = if terminal { terminal_width() } else { 80 };
         command.env("CARGO_TERM_PROGRESS_WHEN", "always");
-        command.env("CARGO_TERM_PROGRESS_WIDTH", terminal_width().to_string());
+        command.env("CARGO_TERM_PROGRESS_WIDTH", width.to_string());
+    }
+    if hidden_bar {
+        command.env("CARGO_TERM_PROGRESS_TERM_INTEGRATION", "false");
     }
     let line = command_line(&command);
     request.reporter.emit(&Event::Command(&line));
@@ -2077,7 +2084,23 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
         return Err(cargo_error(format!("`{line}`: no output pipes")));
     };
     let stdout = io::BufReader::new(stdout);
-    let stderr = std::thread::spawn(move || tee_stderr(stderr, io::stderr()));
+    let mut progress = CargoProgress::default();
+    let total = progress.total.clone();
+    let stderr = std::thread::spawn(move || {
+        let redraw = |line: &str| {
+            if let Some(units) = bar_total(line) {
+                total.store(units, Ordering::Relaxed);
+            }
+        };
+        if hidden_bar {
+            let mut out = WithoutRedraws::new(io::stderr());
+            let errors = tee_stderr(stderr, &mut out, redraw);
+            out.finish();
+            errors
+        } else {
+            tee_stderr(stderr, io::stderr(), redraw)
+        }
+    });
     let ansi = request.color;
     let mut errors = String::new();
     let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
@@ -2100,10 +2123,19 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
                         errors.push_str(rendered);
                     }
                 }
+                compiler_message(&request.reporter, &m.package_id, &m.message);
                 continue;
             }
-            Message::CompilerArtifact(artifact) => artifact,
+            Message::CompilerArtifact(artifact) => {
+                progress.finished(
+                    &request.reporter,
+                    &artifact.package_id,
+                    Some(artifact.fresh),
+                );
+                artifact
+            }
             Message::BuildScriptExecuted(script) => {
+                progress.finished(&request.reporter, &script.package_id, None);
                 out_dirs.push((script.package_id, script.out_dir.into_std_path_buf()));
                 continue;
             }
@@ -2141,6 +2173,95 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
         ))
     })?;
     Ok(Built { wasm, out_dirs })
+}
+
+/// Counts the units the cargo step finishes, as cargo's progress bar does.
+#[derive(Default)]
+struct CargoProgress {
+    done: u64,
+    /// From the bar, 0 until it is drawn.
+    total: Arc<AtomicU64>,
+}
+
+impl CargoProgress {
+    fn finished(&mut self, reporter: &Reporter, id: &PackageId, fresh: Option<bool>) {
+        self.done = self.done.saturating_add(1);
+        let total = self.total.load(Ordering::Relaxed);
+        let (package, version) = package_name(&id.repr);
+        reporter.emit(&Event::CargoProgress {
+            package,
+            version,
+            fresh,
+            done: self.done,
+            total: (total >= self.done).then_some(total),
+        });
+    }
+}
+
+/// The total in a redraw of cargo's progress bar, `Building [==>  ] 8/12: syn`; `--quiet`
+/// leaves out the `Building`.
+fn bar_total(line: &str) -> Option<u64> {
+    let line = strip_ansi(line);
+    let (verb, rest) = line.split_once('[')?;
+    let verb = verb.trim();
+    if !verb.is_empty() && !verb.ends_with("Building") {
+        return None;
+    }
+    let (_, rest) = rest.split_once(']')?;
+    let (done, rest) = rest.trim_start().split_once('/')?;
+    let total = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    let (done, total) = (done.parse::<u64>().ok()?, total.parse().ok()?);
+    (done <= total).then_some(total)
+}
+
+/// The name and version in a package id: `<url>#name@1.0.0`, `<url>/name#1.0.0`, or
+/// `name 1.0.0 (<url>)` before cargo 1.77.
+fn package_name(id: &str) -> (&str, Option<&str>) {
+    if let Some((url, fragment)) = id.rsplit_once('#')
+        && !fragment.ends_with(')')
+    {
+        if let Some((name, version)) = fragment.split_once('@') {
+            return (name, Some(version));
+        }
+        let path = url.split_once('?').map_or(url, |(path, _)| path);
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        return (name.unwrap_or(path), Some(fragment));
+    }
+    let mut words = id.split(' ');
+    (words.next().unwrap_or(id), words.next())
+}
+
+fn compiler_message(reporter: &Reporter, id: &PackageId, diagnostic: &Diagnostic) {
+    let level = match diagnostic.level {
+        DiagnosticLevel::Ice => "error: internal compiler error",
+        DiagnosticLevel::Error => "error",
+        DiagnosticLevel::Warning => "warning",
+        DiagnosticLevel::FailureNote => "failure-note",
+        DiagnosticLevel::Note => "note",
+        DiagnosticLevel::Help => "help",
+        _ => return,
+    };
+    if diagnostic.message.is_empty() {
+        return;
+    }
+    let rendered = strip_ansi(diagnostic.rendered.as_ref().unwrap_or(&diagnostic.message));
+    let location = diagnostic
+        .spans
+        .iter()
+        .find(|span| span.is_primary)
+        .map(|span| SourceLocation {
+            file: &span.file_name,
+            line: span.line_start as u64,
+            column: span.column_start as u64,
+        });
+    reporter.emit(&Event::CompilerMessage {
+        level,
+        message: &diagnostic.message,
+        code: diagnostic.code.as_ref().map(|code| code.code.as_str()),
+        rendered: &rendered,
+        package: package_name(&id.repr).0,
+        location,
+    });
 }
 
 /// The `OUT_DIR` a `data-cargo-out` link reads from: its `data-cargo-package`'s, else the app's
@@ -2286,8 +2407,13 @@ fn cargo_error(message: String) -> Error {
 
 /// Copies cargo's stderr to `out` as raw bytes, so progress redraws reach a terminal; returns
 /// what follows its first `error` line, which is where build scripts' output and the failure
-/// summary start. Text a `\r` overwrites, such as a progress bar, is left out.
-fn tee_stderr(mut stderr: impl io::Read, mut out: impl Write) -> String {
+/// summary start. Text a `\r` overwrites, such as a progress bar, is left out and passed to
+/// `redraw`.
+fn tee_stderr(
+    mut stderr: impl io::Read,
+    mut out: impl Write,
+    mut redraw: impl FnMut(&str),
+) -> String {
     let mut errors = String::new();
     let mut seen = false;
     let mut line = Vec::new();
@@ -2304,7 +2430,10 @@ fn tee_stderr(mut stderr: impl io::Read, mut out: impl Write) -> String {
         let _ = out.flush();
         for &b in chunk {
             match b {
-                b'\r' => line.clear(),
+                b'\r' => {
+                    redraw(&String::from_utf8_lossy(&line));
+                    line.clear();
+                }
                 b'\n' => {
                     let text = String::from_utf8_lossy(&line);
                     seen = seen || strip_ansi(&text).trim_start().starts_with("error");
@@ -2319,6 +2448,60 @@ fn tee_stderr(mut stderr: impl io::Read, mut out: impl Write) -> String {
         }
     }
     errors
+}
+
+/// Writes whole lines to `out` without the text a lone `\r` overwrites, which is how cargo
+/// redraws its progress, nor the `ESC [K` cargo clears it with when colours are on.
+struct WithoutRedraws<W> {
+    out: W,
+    line: Vec<u8>,
+}
+
+impl<W: Write> WithoutRedraws<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            line: Vec::new(),
+        }
+    }
+
+    fn write_line(&mut self) -> io::Result<()> {
+        let mut line = self.line.as_slice();
+        while let Some(rest) = line.strip_prefix(b"\x1b[K") {
+            line = rest;
+        }
+        let written = self.out.write_all(line);
+        self.line.clear();
+        written
+    }
+
+    /// Writes a last line that has no newline.
+    fn finish(mut self) {
+        if self.line.last() != Some(&b'\r') {
+            let _ = self.write_line();
+            let _ = self.out.flush();
+        }
+    }
+}
+
+impl<W: Write> Write for WithoutRedraws<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for &b in buf {
+            if b != b'\n' && self.line.last() == Some(&b'\r') {
+                self.line.clear();
+            }
+            self.line.push(b);
+            if b == b'\n' {
+                // A closed stderr must not stop the reading of cargo's.
+                let _ = self.write_line();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// The width of stderr's terminal, 80 when unknown.
@@ -2578,7 +2761,7 @@ mod tests {
     fn stderr_keeps_what_follows_the_first_error() {
         let text = "   Compiling a v0.1.0\nerror: failed to run custom build command\n  panic: Undefined variable\n";
         assert_eq!(
-            tee_stderr(text.as_bytes(), io::sink()),
+            tee_stderr(text.as_bytes(), io::sink(), |_| {}),
             "error: failed to run custom build command\n  panic: Undefined variable\n"
         );
     }
@@ -2587,9 +2770,107 @@ mod tests {
     fn stderr_is_copied_raw_without_progress_redraws() {
         let text = "Building [=>  ] 1/9\rBuilding [==> ] 2/9\r\x1b[K error: boom\r   Compiling a\nerror: failed\nBuilding [=>] 3/9\rnote: x\n";
         let mut out = Vec::new();
-        let kept = tee_stderr(text.as_bytes(), &mut out);
+        let kept = tee_stderr(text.as_bytes(), &mut out, |_| {});
         assert_eq!(out, text.as_bytes());
         assert_eq!(kept, "error: failed\nnote: x\n");
+    }
+
+    #[test]
+    fn the_progress_bar_gives_a_total() {
+        for (line, total) in [
+            ("    Building [==>      ] 8/12: syn, quote   ", Some(12)),
+            (
+                "\x1b[1m\x1b[96m    Building\x1b[0m [    ] 0/32: a(build.rs)",
+                Some(32),
+            ),
+            (
+                "\x1b[K\x1b[1m\x1b[96m    Building\x1b[0m [> ] 1/32",
+                Some(32),
+            ),
+            ("[==>  ] 31/32: app", Some(32)),
+            ("       Fetch [==>  ] 12.50%, (3/10) resolving deltas", None),
+            ("       Fetch [==>  ] 3/10", None),
+            (" Downloading 5 crates, remaining bytes: 1.2MiB", None),
+            ("    Building 8 of 12", None),
+            ("    Building [==>  ] 8/: syn", None),
+            ("    Building [==>  ] 9/8: syn", None),
+            ("    Building [==>  ] 8/99999999999999999999999", None),
+            ("", None),
+        ] {
+            assert_eq!(bar_total(line), total, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn package_ids_give_name_and_version() {
+        for (id, name, version) in [
+            (
+                "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+                "syn",
+                Some("3.0.10"),
+            ),
+            ("path+file:///src/app#0.1.0", "app", Some("0.1.0")),
+            (
+                "git+https://example.com/dep?branch=a/b#1.0.0+x",
+                "dep",
+                Some("1.0.0+x"),
+            ),
+            (
+                "dep 1.2.0 (git+https://example.com/dep#abcdef)",
+                "dep",
+                Some("1.2.0"),
+            ),
+            ("odd", "odd", None),
+        ] {
+            assert_eq!(package_name(id), (name, version), "{id}");
+        }
+    }
+
+    #[test]
+    fn hidden_redraws_do_not_reach_stderr() {
+        let text = "\x1b[1m Downloading\x1b[0m 2 crates   \r\x1b[K  Downloaded a v1\n\
+                    Building [=>  ] 1/9\r\x1b[KBuilding [==> ] 2/9\r\x1b[K   Compiling b v1\n\
+                    crlf\r\n\x1b[31mred\x1b[0m\nBuilding [===>] 9/9\r\x1b[Klast";
+        // Every split, since a read may end anywhere.
+        for size in 1..text.len() {
+            let mut out = Vec::new();
+            let mut filter = WithoutRedraws::new(&mut out);
+            for chunk in text.as_bytes().chunks(size) {
+                filter.write_all(chunk).unwrap();
+            }
+            filter.finish();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "  Downloaded a v1\n   Compiling b v1\ncrlf\r\n\x1b[31mred\x1b[0m\nlast"
+            );
+        }
+        let mut out = Vec::new();
+        let mut totals = Vec::new();
+        let mut filter = WithoutRedraws::new(&mut out);
+        tee_stderr(text.as_bytes(), &mut filter, |line| {
+            totals.extend(bar_total(line))
+        });
+        assert_eq!(totals, [9, 9, 9]);
+    }
+
+    #[test]
+    fn progress_never_exceeds_a_total() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let reporter = Reporter::new(move |event| {
+            if let Event::CargoProgress { done, total, .. } = *event {
+                sink.lock().unwrap().push((done, total));
+            }
+        });
+        let id = PackageId {
+            repr: "path+file:///a#0.1.0".into(),
+        };
+        let mut progress = CargoProgress::default();
+        progress.finished(&reporter, &id, Some(true));
+        progress.total.store(2, Ordering::Relaxed);
+        progress.finished(&reporter, &id, None);
+        progress.finished(&reporter, &id, Some(false));
+        assert_eq!(*seen.lock().unwrap(), [(1, None), (2, Some(2)), (3, None)]);
     }
 
     fn assets() -> Assets {

@@ -194,7 +194,7 @@ use base64::Engine as _;
 pub use importer::PackageImporter;
 pub use inputs::Inputs;
 pub use packages::{Packages, Query, StylePackage};
-pub use report::{Event, Reporter};
+pub use report::{Event, Reporter, SourceLocation};
 pub use sasso::OutputStyle;
 
 #[derive(Debug)]

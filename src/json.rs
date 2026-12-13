@@ -23,8 +23,7 @@ pub enum MessageFormat {
     Json,
 }
 
-/// Where a warning or error is in a stylesheet: the file as Sass shows it, 1-based line and
-/// column.
+/// Where a diagnostic is: the file as Sass or rustc shows it, 1-based line and column.
 #[derive(Debug, Clone, PartialEq, Eq, Encode)]
 #[musli(name_all = "snake_case")]
 pub struct Location {
@@ -109,6 +108,23 @@ pub enum Message<'a> {
     DownloadFailed { name: &'a str },
     #[musli(name_all = "snake_case")]
     Installing { name: &'a str, version: &'a str },
+    #[musli(name_all = "snake_case")]
+    CargoProgress {
+        package: &'a str,
+        version: Option<&'a str>,
+        fresh: Option<bool>,
+        done: u64,
+        total: Option<u64>,
+    },
+    #[musli(name = "compiler_message", name_all = "snake_case")]
+    Compiler {
+        level: &'a str,
+        message: &'a str,
+        code: Option<&'a str>,
+        rendered: &'a str,
+        package: &'a str,
+        location: Option<Location>,
+    },
     #[musli(name_all = "snake_case")]
     Warning {
         message: &'a str,
@@ -213,6 +229,38 @@ impl Json {
             Event::Downloaded { name, version } => Message::DownloadFinished { name, version },
             Event::DownloadFailed { name } => Message::DownloadFailed { name },
             Event::Installing { name, version } => Message::Installing { name, version },
+            Event::CargoProgress {
+                package,
+                version,
+                fresh,
+                done,
+                total,
+            } => Message::CargoProgress {
+                package,
+                version,
+                fresh,
+                done,
+                total,
+            },
+            Event::CompilerMessage {
+                level,
+                message,
+                code,
+                rendered,
+                package,
+                location,
+            } => Message::Compiler {
+                level,
+                message,
+                code,
+                rendered,
+                package,
+                location: location.map(|l| Location {
+                    file: l.file.to_owned(),
+                    line: l.line,
+                    column: l.column,
+                }),
+            },
             Event::Warning(text) => Message::Warning {
                 message: text.strip_prefix("WARNING: ").unwrap_or(text),
                 location: location(text),

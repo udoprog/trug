@@ -170,7 +170,12 @@ impl Term {
 
     pub fn reporter(self: &Arc<Self>) -> Reporter {
         let term = self.clone();
-        Reporter::new(move |event| term.event(event))
+        let reporter = Reporter::new(move |event| term.event(event));
+        if self.json.is_some() {
+            reporter.cargo_total()
+        } else {
+            reporter
+        }
     }
 
     pub fn options(&self) -> Options {
