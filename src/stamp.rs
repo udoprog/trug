@@ -120,8 +120,9 @@ impl Walk {
                 }
                 match entry.file_type() {
                     Ok(t) if t.is_dir() => {
-                        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                        newest = newest.max(mtime);
+                        // Not `entry.metadata()`: Windows answers that from the parent's
+                        // listing, where NTFS updates a directory's mtime late.
+                        newest = newest.max(meta(&path).and_then(|m| m.mtime));
                         pending.push(path);
                     }
                     _ => files.push(path),
@@ -180,7 +181,7 @@ impl Stamp {
     }
 
     /// Whether `path` no longer matches; a file whose metadata moved but whose contents are
-    /// the same is updated in place and stays unchanged.
+    /// the same stays unchanged, and takes the new metadata once that is old enough to trust.
     fn changed(&mut self, path: &Path, walk: &Walk) -> bool {
         match self {
             Stamp::File(old_meta, old_hash) => {
@@ -188,11 +189,16 @@ impl Stamp {
                 if now == *old_meta {
                     return false;
                 }
+                let since = racy_since();
                 let hash = now.and_then(|_| content(path));
                 if old_hash.is_none() || hash != *old_hash {
                     return true;
                 }
-                *old_meta = now;
+                // A write within the same clock tick could leave the metadata as it is now, so
+                // a file written just now is read again next time.
+                if now.and_then(|m| m.mtime).is_some_and(|t| t < since) {
+                    *old_meta = now;
+                }
                 false
             }
             Stamp::Dir(hash) => listing(path) != *hash,
@@ -263,6 +269,14 @@ impl Stamps {
 
 pub(crate) const RACY_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// A file modified at or after this may be written again without its mtime moving. File times
+/// come from a coarse clock that can lag this one by a tick.
+fn racy_since() -> SystemTime {
+    SystemTime::now()
+        .checked_sub(RACY_MARGIN)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// What a step saw while it ran.
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
@@ -318,10 +332,7 @@ impl<T: Clone> Slot<T> {
         run: impl FnOnce(&mut Seen) -> Result<T, E>,
         hash: impl FnOnce(&T) -> Hash,
     ) -> Result<(T, Hash), E> {
-        // File times come from a coarse clock that can lag this one by a tick.
-        let since = SystemTime::now()
-            .checked_sub(RACY_MARGIN)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let since = racy_since();
         let mut seen = Seen::default();
         let result = run(&mut seen).map(|value| {
             let hash = hash(&value);
@@ -419,7 +430,12 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "a").unwrap();
         assert!(slot.reuse(&key(), &walk()).is_some());
+        // Edited within the same clock tick: neither its length nor its mtime moves.
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
         std::fs::write(&file, "b").unwrap();
+        let edited = std::fs::File::options().write(true).open(&file).unwrap();
+        edited.set_modified(mtime).unwrap();
+        drop(edited);
         assert!(slot.reuse(&key(), &walk()).is_none());
         // A missing file that appears.
         let mut slot = ran_once(Inputs {
