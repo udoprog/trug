@@ -31,6 +31,11 @@ file system it resolves `pkg:` URLs to the crates that
   `.scss` extension and index files (`buttons/_index.scss`). It must stay inside
   the crate: an absolute path or `..` is an error, as is a path that names no
   stylesheet.
+- Upper and lower case must match the file's name on every platform. Where the
+  file system ignores case, as on Windows and macOS, `pkg:widgets/Buttons` is an
+  error naming `_buttons.scss`, not a build that breaks on Linux.
+- A URL that two files fit equally well, such as `buttons` beside both
+  `_buttons.scss` and `buttons.scss`, is an error naming them.
 - Relative URLs in a crate's stylesheets resolve against the file they are
   in, so they find the crate's own files.
 - A file is loaded once however it is reached, so `pkg:widgets/buttons` and a

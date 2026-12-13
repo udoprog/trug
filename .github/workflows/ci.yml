@@ -27,6 +27,17 @@ jobs:
     - run: cargo test --workspace --all-targets --all-features
     - run: cargo test --workspace --doc --all-features
 
+  windows:
+    runs-on: windows-latest
+    steps:
+    # The fixtures and what tests compare them with have LF line endings.
+    - run: git config --global core.autocrlf false
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - run: cargo test --workspace --all-targets --all-features
+
   clippy:
     runs-on: ubuntu-latest
     steps:

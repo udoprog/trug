@@ -164,6 +164,7 @@ fn logs(outcome: &Outcome) -> Vec<(Level, &str)> {
     outcome.logs.iter().map(|(l, m)| (*l, m.as_str())).collect()
 }
 
+#[cfg(unix)]
 fn info_owned(m: &str) -> (Level, String) {
     (Level::Info, m.to_owned())
 }

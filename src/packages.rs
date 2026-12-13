@@ -5,9 +5,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use cargo_metadata::{CargoOpt, DependencyKind, Metadata, MetadataCommand, Package, PackageId};
-use sasso::{CanonicalizeContext, FsImporter, Importer};
 
 use crate::class_module::ClassModule;
+use crate::resolve::Target;
 
 /// The `[package.metadata.<KEY>]` table a package opts in with.
 pub const METADATA_KEY: &str = "trug";
@@ -115,7 +115,7 @@ impl Packages {
     pub fn containing(&self, path: &Path) -> Option<&StylePackage> {
         self.packages
             .values()
-            .filter(|p| crate::inputs::path_starts_with(path, &p.dir))
+            .filter(|p| path.starts_with(&p.dir))
             .max_by_key(|p| p.dir.components().count())
     }
 
@@ -569,11 +569,6 @@ fn gate(
     let Some(table) = table.as_object() else {
         return Err(error("`gate` must be a table".to_owned()));
     };
-    let fs = FsImporter::new(Vec::new());
-    let ctx = CanonicalizeContext {
-        from_import: false,
-        containing_url: None,
-    };
     let mut gate = BTreeMap::new();
     for (file, feature) in table {
         let Some(feature) = feature.as_str() else {
@@ -588,16 +583,17 @@ fn gate(
                 dir.display()
             )));
         }
-        let found = fs
-            .canonicalize(&dir.join(file).to_string_lossy(), &ctx)
-            .map_err(|e| error(format!("gate.{file}: {}", e.message)))?
+        let mut miscased = Vec::new();
+        let found = Target::new(dir, file)
+            .find(false, &mut miscased)
+            .map_err(|e| error(format!("gate.{file}: {e}")))?
             .ok_or_else(|| {
-                error(format!(
-                    "gate.{file}: no such stylesheet in {}",
-                    dir.display()
-                ))
+                error(match miscased.first() {
+                    Some(miscased) => format!("gate.{file}: {miscased}"),
+                    None => format!("gate.{file}: no such stylesheet in {}", dir.display()),
+                })
             })?;
-        gate.insert(PathBuf::from(found.as_str()), feature.to_owned());
+        gate.insert(found, feature.to_owned());
     }
     Ok(gate)
 }
@@ -735,15 +731,6 @@ mod tests {
             (found.name.as_str(), found.version.as_str()),
             ("x", "2.0.0")
         );
-        #[cfg(windows)]
-        {
-            let lower = PathBuf::from(file.to_string_lossy().to_lowercase());
-            let found = packages.containing(&lower).unwrap();
-            assert_eq!(
-                (found.name.as_str(), found.version.as_str()),
-                ("x", "2.0.0")
-            );
-        }
         assert!(
             packages
                 .containing(&two().join("app/style/app.scss"))

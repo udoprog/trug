@@ -179,16 +179,15 @@ fn custom_properties_used_without_a_definition_are_undefined() {
         .iter()
         .map(|u| (u.name.as_str(), u.at.clone()))
         .collect();
-    assert_eq!(
-        undefined,
-        [("--a-gapp", vec!["style/app.scss:13".to_owned()])]
-    );
+    let sass = std::path::Path::new("style").join("app.scss");
+    let at = format!("{}:13", sass.display());
+    assert_eq!(undefined, [("--a-gapp", vec![at.clone()])]);
     assert_eq!(report.stale, [("properties", "--gone".to_owned())]);
     let findings = report.findings();
     assert!(
         findings
             .iter()
-            .any(|f| f.starts_with("undefined: var(--a-gapp)") && f.contains("style/app.scss:13")),
+            .any(|f| f.starts_with("undefined: var(--a-gapp)") && f.contains(&at)),
         "{findings:?}"
     );
 }

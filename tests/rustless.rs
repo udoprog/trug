@@ -505,7 +505,8 @@ fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
     serve.wait_for("Reloaded");
     std::fs::write(site.join("tools/gen.py"), "print()").unwrap();
     let line = serve.wait_for("Rebuilding");
-    assert!(line.contains("tools/gen.py"), "{line}");
+    let shown = std::path::Path::new("tools").join("gen.py");
+    assert!(line.contains(&shown.display().to_string()), "{line}");
     serve.wait_for("Reloaded");
     assert!(
         !serve.seen.contains("no step reads `tools"),

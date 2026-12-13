@@ -50,7 +50,8 @@ dir = "second"
     let deps = doc["dependencies"].as_table().unwrap();
     assert_eq!(deps.len(), 2);
     assert_eq!(deps["reg-mod"]["version"].as_str(), Some("0.1"));
-    assert_eq!(deps["local"]["path"].as_str(), Some("/app/mods/local"));
+    let local = crate::inputs::absolute(Path::new("/app/mods/local"));
+    assert_eq!(deps["local"]["path"].as_str(), local.to_str());
     let release = &doc["profile"]["release"];
     assert_eq!(release["opt-level"].as_str(), Some("s"));
     assert_eq!(release["lto"].as_bool(), Some(true));

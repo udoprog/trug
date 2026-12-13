@@ -178,6 +178,7 @@ pub mod packages;
 pub mod proxy;
 pub mod prune;
 pub mod report;
+mod resolve;
 pub mod serve;
 mod stage;
 mod stamp;

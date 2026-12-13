@@ -5,12 +5,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use sasso::{
-    CanonicalUrl, CanonicalizeContext, FsImporter, Importer, ImporterError, ImporterResult, Syntax,
-};
+use sasso::{CanonicalUrl, CanonicalizeContext, Importer, ImporterError, ImporterResult, Syntax};
 
 use crate::inputs::Inputs;
 use crate::packages::{Packages, StylePackage, Unresolved};
+use crate::resolve::Target;
 
 const SCHEME: &str = "pkg:";
 const FEATURES: &str = "features";
@@ -27,10 +26,13 @@ const FEATURES: &str = "features";
 /// `<crate>` names the package [`Packages::resolve`] picks for the containing file: from
 /// inside a package, the version it depends on.
 ///
-/// Package files are keyed by their path, so a file reached both as
-/// `pkg:<crate>/x` and relatively from inside the package loads once. A file
-/// gated on a feature this build leaves off loads as an empty stylesheet,
-/// whichever route reaches it.
+/// Upper and lower case match exactly, also where the file system ignores case.
+///
+/// Files are keyed by their path, so one reached both as `pkg:<crate>/x` and
+/// relatively from inside the package loads once. The path is spelled as the URLs
+/// leading to it spell it, on every platform, so it compares with the paths cargo
+/// and the rest of trug use. A file gated on a feature this build leaves off loads
+/// as an empty stylesheet, whichever route reaches it.
 ///
 /// It records what it read and the directories it resolved URLs in; see
 /// [`PackageImporter::inputs`].
@@ -38,7 +40,6 @@ pub struct PackageImporter {
     packages: Packages,
     gated_off: HashSet<String>,
     load_paths: Vec<PathBuf>,
-    fs: FsImporter,
     inputs: RefCell<Inputs>,
     /// Whether there is a Cargo project; without one a `pkg:` URL is an error saying so.
     cargo: bool,
@@ -65,7 +66,6 @@ impl PackageImporter {
         Self {
             packages,
             gated_off,
-            fs: FsImporter::new(load_paths.clone()),
             load_paths,
             inputs: RefCell::new(Inputs::new()),
             cargo: true,
@@ -144,45 +144,33 @@ impl PackageImporter {
         self.inputs.borrow().clone()
     }
 
-    /// Resolves `url` on the file system, recording the directories tried: the containing
-    /// file's, then each load path's, up to the one that has it.
-    fn fs_canonicalize(
+    /// The file `url` names in the first of `bases` that has it, recording the directories
+    /// tried.
+    fn find<'a>(
         &self,
+        bases: impl IntoIterator<Item = &'a Path>,
         url: &str,
-        ctx: &CanonicalizeContext<'_>,
+        from_import: bool,
     ) -> Result<Option<CanonicalUrl>, ImporterError> {
-        let found = self.fs.canonicalize(url, ctx)?;
-        let containing = ctx
-            .containing_url
-            .and_then(|c| Path::new(c.as_str()).parent())
-            .map(Path::to_owned)
-            .unwrap_or_default();
-        let found_in = found
-            .as_ref()
-            .and_then(|f| Path::new(f.as_str()).parent())
-            .map(Path::to_owned);
-        let mut inputs = self.inputs.borrow_mut();
-        for base in std::iter::once(&containing).chain(&self.load_paths) {
-            let Ok(path) = std::path::absolute(base.join(url)) else {
-                continue;
-            };
-            let path = crate::inputs::normalize(&path);
-            // A URL names a file in its parent, or a directory with an index file.
-            let dir = path.parent().map(Path::to_owned);
-            if path.is_dir() {
-                inputs.dirs.insert(path);
-            }
-            if let Some(dir) = dir {
-                let done = found_in
-                    .as_ref()
-                    .is_some_and(|found| crate::inputs::path_eq(found, &dir));
-                inputs.dirs.insert(dir);
-                if done {
-                    break;
-                }
+        let mut miscased = Vec::new();
+        for base in bases {
+            let target = Target::new(base, url);
+            target.add_inputs(&mut self.inputs.borrow_mut());
+            let found = target
+                .find(from_import, &mut miscased)
+                .map_err(|error| ImporterError {
+                    message: error.to_string(),
+                })?;
+            if let Some(path) = found {
+                return Ok(Some(CanonicalUrl::new(path.to_string_lossy())));
             }
         }
-        Ok(found)
+        match miscased.first() {
+            Some(miscased) => Err(ImporterError {
+                message: format!("{url}: {miscased}"),
+            }),
+            None => Ok(None),
+        }
     }
 
     /// The package `pkg:<name>` names in the file at `containing`.
@@ -220,18 +208,6 @@ impl PackageImporter {
                 },
             })
     }
-
-    fn in_package(
-        &self,
-        path: &Path,
-        ctx: &CanonicalizeContext<'_>,
-    ) -> Result<Option<CanonicalUrl>, ImporterError> {
-        let ctx = CanonicalizeContext {
-            from_import: ctx.from_import,
-            containing_url: None,
-        };
-        self.fs_canonicalize(&path.to_string_lossy(), &ctx)
-    }
 }
 
 impl Importer for PackageImporter {
@@ -241,15 +217,25 @@ impl Importer for PackageImporter {
         ctx: &CanonicalizeContext<'_>,
     ) -> Result<Option<CanonicalUrl>, ImporterError> {
         let Some(rest) = url.strip_prefix(SCHEME) else {
-            return self.fs_canonicalize(url, ctx);
+            let containing = ctx
+                .containing_url
+                .and_then(|url| Path::new(url.as_str()).parent())
+                .unwrap_or(Path::new(""));
+            let load_paths = self.load_paths.iter().map(PathBuf::as_path);
+            let bases = std::iter::once(containing).chain(load_paths);
+            return self.find(bases, url, ctx.from_import);
         };
         let (name, path) = match rest.split_once('/') {
             Some((name, path)) => (name, Some(path)),
             None => (rest, None),
         };
         let package = self.package(name, ctx.containing_url)?;
+        let find = |url: &str| self.find([package.dir.as_path()], url, ctx.from_import);
         match path {
-            None => self.in_package(&package.entry, ctx),
+            None => {
+                let entry = package.entry.strip_prefix(&package.dir);
+                find(&entry.unwrap_or(&package.entry).to_string_lossy())
+            }
             Some(FEATURES) => Ok(Some(CanonicalUrl::new(format!(
                 "{SCHEME}{}@{}/{FEATURES}",
                 package.name, package.version
@@ -259,7 +245,7 @@ impl Importer for PackageImporter {
                     message: format!("{url}: a package path stays inside the package"),
                 })
             }
-            Some(path) => match self.in_package(&package.dir.join(path), ctx)? {
+            Some(path) => match find(path)? {
                 Some(found) => Ok(Some(found)),
                 None => Err(ImporterError {
                     message: format!("{url}: no such stylesheet in {}", package.dir.display()),
@@ -285,11 +271,26 @@ impl Importer for PackageImporter {
         let Some(rest) = canonical.as_str().strip_prefix(SCHEME) else {
             let path = PathBuf::from(canonical.as_str());
             self.inputs.borrow_mut().files.insert(path.clone());
-            let loaded = self.fs.load(canonical)?;
-            if let Some(loaded) = &loaded {
-                self.add_library_classes(&path, Some(&loaded.contents));
-            }
-            return Ok(loaded);
+            let contents = match std::fs::read_to_string(&path) {
+                Ok(contents) => contents,
+                // Gone since it was found.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(ImporterError {
+                        message: format!("cannot read {}: {error}", path.display()),
+                    });
+                }
+            };
+            self.add_library_classes(&path, Some(&contents));
+            return Ok(Some(ImporterResult {
+                contents,
+                syntax: match path.extension().and_then(|extension| extension.to_str()) {
+                    Some("sass") => Syntax::Sass,
+                    Some("css") => Syntax::Css,
+                    _ => Syntax::Scss,
+                },
+                source_map_url: None,
+            }));
         };
         let Some((name, FEATURES)) = rest.split_once('/') else {
             return Ok(None);
@@ -337,4 +338,114 @@ fn quote(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory holding `files`, with upper case in its path.
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trug-Importer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    fn compile(
+        entry: &Path,
+        importer: &PackageImporter,
+        inputs: &mut Inputs,
+    ) -> Result<String, crate::Error> {
+        let style = crate::OutputStyle::Expanded;
+        let reporter = crate::Reporter::default();
+        crate::compile_with_importer(entry, importer, style, false, &reporter, inputs)
+            .map(|compiled| compiled.css)
+    }
+
+    /// What a stylesheet loads is recorded, matched to its package and gated by the path the
+    /// rest of trug has for it, upper case included, however deep the load.
+    #[test]
+    fn paths_keep_their_case() {
+        let dir = project(
+            "case",
+            &[
+                ("App.scss", "@use \"pkg:kit\" as kit;\n@use \"Own/Card\";\n"),
+                (
+                    "Own/_Card.scss",
+                    "@use \"Deep/Part\";\n.own-card { a: b }\n",
+                ),
+                ("Own/Deep/_Part.scss", ".own-part { a: b }\n"),
+                (
+                    "Kit/Style/_index.scss",
+                    "@use \"Parts/Button\";\n@use \"Parts/Off\";\n",
+                ),
+                ("Kit/Style/Parts/_Button.scss", ".kit-button { a: b }\n"),
+                ("Kit/Style/Parts/_Off.scss", ".kit-off { a: b }\n"),
+            ],
+        );
+        let style = dir.join("Kit").join("Style");
+        let parts = style.join("Parts");
+        let packages = Packages::new([StylePackage {
+            id: "kit".into(),
+            name: "kit".into(),
+            version: "1.0.0".into(),
+            entry: style.join("_index.scss"),
+            dir: style.clone(),
+            features: BTreeSet::new(),
+            gate: [(parts.join("_Off.scss"), "off".to_owned())].into(),
+            deps: Default::default(),
+            classes: None,
+        }]);
+        let importer = PackageImporter::new(packages, Vec::new());
+        let mut inputs = Inputs::new();
+        let css = compile(&dir.join("App.scss"), &importer, &mut inputs).unwrap();
+        assert!(
+            css.contains(".kit-button") && !css.contains(".kit-off"),
+            "{css}"
+        );
+        let own = dir.join("Own");
+        assert_eq!(
+            inputs.files,
+            [
+                dir.join("App.scss"),
+                own.join("_Card.scss"),
+                own.join("Deep").join("_Part.scss"),
+                style.join("_index.scss"),
+                parts.join("_Button.scss"),
+                parts.join("_Off.scss"),
+            ]
+            .into()
+        );
+        assert_eq!(
+            inputs.dirs,
+            [own.clone(), own.join("Deep"), style, parts].into()
+        );
+        let set = |classes: &[&str]| classes.iter().map(|c| (*c).to_owned()).collect();
+        assert_eq!(importer.library_classes(), set(&["kit-button", "kit-off"]));
+        assert_eq!(importer.app_classes(), set(&["own-card", "own-part"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ambiguous_url_names_the_files() {
+        for load in ["@use", "@import"] {
+            let source = format!("{load} \"part\";\n");
+            let dir = project(
+                "ambiguous",
+                &[("app.scss", &source), ("_part.scss", ""), ("part.scss", "")],
+            );
+            let importer = PackageImporter::without_cargo(Vec::new());
+            let error = compile(&dir.join("app.scss"), &importer, &mut Inputs::new())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not clear which file"), "{error}");
+            assert!(error.contains("_part.scss"), "{error}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
