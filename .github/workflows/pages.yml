@@ -31,7 +31,7 @@ jobs:
           workspaces: |
             .
             site
-      - run: cargo install --path . --locked
+      - uses: udoprog/actions@trug
       - run: trug check -c site/Trug.toml --locked
       - run: trug build -c site/Trug.toml --release --locked --public-url /trug/
       - uses: actions/configure-pages@v6
