@@ -2758,6 +2758,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sockel"
+version = "0.24.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2db2c5591647bc8366c427070f23c2710b7045f06039e65c68195b0a8621d47"
+dependencies = [
+ "js-sys",
+ "sockel-core",
+ "wasm-bindgen",
+ "web-sys",
+ "yew",
+]
+
+[[package]]
 name = "sockel-core"
 version = "0.24.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3289,6 +3302,19 @@ name = "trug-module"
 version = "0.4.0"
 dependencies = [
  "musli",
+]
+
+[[package]]
+name = "trug-site"
+version = "0.0.0"
+dependencies = [
+ "sockel",
+ "trug-include",
+ "trug-manual",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "yew",
 ]
 
 [[package]]

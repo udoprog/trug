@@ -4,8 +4,6 @@ edition = "2024"
 publish = false
 repository = "https://github.com/udoprog/trug"
 
-[workspace]
-
 [dependencies]
 sockel = { version = "0.24.0", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual"] }
 trug-manual = { version = "0.4.0", path = "../crates/trug-manual", default-features = false, features = ["sockel-core024"] }
