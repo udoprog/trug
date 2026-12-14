@@ -419,8 +419,8 @@ fn location(text: &str) -> Option<Location> {
 }
 
 /// The JSON sink's stdout. Children (hooks, wasm-bindgen, wasm-opt) write to the process's
-/// stdout, which would break the stream: on Unix the stream gets its own copy of stdout and
-/// stdout itself becomes stderr, so their output lands where cargo's does.
+/// stdout, which would break the stream: on Unix and Windows the stream gets its own copy of
+/// stdout and stdout itself becomes stderr, so their output lands where cargo's does.
 pub fn stdout() -> io::Result<Box<dyn Write + Send>> {
     #[cfg(unix)]
     {
@@ -433,7 +433,18 @@ pub fn stdout() -> io::Result<Box<dyn Write + Send>> {
         }
         Ok(Box::new(std::fs::File::from(copy)))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Console::{STD_OUTPUT_HANDLE, SetStdHandle};
+        let copy: OwnedHandle = io::stdout().as_handle().try_clone_to_owned()?;
+        // SAFETY: the process's own standard error handle, open for its whole life.
+        if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, io::stderr().as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Box::new(std::fs::File::from(copy)))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(Box::new(io::stdout()))
     }

@@ -56,3 +56,6 @@ webbrowser = "1.2.8"
 [dev-dependencies]
 trug-icons = { path = "crates/trug-icons" }
 wat = "1.263.0"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }

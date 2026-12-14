@@ -12,11 +12,11 @@ a tool that runs trug and shows its progress its own way, as cargo's
 trug build --release --message-format json | while read -r line; do …; done
 ```
 
-Each line is a whole JSON object, written and flushed as it happens. The
-output of the programs trug runs (cargo, hooks, wasm-bindgen, wasm-opt) still
-goes to stderr; on Unix, what they write to stdout goes to stderr too, so
-stdout holds nothing but messages. `--color` still decides whether cargo
-colours its diagnostics, and `-q` still runs cargo with `--quiet`.
+Each line is a whole JSON object, written and flushed as it happens. Everything
+the programs trug runs (cargo, hooks, wasm-bindgen, wasm-opt) print goes to
+stderr, what they write to stdout included, so stdout holds nothing but
+messages. `--color` still decides whether cargo colours its diagnostics, and
+`-q` still runs cargo with `--quiet`.
 
 The exit status is as without the flag: non-zero when the command fails, after
 a `build_failed` message.

@@ -597,8 +597,11 @@ fn not_found_copy_manifest_and_dist_on_stdout() {
     );
 }
 
-/// Each stdout line of `trug build --message-format json` in `site`, parsed, with the status.
-fn json_build(site: &std::path::Path) -> (Vec<serde_json::Value>, std::process::ExitStatus) {
+/// Each stdout line of `trug build --message-format json` in `site`, parsed, with stderr and the
+/// status.
+fn json_build(
+    site: &std::path::Path,
+) -> (Vec<serde_json::Value>, String, std::process::ExitStatus) {
     let output = Command::new(env!("CARGO_BIN_EXE_trug"))
         .current_dir(site)
         .env("TRUG_CACHE_DIR", site.join("cache"))
@@ -612,7 +615,8 @@ fn json_build(site: &std::path::Path) -> (Vec<serde_json::Value>, std::process::
             serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line:?} in\n{stdout}"))
         })
         .collect();
-    (messages, output.status)
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (messages, stderr, output.status)
 }
 
 #[test]
@@ -629,11 +633,16 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     // A hook writing to stdout must not break the stream.
     std::fs::write(
         site.join("Trug.toml"),
-        "[[hooks]]\nstage = \"pre_build\"\ncommand = [\"sh\", \"-c\", \"echo from-hook\"]\n",
+        format!(
+            "[[hooks]]\nstage = \"pre_build\"\ncommand = [{:?}, \"--version\"]\n",
+            env!("CARGO_BIN_EXE_trug")
+        ),
     )
     .unwrap();
-    let (messages, status) = json_build(&site);
+    let (messages, stderr, status) = json_build(&site);
     assert!(status.success(), "{messages:#?}");
+    let from_hook = concat!("trug ", env!("CARGO_PKG_VERSION"));
+    assert!(stderr.lines().any(|l| l == from_hook), "{stderr}");
     let reasons: Vec<&str> = messages
         .iter()
         .map(|m| m["reason"].as_str().unwrap())
@@ -678,7 +687,7 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     assert_eq!(finished["stylesheets"][0]["source"], "a.scss");
 
     std::fs::write(site.join("a.scss"), ".a { b: $x }\n").unwrap();
-    let (messages, status) = json_build(&site);
+    let (messages, _, status) = json_build(&site);
     assert!(!status.success());
     let reasons: Vec<&str> = messages
         .iter()
@@ -701,7 +710,7 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     assert_eq!(failed["location"]["column"], 9);
 
     std::fs::write(site.join("Trug.toml"), "nonsense = [").unwrap();
-    let (messages, status) = json_build(&site);
+    let (messages, _, status) = json_build(&site);
     assert!(!status.success());
     let failed = messages.last().unwrap();
     assert_eq!(failed["reason"], "build_failed", "{failed}");
