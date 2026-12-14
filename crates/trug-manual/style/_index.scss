@@ -1,0 +1,44 @@
+// The colours of highlighted code in the manual, one class per kind of token.
+//
+// Each reads a custom property, such as `--code-keyword`. The default is a hue
+// mixed toward the text's colour, so that it reads on a light and a dark ground.
+
+.trug-code-keyword {
+    color: var(--code-keyword, color-mix(in srgb, #c2358a 65%, currentColor));
+}
+
+.trug-code-name {
+    color: var(--code-name, currentColor);
+}
+
+.trug-code-member {
+    color: var(--code-member, color-mix(in srgb, #7d5bd0 65%, currentColor));
+}
+
+.trug-code-type {
+    color: var(--code-type, color-mix(in srgb, #b06a10 65%, currentColor));
+}
+
+.trug-code-function {
+    color: var(--code-function, color-mix(in srgb, #2474d0 65%, currentColor));
+}
+
+.trug-code-number {
+    color: var(--code-number, color-mix(in srgb, #0b8f9c 65%, currentColor));
+}
+
+.trug-code-string {
+    color: var(--code-string, color-mix(in srgb, #34975a 65%, currentColor));
+}
+
+.trug-code-comment {
+    color: var(--code-comment, color-mix(in srgb, currentColor 70%, transparent));
+}
+
+.trug-code-operator {
+    color: var(--code-operator, color-mix(in srgb, currentColor 70%, transparent));
+}
+
+.trug-code-punctuation {
+    color: var(--code-punctuation, color-mix(in srgb, currentColor 70%, transparent));
+}

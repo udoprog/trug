@@ -20,6 +20,8 @@ startup, or fetches it as JSON, and renders it however it likes.
 - **Ships its images.** A file an image embeds is copied into the site at
   its path in the repository and sized from its header, so the page doesn't
   shift as it loads.
+- **Highlighted code.** Fenced blocks are marked up at build time, with colours
+  in Sass the crate ships, so the page needs no script for it.
 - **Checked.** A link to a page that doesn't exist, to a heading a page
   doesn't have, or an image that can't be read, fails the build and names
   the page and the link.
@@ -54,6 +56,7 @@ the grant to add. `source` is the manual's directory under `root`.
 | `deliver` | `"include"` | `"include"` hands the manual to the app's build as Rust to compile in; `"dist"` writes it to `dist` as JSON to fetch |
 | `out` | `"manual.rs"`, `"manual.json"` with `dist` | the file's path in the include set or in `dist` |
 | `more` | `"More pages"` | the title of the navigation group holding pages the contents don't reach |
+| `highlight` | `true` | marks up [code blocks](#code-blocks) in a known language |
 
 A key not in the table fails the build, so a misspelt one is not ignored.
 
@@ -72,6 +75,48 @@ outside the root fails the build. PNG, GIF, JPEG, WebP and SVG images also
 get `width` and `height` from their header; other formats go without.
 Images with a URL scheme are left alone, and a plain link to an image goes
 to its blob URL like any other file.
+
+<br>
+
+## Code blocks
+
+A fenced block whose language is known, such as `rust`, `toml` or `sh`, is
+highlighted at build time. The language is the block's first word, up to a
+comma, so `rust,no_run` is Rust. A block without a language or with an unknown
+one stays plain, a `fences` template wins, and `highlight = false` turns it
+off.
+
+Each token is a `<span>` with one of these classes, and each class has its
+colour from a custom property:
+
+| class | property |
+|---|---|
+| `trug-code-keyword` | `--code-keyword` |
+| `trug-code-name` | `--code-name` |
+| `trug-code-member` | `--code-member` |
+| `trug-code-type` | `--code-type` |
+| `trug-code-function` | `--code-function` |
+| `trug-code-number` | `--code-number` |
+| `trug-code-string` | `--code-string` |
+| `trug-code-comment` | `--code-comment` |
+| `trug-code-operator` | `--code-operator` |
+| `trug-code-punctuation` | `--code-punctuation` |
+
+The crate ships the rules as Sass. An app that depends on it loads them in its
+stylesheet:
+
+```scss
+@use "pkg:trug-manual" as *;
+```
+
+They set only the colours; the block itself is the app's to style. A property
+that is not set has a default mixed toward the block's text colour, so it reads
+on a light or a dark ground. Without the stylesheet the code looks plain.
+
+sockel's code editor uses the same properties, so an app that sets them for one
+has them in the manual too. Its values follow the page's text colour; where the
+manual's blocks have a ground of their own, set the properties for that ground,
+or to `initial` for the defaults.
 
 <br>
 

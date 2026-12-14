@@ -619,14 +619,23 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sockel"
-version = "0.23.1"
+version = "0.24.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7e85798bcc2753f4c46559cf56ef389da56ff028ed7e22cb06c93a3c0f78bc"
+checksum = "aa674b1f476d6a50b67d2dfd1d878a4ba660c8461c01e9441c98430939523607"
 dependencies = [
  "js-sys",
- "trug-manual",
+ "sockel-core",
  "wasm-bindgen",
  "web-sys",
+ "yew",
+]
+
+[[package]]
+name = "sockel-core"
+version = "0.24.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32598c4b07286350c3d18cc46ef923ed651f00564b7f7a142bb0d40c951f9c0c"
+dependencies = [
  "yew",
 ]
 
@@ -805,9 +814,11 @@ version = "0.2.0"
 
 [[package]]
 name = "trug-manual"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "167cf7fb73b5842a95ef4914dd20ef96293ff8803dce16e5cde00b89ae15d650"
+version = "0.4.0"
+dependencies = [
+ "sockel-core",
+ "yew",
+]
 
 [[package]]
 name = "trug-site"

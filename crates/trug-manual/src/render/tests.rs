@@ -42,6 +42,7 @@ fn render_reading(
         groups: &[],
         fences: &empty,
         schemes: &empty,
+        highlight: true,
     };
     let mut read = |path: &str| {
         reads.push(path.to_owned());
@@ -637,6 +638,7 @@ fn render_headers(
         groups: &groups,
         fences: &fences,
         schemes: &schemes,
+        highlight: true,
     };
     let mut reads = Vec::new();
     let mut read = |path: &str| {
@@ -871,6 +873,7 @@ fn without_headers_schemes_and_fences_still_apply() {
         groups: &[],
         fences: &fences,
         schemes: &empty,
+        highlight: true,
     };
     let files = [(
         String::from("README.md"),
@@ -880,4 +883,96 @@ fn without_headers_schemes_and_fences_still_apply() {
         .unwrap()
         .manual;
     assert!(page(&manual, "").html.contains("<i>y</i>"));
+}
+
+/// The html of the page `README.md` holding `body`.
+fn code(body: &str, fences: &BTreeMap<String, Template>, highlight: bool) -> String {
+    let options = Options {
+        prefix: "#/manual/",
+        source: "manual",
+        blob: None,
+        more: "More",
+        header: None,
+        groups: &[],
+        fences,
+        schemes: &BTreeMap::new(),
+        highlight,
+    };
+    let files = [(String::from("README.md"), body.to_owned())];
+    let rendered = manual(&files, &options, &mut |path| Err(path.to_owned())).unwrap();
+    page(&rendered.manual, "").html.clone()
+}
+
+/// What pulldown-cmark alone makes of `body`.
+fn plain(body: &str) -> String {
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, Parser::new_ext(body, markdown()));
+    html
+}
+
+#[test]
+fn rust_is_highlighted() {
+    assert_eq!(
+        code(
+            "```rust,no_run\nfn f() {} // <x> & \"y\"\n```\n",
+            &BTreeMap::new(),
+            true
+        ),
+        "<pre><code class=\"language-rust,no_run\">\
+         <span class=\"trug-code-keyword\">fn</span> \
+         <span class=\"trug-code-function\">f</span>\
+         <span class=\"trug-code-punctuation\">()</span> \
+         <span class=\"trug-code-punctuation\">{}</span> \
+         <span class=\"trug-code-comment\">// &lt;x&gt; &amp; \"y\"\n</span>\
+         </code></pre>\n"
+    );
+}
+
+#[test]
+fn toml_is_highlighted() {
+    assert_eq!(
+        code("```toml\n[a]\nb = \"c\"\n```\n", &BTreeMap::new(), true),
+        "<pre><code class=\"language-toml\">\
+         <span class=\"trug-code-punctuation\">[</span>\
+         <span class=\"trug-code-type\">a</span>\
+         <span class=\"trug-code-punctuation\">]</span>\n\
+         <span class=\"trug-code-member\">b</span> \
+         <span class=\"trug-code-punctuation\">=</span> \
+         <span class=\"trug-code-string\">\"c\"</span>\n\
+         </code></pre>\n"
+    );
+}
+
+#[test]
+fn other_blocks_stay_plain() {
+    for body in [
+        "```\na < b && \"c\"\n```\n",
+        "```text\nfn main() {}\n```\n",
+        "```nosuch\nfn main() {}\n\n\tx\n```\n",
+        "```,rust\nfn main() {}\n```\n",
+        "```rust\n```\n",
+        "    fn main() {}\n",
+        "> ```nosuch\n> a\n> b\n> ```\n\nAfter.\n",
+    ] {
+        assert_eq!(code(body, &BTreeMap::new(), true), plain(body), "{body}");
+    }
+}
+
+#[test]
+fn highlighting_turns_off() {
+    let body = "```rust\nfn main() {}\n```\n";
+    assert_eq!(code(body, &BTreeMap::new(), false), plain(body));
+    assert_ne!(code(body, &BTreeMap::new(), true), plain(body));
+}
+
+#[test]
+fn fences_win_over_highlighting() {
+    let fences = BTreeMap::from([(
+        String::from("rust"),
+        Template {
+            html: String::from("<i>{name}</i>"),
+            file: None,
+        },
+    )]);
+    assert_eq!(code("```rust\nfn\n```\n", &fences, true), "<i>fn</i>");
 }

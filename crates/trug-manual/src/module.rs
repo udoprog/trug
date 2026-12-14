@@ -27,6 +27,8 @@ struct Config {
     fences: Option<BTreeMap<String, BTreeMap<String, String>>>,
     #[musli(default)]
     schemes: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[musli(default)]
+    highlight: Option<bool>,
 }
 
 /// `table`'s value for each of `keys`, failing on any other key, so a
@@ -144,6 +146,7 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         groups: &groups,
         fences: &fences,
         schemes: &schemes,
+        highlight: config.highlight.unwrap_or(true),
     };
 
     let render::Rendered { manual, files } =

@@ -3,6 +3,7 @@
 // manual's frame. Every class starts `site-`.
 
 @use "sockel" as p;
+@use "pkg:trug-manual" as *;
 
 @mixin light {
     --bg: #fafaf8;
@@ -161,4 +162,11 @@ a {
     max-width: var(--site-width);
     margin: 0 auto;
     padding: var(--space-6) var(--space-5);
+
+    // sockel mixes these toward the page's text, which is dark in the light
+    // theme; code blocks are always on a dark ground. Unset, trug-manual's
+    // defaults mix toward the block's own text.
+    @each $kind in keyword, name, member, type, function, number, string, comment, operator, punctuation {
+        --code-#{$kind}: initial;
+    }
 }

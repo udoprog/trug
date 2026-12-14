@@ -6,7 +6,10 @@ use pulldown_cmark::{
 
 use crate::{Group, Item, Manual, Page};
 
+mod highlight;
 mod size;
+
+use self::highlight::Highlighter;
 
 const README: &str = "README.md";
 
@@ -28,6 +31,8 @@ pub(crate) struct Options<'a> {
     pub(crate) fences: &'a BTreeMap<String, Template>,
     /// HTML for images, by the scheme of their URL.
     pub(crate) schemes: &'a BTreeMap<String, Template>,
+    /// Whether fenced blocks in a known language are highlighted.
+    pub(crate) highlight: bool,
 }
 
 /// The header fields that carry a page's route, title and group.
@@ -112,6 +117,21 @@ fn escape(text: &str) -> String {
     }
 
     out
+}
+
+/// The text of the code block `source` is in, up to and with its end.
+fn block_text<'e>(source: &mut impl Iterator<Item = Event<'e>>) -> String {
+    let mut text = String::new();
+
+    for event in source {
+        match event {
+            Event::End(TagEnd::CodeBlock) => break,
+            Event::Text(t) => text.push_str(&t),
+            _ => {}
+        }
+    }
+
+    text
 }
 
 /// `template` for `name` and `alt`, reading its file through `read`.
@@ -836,6 +856,7 @@ pub(crate) fn manual(
     let mut rewritten = BTreeMap::new();
     let mut images = BTreeMap::<String, Result<Image, String>>::new();
     let mut texts = BTreeMap::<String, Result<String, String>>::new();
+    let mut highlighter = None::<Highlighter>;
 
     for (path, parsed) in &site.pages {
         let broken_link = |dest: &str, reason: &str| {
@@ -855,16 +876,7 @@ pub(crate) fn manual(
 
                     if let Some(template) = options.fences.get(lang) {
                         let lang = lang.to_owned();
-                        let mut text = String::new();
-
-                        for event in source.by_ref() {
-                            match event {
-                                Event::End(TagEnd::CodeBlock) => break,
-                                Event::Text(t) => text.push_str(&t),
-                                _ => {}
-                            }
-                        }
-
+                        let text = block_text(&mut source);
                         let name = text.trim();
                         let html = expand(template, name, "", &mut |file| {
                             read_text(&mut texts, read, file)
@@ -878,6 +890,37 @@ pub(crate) fn manual(
                         });
 
                         events.push(Event::Html(CowStr::from(html)));
+                        continue;
+                    }
+
+                    if options.highlight {
+                        // `rust,no_run` is Rust.
+                        let lang = lang.split(',').next().unwrap_or_default().to_owned();
+                        let text = block_text(&mut source);
+                        let runs = highlighter
+                            .get_or_insert_with(Highlighter::new)
+                            .runs(&lang, &text)
+                            .unwrap_or_else(|| vec![(None, text)]);
+
+                        events.push(event);
+
+                        for (token, text) in runs {
+                            let text = Event::Text(CowStr::from(text));
+
+                            match token {
+                                Some(token) => events.extend([
+                                    Event::InlineHtml(CowStr::from(format!(
+                                        "<span class=\"{}\">",
+                                        token.class()
+                                    ))),
+                                    text,
+                                    Event::InlineHtml(CowStr::Borrowed("</span>")),
+                                ]),
+                                None => events.push(text),
+                            }
+                        }
+
+                        events.push(Event::End(TagEnd::CodeBlock));
                         continue;
                     }
                 }
