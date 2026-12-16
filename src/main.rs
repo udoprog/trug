@@ -1,4 +1,5 @@
 mod json;
+mod steps;
 mod term;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -8,6 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use fanfare::{App, Cell, Diagnostic, List, Scope, Table};
+use steps::Steps;
 use term::Term;
 use trug::{CssRequest, OutputStyle, Query};
 
@@ -17,15 +20,8 @@ use trug::{CssRequest, OutputStyle, Query};
     about = "Builds an app's CSS from its Sass and the Sass its crates ship"
 )]
 struct Cli {
-    /// When to colour output; `auto` colours a terminal unless `NO_COLOR` is set.
-    #[arg(long, value_enum, default_value_t = term::Color::Auto, global = true)]
-    color: term::Color,
-    /// Print only warnings and errors.
-    #[arg(short, long, global = true, conflicts_with = "verbose")]
-    quiet: bool,
-    /// Also print the commands trug runs and the tools it uses.
-    #[arg(short, long, global = true)]
-    verbose: bool,
+    #[command(flatten)]
+    flags: fanfare::Flags,
     #[command(subcommand)]
     command: Command,
 }
@@ -222,13 +218,18 @@ impl From<CargoArgs> for Query {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let options = term::Options::stderr(cli.color, cli.quiet, cli.verbose);
+    let options = term::Options::stderr(&cli.flags);
     let (format, name) = match &cli.command {
         Command::Build { message_format, .. } => (*message_format, "build"),
         Command::Check { message_format, .. } => (*message_format, "check"),
         Command::Serve { message_format, .. } => (*message_format, "serve"),
         _ => (json::MessageFormat::Human, ""),
     };
+    let serve = matches!(cli.command, Command::Serve { .. });
+    if format == json::MessageFormat::Human && !serve {
+        let app = App::builder("trug").flags(cli.flags).start();
+        return app.run(|scope| run(cli.command, scope, options));
+    }
     let term = match format {
         json::MessageFormat::Human => Term::new(Box::new(std::io::stderr()), options),
         json::MessageFormat::Json => match json::stdout() {
@@ -240,7 +241,7 @@ fn main() -> ExitCode {
         },
     };
     term.hello(name);
-    match run(cli.command, &term) {
+    match run_term(cli.command, &term) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             term.failed(&error_chain(error.as_ref()));
@@ -264,8 +265,22 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Error>> {
-    let quiet = term.options().quiet;
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+
+/// Runs a command under fanfare: everything but `serve` and `--message-format json`.
+fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCode> {
+    let request =
+        |config, root, query, release, jobs, public_url, reporter| trug::build::BuildRequest {
+            config,
+            root,
+            query,
+            release,
+            jobs,
+            public_url,
+            quiet: options.quiet,
+            color: options.color,
+            reporter,
+        };
     match command {
         Command::Css {
             entry,
@@ -279,17 +294,20 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 Style::Expanded => OutputStyle::Expanded,
                 Style::Compressed => OutputStyle::Compressed,
             };
-            let css = trug::build_css(&CssRequest {
-                query: cargo.into(),
-                entry,
-                load_paths,
-                style,
-                source_map: embed_source_map,
-                reporter: term.reporter(),
+            let name = format!("compiling {}", entry.display());
+            let css = scope.step(name).run(|scope| {
+                trug::build_css(&CssRequest {
+                    query: cargo.into(),
+                    entry,
+                    load_paths,
+                    style,
+                    source_map: embed_source_map,
+                    reporter: Steps::new(scope).reporter(),
+                })
             })?;
             match out {
                 Some(out) => trug::write_atomic(&out, &css)?,
-                None => print!("{css}"),
+                None => scope.print(List::new([css.strip_suffix('\n').unwrap_or(&css)])),
             }
         }
         Command::Build {
@@ -301,7 +319,423 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, dist, Some(term))?;
+            let (config, root) = load_config(config, dist, warn(scope))?;
+            let report = scope.step("build").run(|scope| {
+                let report = trug::build::build(&request(
+                    config,
+                    root,
+                    cargo.into(),
+                    release,
+                    jobs,
+                    public_url,
+                    Steps::new(scope).reporter(),
+                ))?;
+                built(scope, &report, release);
+                Ok::<_, trug::build::Error>(report)
+            })?;
+            print_report(scope, &report);
+            // The last line on stdout, for scripts: `dist=$(trug build | tail -n 1)`.
+            scope.print(List::new([report.dist.display().to_string()]));
+        }
+        Command::Check {
+            config,
+            inventory,
+            message_format: _,
+            cargo,
+        } => {
+            let (config, root) = load_config(config, None, warn(scope))?;
+            return scope
+                .step("check")
+                .run(|scope| check(scope, config, root, cargo, inventory, options));
+        }
+        Command::Serve { .. } => {
+            return Err("`trug serve` runs on its own".into());
+        }
+        Command::Clean {
+            config,
+            dist,
+            cargo,
+            manifest_path,
+            tools,
+        } => {
+            let (config, root) = load_config(config, dist, warn(scope))?;
+            let dist = config.paths(&root).dist;
+            if let Ok(canonical) = dist.canonicalize() {
+                let cwd = std::env::current_dir()?.canonicalize()?;
+                if root.canonicalize()?.starts_with(&canonical) || cwd.starts_with(&canonical) {
+                    return Err(format!(
+                        "refusing to remove {}: it contains the project",
+                        dist.display()
+                    )
+                    .into());
+                }
+            }
+            let mut removed = Vec::new();
+            for path in trug::dist::clean(&dist)? {
+                removed.push(shown_path(&root, &path));
+            }
+            let query = Query {
+                manifest_path: manifest_path.clone(),
+                ..Query::default()
+            };
+            let modules =
+                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
+            if trug::dist::remove(&modules.dir)? {
+                removed.push(shown_path(&root, &modules.dir));
+            }
+            if cargo {
+                scope.step("cargo clean").run(|scope| {
+                    let mut command = std::process::Command::new("cargo");
+                    command.arg("clean");
+                    if let Some(manifest_path) = manifest_path {
+                        command.arg("--manifest-path").arg(manifest_path);
+                    }
+                    if options.quiet {
+                        command.arg("--quiet");
+                    }
+                    let terminal = scope.interactive();
+                    let status = command.status()?;
+                    drop(terminal);
+                    if !status.success() {
+                        return Err(format!("`cargo clean` failed: {status}").into());
+                    }
+                    Ok::<_, Box<dyn std::error::Error>>(())
+                })?;
+            }
+            if tools {
+                let cache = trug::build::cache_dir();
+                if trug::dist::remove(&cache)? {
+                    removed.push(cache.display().to_string());
+                }
+            }
+            if removed.is_empty() {
+                scope.result("nothing to remove");
+            } else {
+                scope.print(List::new(removed));
+            }
+        }
+        Command::Update => {
+            let update = scope.step("updating trug").run(|scope| {
+                trug::update::update(&Steps::new(scope).reporter())
+                    .map_err(Box::<dyn std::error::Error>::from)
+            })?;
+            scope.print(List::new([update.to_string()]));
+        }
+        Command::Modules {
+            command:
+                ModulesCommand::Update {
+                    package,
+                    config,
+                    manifest_path,
+                    offline,
+                },
+        } => {
+            let (config, root) = load_config(config, None, warn(scope))?;
+            let query = Query {
+                manifest_path,
+                offline,
+                ..Query::default()
+            };
+            let workspace =
+                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
+            scope.step("updating modules").run(|scope| {
+                // cargo writes to the terminal while it resolves the modules.
+                let _terminal = scope.interactive();
+                workspace.update(&config.modules, package.as_deref(), &query)
+            })?;
+            scope.print(List::new([shown_path(&root, &workspace.lock_path())]));
+        }
+        Command::Modules {
+            command: ModulesCommand::Outdated { config },
+        } => {
+            let (config, root) = load_config(config, None, warn(scope))?;
+            let rows = scope
+                .step("checking modules")
+                .run(|_| trug::modules::outdated::outdated(&root, &config.modules))?;
+            outdated(scope, &rows);
+        }
+        Command::Packages { cargo } => {
+            let mut table = Table::new()
+                .column("package")
+                .column("version")
+                .column("features")
+                .column("directory");
+            for package in Query::from(cargo).packages()?.iter() {
+                let features = package.features.iter().cloned().collect::<Vec<_>>();
+                table.row([
+                    Cell::from(package.name.as_str()),
+                    Cell::from(package.version.to_string()),
+                    Cell::from(features.join(", ")),
+                    Cell::from(package.dir.display().to_string()),
+                ]);
+            }
+            scope.print(table);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows the config file's warnings on `scope`.
+fn warn(scope: &Scope) -> impl Fn(&str) + '_ {
+    move |warning| {
+        scope.warning(warning);
+    }
+}
+
+/// `trug check`: its findings are diagnostics, and fail the command without being an error.
+fn check(
+    scope: &Scope,
+    config: trug::config::Config,
+    root: PathBuf,
+    cargo: CargoArgs,
+    inventory: Option<PathBuf>,
+    options: term::Options,
+) -> Result<ExitCode> {
+    let report = trug::check::check(&trug::build::BuildRequest {
+        config,
+        root,
+        query: cargo.into(),
+        release: false,
+        jobs: None,
+        public_url: None,
+        quiet: options.quiet,
+        color: options.color,
+        reporter: Steps::new(scope).reporter(),
+    })?;
+    if let Some(path) = inventory {
+        trug::write_atomic(&path, &report.inventory())?;
+    }
+    if options.verbose {
+        let single = report.single_use();
+        let mut table = Table::new().column("class").number("uses").column("note");
+        for (class, uses) in &report.uses {
+            let pruned = report.pruned.contains(class);
+            let note = match (single.contains(&class.as_str()), pruned) {
+                (true, true) => "single-use, pruned",
+                (true, false) => "single-use",
+                (false, true) => "pruned",
+                (false, false) => "",
+            };
+            table.row([
+                Cell::from(format!(".{class}")),
+                Cell::from(*uses),
+                Cell::from(note),
+            ]);
+        }
+        for class in report
+            .pruned
+            .iter()
+            .filter(|c| !report.uses.contains_key(*c))
+        {
+            table.row([
+                Cell::from(format!(".{class}")),
+                Cell::from(0usize),
+                Cell::from("pruned"),
+            ]);
+        }
+        scope.print(table);
+    }
+    let findings = report.findings();
+    for finding in &findings {
+        scope.emit(Diagnostic::error(finding));
+    }
+    let classes = match &report.library {
+        Some(library) => library.styled.len(),
+        None => report.uses.len(),
+    };
+    if !findings.is_empty() {
+        return Ok(ExitCode::FAILURE);
+    }
+    match &report.library {
+        Some(library) => scope.result(format_args!(
+            "{} constants in {} against {classes} classes of {}",
+            library.constants, library.module, library.name
+        )),
+        None => scope.result(format_args!(
+            "{} classes against {} Rust files, {} single-use",
+            report.uses.len(),
+            report.files.len(),
+            report.single_use().len()
+        )),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What a finished build says about itself: its profile and the steps it reused, and why
+/// wasm-opt didn't run when it didn't.
+fn built(scope: &Scope, report: &trug::build::Report, release: bool) {
+    use trug::build::WasmOpt;
+
+    let skipped = match report.wasm_opt {
+        WasmOpt::DevBuild => Some("dev build"),
+        WasmOpt::Disabled => Some("[build] wasm_opt = false"),
+        WasmOpt::Missing => Some("no wasm-opt found"),
+        WasmOpt::NoApp => Some("no Rust app"),
+        WasmOpt::Ran | WasmOpt::Cached => None,
+    };
+    if let Some(reason) = skipped {
+        scope.step("optimizing wasm").skip(reason);
+    }
+    let profile = if release { "release" } else { "dev" };
+    match term::reused(&report.reused) {
+        reused if reused.is_empty() => scope.result(profile),
+        reused => scope.result(format_args!("{profile}, reused {reused}")),
+    }
+}
+
+/// The files a build wrote, with their gzipped sizes, then its stylesheets and modules.
+fn print_report(scope: &Scope, report: &trug::build::Report) {
+    use trug::build::{OutputKind, WasmOpt};
+
+    let mut files = Table::new()
+        .column("kind")
+        .column("file")
+        .number("size")
+        .number("gzip")
+        .column("note");
+    let gzips = term::gzip_sizes(report);
+    for (file, gzip) in report.files.iter().zip(gzips) {
+        let mut name = file.path.display().to_string();
+        let note = match file.kind {
+            OutputKind::Assets(count) => {
+                name.push('/');
+                let plural = if count == 1 { "" } else { "s" };
+                format!("{count} file{plural}")
+            }
+            OutputKind::Wasm => match (report.wasm_opt, report.wasm_unoptimized) {
+                (WasmOpt::Ran, Some(before)) => {
+                    format!("wasm-opt -Oz from {}", fanfare::bytes(before))
+                }
+                (WasmOpt::Cached, Some(before)) => {
+                    format!("wasm-opt -Oz from {}, cached", fanfare::bytes(before))
+                }
+                (WasmOpt::Ran, None) => "wasm-opt -Oz".to_owned(),
+                (WasmOpt::Cached, None) => "wasm-opt -Oz, cached".to_owned(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        files.row([
+            Cell::from(term::kind(file.kind)),
+            Cell::from(name),
+            Cell::bytes(file.size),
+            gzip.map_or_else(|| Cell::from("-"), Cell::bytes),
+            Cell::from(note),
+        ]);
+    }
+    scope.print(files);
+    if !report.stylesheets.is_empty() {
+        let mut table = Table::new()
+            .column("stylesheet")
+            .number("size")
+            .column("pruned");
+        for stylesheet in &report.stylesheets {
+            let pruned = match &stylesheet.pruned {
+                Some(pruned) if pruned.rules > 0 || !pruned.classes.is_empty() => format!(
+                    "{} {}, {} {}, {}",
+                    pruned.classes.len(),
+                    if pruned.classes.len() == 1 {
+                        "class"
+                    } else {
+                        "classes"
+                    },
+                    pruned.rules,
+                    if pruned.rules == 1 { "rule" } else { "rules" },
+                    fanfare::bytes(pruned.bytes)
+                ),
+                _ => String::new(),
+            };
+            table.row([
+                Cell::from(stylesheet.source.display().to_string()),
+                Cell::bytes(stylesheet.size),
+                Cell::from(pruned),
+            ]);
+        }
+        scope.print(table);
+    }
+    if !report.modules.is_empty() {
+        let mut table = Table::new().column("module").column("from").column("note");
+        for module in &report.modules {
+            let mut notes = Vec::new();
+            if module.cached {
+                notes.push("output cached".to_owned());
+            }
+            match module.denied.len() {
+                0 => {}
+                1 => notes.push("1 call denied".to_owned()),
+                n => notes.push(format!("{n} calls denied")),
+            }
+            table.row([
+                Cell::from(module.name.as_str()),
+                Cell::from(module.obtained.to_string()),
+                Cell::from(notes.join(", ")),
+            ]);
+        }
+        scope.print(table);
+    }
+}
+
+/// `trug modules outdated`'s table, and what to do about it.
+fn outdated(scope: &Scope, rows: &[trug::modules::outdated::Outdated]) {
+    if rows.is_empty() {
+        scope.result("no modules from crates.io");
+        return;
+    }
+    let none = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    let mut table = Table::new()
+        .column("package")
+        .column("requirement")
+        .column("locked")
+        .column("compatible")
+        .column("latest");
+    for row in rows {
+        table.row([
+            row.package.clone(),
+            row.requirement.clone(),
+            none(&row.locked),
+            none(&row.compatible),
+            none(&row.latest),
+        ]);
+    }
+    scope.print(table);
+    let updatable = rows.iter().filter(|r| r.updatable()).count();
+    if updatable > 0 {
+        scope
+            .warning(format_args!(
+                "{updatable} module(s) can move to a newer compatible version"
+            ))
+            .hint("run `trug modules update`");
+    }
+    for row in rows.iter().filter(|r| r.behind_requirement()) {
+        scope
+            .warning(format_args!(
+                "{} {} is out of `version = \"{}\"`",
+                row.package,
+                none(&row.latest),
+                row.requirement
+            ))
+            .hint("raise it in Trug.toml to use it");
+    }
+    if updatable == 0 && !rows.iter().any(|r| r.behind_requirement()) {
+        scope.result("every module is at its newest version");
+    }
+}
+
+/// Runs what keeps trug's own output: `serve`, and `build` and `check` with
+/// `--message-format json`.
+fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
+    let quiet = term.options().quiet;
+    match command {
+        Command::Build {
+            config,
+            dist,
+            release,
+            jobs,
+            public_url,
+            message_format: _,
+            cargo,
+        } => {
+            let (config, root) = load_config(config, dist, |w| term.warning(w))?;
             let start = Instant::now();
             let report = trug::build::build(&trug::build::BuildRequest {
                 config,
@@ -315,11 +749,6 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 reporter: term.reporter(),
             })?;
             term.finished(&report, release, start.elapsed(), true);
-            // The one line on stdout, for scripts: `dist=$(trug build | tail -n 1)`. Under
-            // JSON, `build_finished` names dist instead.
-            if !term.is_json() {
-                println!("{}", report.dist.display());
-            }
         }
         Command::Check {
             config,
@@ -327,7 +756,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, None, Some(term))?;
+            let (config, root) = load_config(config, None, |w| term.warning(w))?;
             let report = trug::check::check(&trug::build::BuildRequest {
                 config,
                 root,
@@ -341,17 +770,6 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             })?;
             if let Some(path) = inventory {
                 trug::write_atomic(&path, &report.inventory())?;
-            }
-            if term.options().verbose {
-                for (class, uses) in &report.uses {
-                    term.status("Uses", &format!("{uses:>4} .{class}"));
-                }
-                for class in report.single_use() {
-                    term.status("Single-use", &format!(".{class}"));
-                }
-                for class in &report.pruned {
-                    term.status("Pruned", &format!(".{class}"));
-                }
             }
             let findings = report.findings();
             for finding in &findings {
@@ -410,7 +828,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
             };
             let dist_flag = dist.is_some();
             // The first build reads the file again and gives its warnings.
-            let (config, root) = load_config(config, dist, None)?;
+            let (config, root) = load_config(config, dist, |_| {})?;
             let startup = config.clone();
             let serve = config.serve.clone();
             let proxies = config.proxy.clone();
@@ -422,7 +840,7 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 release,
                 jobs,
                 public_url,
-                quiet,
+                quiet: term.options().quiet,
                 color: term.options().color,
                 reporter: term.reporter(),
             };
@@ -515,156 +933,9 @@ fn run(command: Command, term: &Arc<Term>) -> Result<(), Box<dyn std::error::Err
                 Ok::<_, Box<dyn std::error::Error>>(())
             })?;
         }
-        Command::Clean {
-            config,
-            dist,
-            cargo,
-            manifest_path,
-            tools,
-        } => {
-            let (config, root) = load_config(config, dist, Some(term))?;
-            let dist = config.paths(&root).dist;
-            if let Ok(canonical) = dist.canonicalize() {
-                let cwd = std::env::current_dir()?.canonicalize()?;
-                if root.canonicalize()?.starts_with(&canonical) || cwd.starts_with(&canonical) {
-                    return Err(format!(
-                        "refusing to remove {}: it contains the project",
-                        dist.display()
-                    )
-                    .into());
-                }
-            }
-            for path in trug::dist::clean(&dist)? {
-                term.status("Removed", &shown_path(&root, &path));
-            }
-            let query = Query {
-                manifest_path: manifest_path.clone(),
-                ..Query::default()
-            };
-            let modules =
-                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
-            if trug::dist::remove(&modules.dir)? {
-                term.status("Removed", &shown_path(&root, &modules.dir));
-            }
-            if cargo {
-                let mut command = std::process::Command::new("cargo");
-                command.arg("clean");
-                if let Some(manifest_path) = manifest_path {
-                    command.arg("--manifest-path").arg(manifest_path);
-                }
-                if quiet {
-                    command.arg("--quiet");
-                }
-                let status = command.status()?;
-                if !status.success() {
-                    return Err(format!("`cargo clean` failed: {status}").into());
-                }
-            }
-            if tools {
-                let cache = trug::build::cache_dir();
-                if trug::dist::remove(&cache)? {
-                    term.status("Removed", &cache.display().to_string());
-                }
-            }
-        }
-        Command::Update => trug::update::update(&term.reporter())?,
-        Command::Modules {
-            command:
-                ModulesCommand::Update {
-                    package,
-                    config,
-                    manifest_path,
-                    offline,
-                },
-        } => {
-            let (config, root) = load_config(config, None, Some(term))?;
-            let query = Query {
-                manifest_path,
-                offline,
-                ..Query::default()
-            };
-            let workspace =
-                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
-            workspace.update(&config.modules, package.as_deref(), &query)?;
-            term.status("Updated", &shown_path(&root, &workspace.lock_path()));
-        }
-        Command::Modules {
-            command: ModulesCommand::Outdated { config },
-        } => {
-            let (config, root) = load_config(config, None, Some(term))?;
-            let rows = trug::modules::outdated::outdated(&root, &config.modules)?;
-            print_outdated(&rows, term);
-        }
-        Command::Packages { cargo } => {
-            for package in Query::from(cargo).packages()?.iter() {
-                let features = package.features.iter().cloned().collect::<Vec<_>>();
-                println!(
-                    "{} {} {} [{}]",
-                    package.name,
-                    package.version,
-                    package.dir.display(),
-                    features.join(", ")
-                );
-            }
-        }
+        _ => return Err("only `serve`, and `build` and `check` with JSON, run here".into()),
     }
     Ok(())
-}
-
-/// Prints `trug modules outdated`'s table to stdout and what to do about it to `term`.
-fn print_outdated(rows: &[trug::modules::outdated::Outdated], term: &Term) {
-    if rows.is_empty() {
-        term.status("Checked", "no modules from crates.io");
-        return;
-    }
-    let none = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-    let mut table = vec![[
-        "Package".to_owned(),
-        "Requirement".to_owned(),
-        "Locked".to_owned(),
-        "Compatible".to_owned(),
-        "Latest".to_owned(),
-    ]];
-    for row in rows {
-        table.push([
-            row.package.clone(),
-            row.requirement.clone(),
-            none(&row.locked),
-            none(&row.compatible),
-            none(&row.latest),
-        ]);
-    }
-    let mut widths = [0; 5];
-    for line in &table {
-        for (width, cell) in widths.iter_mut().zip(line) {
-            *width = (*width).max(cell.len());
-        }
-    }
-    for line in &table {
-        let cells = line
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .collect::<Vec<_>>();
-        println!("{}", cells.join("  ").trim_end());
-    }
-    let updatable = rows.iter().filter(|r| r.updatable()).count();
-    if updatable > 0 {
-        term.warning(&format!(
-            "{updatable} module(s) can move to a newer compatible version: run `trug modules update`"
-        ));
-    }
-    for row in rows.iter().filter(|r| r.behind_requirement()) {
-        term.warning(&format!(
-            "{} {} is out of `version = \"{}\"`; raise it in Trug.toml to use it",
-            row.package,
-            none(&row.latest),
-            row.requirement
-        ));
-    }
-    if updatable == 0 && !rows.iter().any(|r| r.behind_requirement()) {
-        term.status("Checked", "every module is at its newest version");
-    }
 }
 
 /// The Trug.toml `config` names, else the one in the current directory, which
@@ -676,22 +947,20 @@ fn config_path(config: Option<&PathBuf>) -> PathBuf {
 }
 
 /// Reads the config file and returns it with the project root, the file's directory. Its
-/// warnings go to `term` when given.
+/// warnings go to `warn`.
 fn load_config(
     config: Option<PathBuf>,
     dist: Option<PathBuf>,
-    term: Option<&Term>,
-) -> Result<(trug::config::Config, PathBuf), Box<dyn std::error::Error>> {
+    warn: impl Fn(&str),
+) -> Result<(trug::config::Config, PathBuf)> {
     let explicit = config.is_some();
     let path = config_path(config.as_ref());
     if explicit && !path.exists() {
         return Err(format!("config file not found: {}", path.display()).into());
     }
     let loaded = trug::config::read(&path, !explicit)?;
-    if let Some(term) = term {
-        for warning in &loaded.warnings {
-            term.warning(warning);
-        }
+    for warning in &loaded.warnings {
+        warn(warning);
     }
     let root = match &loaded.path {
         Some(path) => std::path::absolute(path)?
@@ -1167,9 +1436,9 @@ mod tests {
     #[test]
     fn output_flags_are_global() {
         let cli = Cli::try_parse_from(["trug", "build", "-v", "--color", "never"]).unwrap();
-        assert!(cli.verbose && !cli.quiet && cli.color == term::Color::Never);
-        let cli = Cli::try_parse_from(["trug", "-q", "serve"]).unwrap();
-        assert!(cli.quiet);
-        assert!(Cli::try_parse_from(["trug", "build", "-q", "-v"]).is_err());
+        assert!(cli.flags.verbose && !cli.flags.quiet);
+        assert_eq!(cli.flags.color, Some(fanfare::ColorChoice::Never));
+        let cli = Cli::try_parse_from(["trug", "-q", "serve", "--plain"]).unwrap();
+        assert!(cli.flags.quiet && cli.flags.plain);
     }
 }

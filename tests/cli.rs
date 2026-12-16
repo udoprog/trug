@@ -64,9 +64,19 @@ fn packages_lists_features() {
     let output = cargo_args(trug().arg("packages")).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("dep-a 1.0.0"), "{text}");
-    assert!(text.contains("[base]"), "{text}");
-    assert!(text.contains("custom-b 0.3.0"), "{text}");
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with(&["dep-a", "1.0.0", "base"])),
+        "{text}"
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with(&["custom-b", "0.3.0"])),
+        "{text}"
+    );
 }
 
 #[test]
@@ -127,11 +137,11 @@ fn clean_reads_trunk_toml_with_warnings() {
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("warning: reading trunk's Trunk.toml; rename it to Trug.toml"),
+        stderr.contains("reading trunk's Trunk.toml; rename it to Trug.toml"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("warning: Trunk.toml: `build.public_url` is not supported by trug"),
+        stderr.contains("Trunk.toml: `build.public_url` is not supported by trug"),
         "{stderr}"
     );
     assert!(stderr.contains("`tools`"), "{stderr}");
@@ -169,7 +179,7 @@ fn clean_prefers_trug_toml_and_warns_trunk_toml_is_ignored() {
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("warning: ignoring Trunk.toml: Trug.toml is used instead"),
+        stderr.contains("ignoring Trunk.toml: Trug.toml is used instead"),
         "{stderr}"
     );
     assert!(!dir.join("out").exists());

@@ -27,6 +27,16 @@ fn run(site: &std::path::Path) -> Output {
         .unwrap()
 }
 
+/// The lines of the summary on stdout which are `row`, words separated by one space, or start
+/// with it.
+fn module_rows(stdout: &str, row: &str) -> usize {
+    stdout
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| line == row || line.starts_with(&format!("{row} ")))
+        .count()
+}
+
 fn build(site: &std::path::Path) -> Output {
     let output = run(site);
     assert!(
@@ -55,8 +65,14 @@ fn static_page_with_a_module() {
     .unwrap();
 
     let first = build(&site);
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert_eq!(module_rows(&stdout, "tiny-module built"), 2, "{stdout}");
+    assert_eq!(
+        module_rows(&stdout, "tiny-module built output cached"),
+        0,
+        "{stdout}"
+    );
     let stderr = String::from_utf8_lossy(&first.stderr);
-    assert_eq!(stderr.matches("tiny-module (built)").count(), 2, "{stderr}");
     assert!(stderr.contains("skipped: no Rust app"), "{stderr}");
 
     let dist = site.join("dist");
@@ -78,11 +94,11 @@ fn static_page_with_a_module() {
     assert!(!site.join("Cargo.toml").exists());
 
     let second = build(&site);
-    let stderr = String::from_utf8_lossy(&second.stderr);
+    let stdout = String::from_utf8_lossy(&second.stdout);
     assert_eq!(
-        stderr.matches("tiny-module (built, output cached)").count(),
+        module_rows(&stdout, "tiny-module built output cached"),
         2,
-        "{stderr}"
+        "{stdout}"
     );
     assert!(dist.join("built/tiny.txt").is_file());
 }
@@ -149,8 +165,8 @@ fn copy_file_links_copy_files_unchanged() {
         </head><body></body></html>";
     std::fs::write(site.join("index.html"), html).unwrap();
     let output = build(&site);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("manual.html"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("manual.html"), "{stdout}");
 
     let dist = site.join("dist");
     assert_eq!(
@@ -208,8 +224,8 @@ fn a_module_reads_above_trug_toml_through_root() {
     .unwrap();
 
     let first = build(&site);
-    let stderr = String::from_utf8_lossy(&first.stderr);
-    assert!(stderr.contains("hello-module (built"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert_eq!(module_rows(&stdout, "hello-module built"), 1, "{stdout}");
     let hello_txt = site.join("dist/hello.txt");
     assert_eq!(
         std::fs::read_to_string(&hello_txt).unwrap(),
@@ -219,15 +235,15 @@ fn a_module_reads_above_trug_toml_through_root() {
     // Editing the file outside `Trug.toml`'s directory runs the module again.
     std::fs::write(repo.join("name.txt"), "there\n").unwrap();
     let second = build(&site);
-    let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(!stderr.contains("output cached"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(!stdout.contains("output cached"), "{stdout}");
     assert_eq!(
         std::fs::read_to_string(&hello_txt).unwrap(),
         "Hi, there!  name.txt"
     );
     let third = build(&site);
-    let stderr = String::from_utf8_lossy(&third.stderr);
-    assert!(stderr.contains("output cached"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&third.stdout);
+    assert!(stdout.contains("output cached"), "{stdout}");
 
     std::fs::write(
         site.join("Trug.toml"),

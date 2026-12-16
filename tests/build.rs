@@ -169,7 +169,7 @@ fn build_swap_and_failures() {
     let second = listing(&dist);
     assert_eq!(second.len(), 4);
     assert_ne!(second, first);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Generating bindings"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("generating bindings"));
 }
 
 #[test]

@@ -32,6 +32,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 base64 = "0.23.1"
 cargo_metadata = "0.23.1"
 clap = { version = "4.6.8", features = ["derive"] }
+fanfare = { version = "0.2.0", features = ["clap"] }
 flate2 = "1.1.11"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 globset = "0.4.16"
@@ -50,6 +51,7 @@ tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "fs", "macros", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 toml = "1.2.1"
+tracing = "0.1.45"
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }
 webbrowser = "1.2.8"
 

@@ -49,8 +49,9 @@ the command line and wins over the page.
 
 ## Publishing to a static host
 
-`trug build` prints the absolute path of `dist` as its one line on stdout, so
-a CI job can upload whatever `Trug.toml` names without repeating it:
+`trug build` prints the absolute path of `dist` as its last line on stdout,
+after the summary, so a CI job can upload whatever `Trug.toml` names without
+repeating it:
 
 ```sh
 dist=$(trug build --release | tail -n 1)

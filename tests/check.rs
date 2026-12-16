@@ -262,15 +262,25 @@ fn cli_fails_on_findings_and_writes_the_inventory() {
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     for line in [
-        "error: dead: .app-dead is styled and written by no source",
-        "error: unknown: \"app-typo\"",
-        "error: unprefixed: \"button\"",
-        "error: stale: src/style.rs is out of date",
-        "trug check: 5 findings in 4 classes",
-        "Uses    2 .app-live",
-        "Uses    0 .app-tone-warm",
+        "dead: .app-dead is styled and written by no source",
+        "unknown: \"app-typo\"",
+        "unprefixed: \"button\"",
+        "stale: src/style.rs is out of date",
+        "5 errors",
     ] {
         assert!(stderr.contains(line), "{line}\n{stderr}");
+    }
+    // `-v` adds a table of the classes and their uses to stdout.
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    for row in [[".app-live", "2"], [".app-tone-warm", "0"]] {
+        assert!(
+            rows.iter().any(|r| r.starts_with(&row)),
+            "{row:?}\n{stdout}"
+        );
     }
     assert_eq!(
         std::fs::read_to_string(&inventory).unwrap(),

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fanfare::ColorChoice;
 use trug::build::{OutputKind, Report, StepId, WasmOpt};
 use trug::{Event, Reporter};
 
@@ -15,13 +16,6 @@ use crate::json::{Json, Message, Proxy};
 /// Directories larger than this are not gzipped for the summary.
 const GZIP_LIMIT: u64 = 64 << 20;
 const TICK: Duration = Duration::from_millis(100);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Color {
-    Auto,
-    Always,
-    Never,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -34,19 +28,19 @@ pub struct Options {
 
 impl Options {
     /// Options for stderr: colour and the status line follow whether it is a terminal, and
-    /// `NO_COLOR` turns colour off under `auto`.
-    pub fn stderr(color: Color, quiet: bool, verbose: bool) -> Self {
+    /// `NO_COLOR` turns colour off without `--color`.
+    pub fn stderr(flags: &fanfare::Flags) -> Self {
         let tty = io::stderr().is_terminal();
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
         Self {
-            color: match color {
-                Color::Auto => tty && !no_color,
-                Color::Always => true,
-                Color::Never => false,
+            color: match flags.color {
+                None | Some(ColorChoice::Auto) => tty && !no_color,
+                Some(ColorChoice::Always) => true,
+                Some(ColorChoice::Never) => false,
             },
-            live: tty,
-            quiet,
-            verbose,
+            live: tty && !flags.plain,
+            quiet: flags.quiet,
+            verbose: flags.verbose || flags.debug || flags.trace,
         }
     }
 }
@@ -123,10 +117,6 @@ impl Term {
     /// children (cargo) colour their output.
     pub fn json(json: Json, options: Options) -> Arc<Self> {
         Self::with(Box::new(io::sink()), options, Some(json))
-    }
-
-    pub fn is_json(&self) -> bool {
-        self.json.is_some()
     }
 
     /// The leading `trug_version` message under JSON; nothing for a person.
@@ -628,7 +618,7 @@ impl Term {
 }
 
 /// The reused steps by kind, as `metadata, 2 styles, cargo`.
-fn reused(steps: &[StepId]) -> String {
+pub(crate) fn reused(steps: &[StepId]) -> String {
     let mut kinds: Vec<(&str, &str, usize)> = Vec::new();
     for step in steps {
         let (one, many) = match step {

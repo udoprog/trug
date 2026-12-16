@@ -2,6 +2,7 @@
 //! [`reinstallme::reinstall`].
 
 use std::error::Error as _;
+use std::fmt;
 
 use reinstallme::reinstall::{self, Check, Update};
 
@@ -14,23 +15,43 @@ const REPO: &str = "udoprog/trug";
 /// `trug-module-*`), whose tags are skipped since no version follows `trug-` in them.
 const TAG_PREFIX: &str = "trug";
 
+/// What [`update`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Updated {
+    /// The running trug is the latest release.
+    UpToDate { current: String },
+    /// The running trug was replaced.
+    Updated { from: String, to: String },
+}
+
+impl fmt::Display for Updated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Updated::UpToDate { current } => write!(f, "trug {current} is up to date"),
+            Updated::Updated { from, to } => write!(f, "trug updated from {from} to {to}"),
+        }
+    }
+}
+
 /// Updates the running trug to the latest release, unless it is already up to date.
-pub fn update(reporter: &Reporter) -> Result<(), String> {
+pub fn update(reporter: &Reporter) -> Result<Updated, String> {
     let update = Update::new("trug", REPO, env!("CARGO_PKG_VERSION"))
         .tag_prefix(TAG_PREFIX)
         .reporter(forward(reporter.clone()));
     match update.check().map_err(message)? {
-        Check::UpToDate { current, .. } => println!("trug {current} is up to date"),
+        Check::UpToDate { current, .. } => Ok(Updated::UpToDate {
+            current: current.to_string(),
+        }),
         Check::Available(pending) => {
             let (from, to) = (pending.current().to_owned(), pending.latest().to_owned());
             pending.install().map_err(|e| {
                 reporter.emit(&Event::DownloadFailed { name: "trug" });
                 message(e)
             })?;
-            println!("trug updated from {from} to {to}");
+            Ok(Updated::Updated { from, to })
         }
     }
-    Ok(())
 }
 
 /// A library reporter sending its download events on to trug's `reporter`.

@@ -7,7 +7,10 @@
 | `TRUG_CACHE_DIR` | every build, `trug clean --tools` | The cache of downloaded tools and module runs. See [the cache directory](tools.md#the-cache-directory). |
 | `XDG_CACHE_HOME` | the same | Without `TRUG_CACHE_DIR`, the cache is `$XDG_CACHE_HOME/trug`. |
 | `HOME` | the same | Without either, the cache is `$HOME/.cache/trug`. |
-| `NO_COLOR` | output | Set and not empty: no colour under `--color auto`. |
+| `NO_COLOR` | output | Set and not empty: no colour without `--color`. |
+| `TRUG_COLOR` | output | `auto`, `always` or `never`: as `--color`, when it is not given. |
+| `TRUG_PLAIN` | output | `1`: as `--plain`. |
+| `RUST_LOG` | output | Which logs to show, such as `debug`. |
 | `PATH` | builds | Where `cargo`, hook commands, `wasm-bindgen` and `wasm-opt` are looked up. |
 
 cargo itself reads its own variables (`CARGO_TARGET_DIR`, `RUSTFLAGS`,

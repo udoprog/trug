@@ -96,7 +96,7 @@ reports for that build (`default` is included when default features are on).
 
 ## Output
 
-- Warnings and `@debug` lines are printed as `warning:` and `debug:` lines.
+- Warnings are shown as warnings, and `@debug` lines as `debug:` log lines.
 - Source maps, when asked for (dev builds of `rel="scss"`, or
   `trug css --embed-source-map`), are appended inline as a base64
   `sourceMappingURL` comment with the sources embedded.

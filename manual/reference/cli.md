@@ -23,13 +23,19 @@ Every command takes these, before or after the command name.
 
 | Flag | Default | Does |
 | --- | --- | --- |
-| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours when stderr is a terminal and the `NO_COLOR` environment variable is unset or empty. Also controls whether Cargo's diagnostics are coloured. |
-| `-q`, `--quiet` | off | Print only warnings and errors. cargo runs with `--quiet`. Conflicts with `--verbose`. |
-| `-v`, `--verbose` | off | Also print every command trug runs and the path of each tool it uses. |
+| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours what goes to a terminal, unless `NO_COLOR` is set and not empty. Also controls whether Cargo's diagnostics are coloured. |
+| `--plain` | off | Print only lines that stay, without redrawing what is running. This is the default when stderr is not a terminal. |
+| `-q`, `--quiet` | off | Print only what is wrong, and results. cargo runs with `--quiet`. |
+| `-v`, `--verbose` | off | Also show every step, even those which are quick and have nothing to say. |
+| `--debug` | off | As `--verbose`, plus debug logs: every command trug runs and the path of each tool it uses. |
+| `--trace` | off | As `--debug`, plus trace logs. |
 
-trug writes its progress and diagnostics to stderr. Only `trug css` (without
-`-o`), `trug packages`, `trug modules outdated` and `trug update` write to
-stdout, besides the `dist` line of `trug build`.
+trug writes its progress, warnings and errors to stderr, and results to stdout
+once the command is done: `trug build`'s summary and `dist` line, `trug css`
+(without `-o`), `trug packages`, `trug check -v`'s class table, `trug clean`'s
+removed paths and the tables of `trug modules`. Tables are for people; only
+the last line of `trug build` and the output of `trug css` are meant for
+scripts. `trug serve` keeps the output it had before these changes.
 
 `build`, `check` and `serve` also take `--message-format human|json`
 (default `human`): `json` replaces all of the above with one JSON message per
@@ -59,9 +65,10 @@ result in for `dist`. A failure at any step leaves `dist` as it was. See
 [The build and dist](dist.md). The summary lists the compiled size of each
 `scss` stylesheet, which [`[style] budget`](trug-toml.md#style) limits.
 
-Progress and the summary go to stderr. On success, the one line `trug build`
-prints to stdout (the last, if hooks print there too) is the absolute path of
-`dist`, so a script or CI job need not repeat `[build] dist`:
+Progress goes to stderr. On success, the summary goes to stdout: a table of
+the files in `dist` with their sizes gzipped, one of the stylesheets and one of
+the modules. The last line on stdout is the absolute path of `dist`, so a
+script or CI job need not repeat `[build] dist`:
 
 ```sh
 dist=$(trug build --release | tail -n 1)
