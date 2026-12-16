@@ -307,7 +307,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             })?;
             match out {
                 Some(out) => trug::write_atomic(&out, &css)?,
-                None => scope.print(List::new([css.strip_suffix('\n').unwrap_or(&css)])),
+                None => scope.print(List::new(css.lines())),
             }
         }
         Command::Build {

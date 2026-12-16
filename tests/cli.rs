@@ -29,6 +29,25 @@ fn css_to_stdout() {
 }
 
 #[test]
+fn css_to_stdout_matches_the_file() {
+    let out = std::env::temp_dir().join(format!("trug-cli-same-{}/app.css", std::process::id()));
+    let entry = fixture("app").join("style/app.scss");
+    let output = cargo_args(trug().arg("css").arg(&entry)).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let written = cargo_args(trug().arg("css").arg(&entry).arg("-o").arg(&out))
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{written:?}");
+    let file = std::fs::read_to_string(&out).unwrap();
+    assert!(file.lines().count() > 1, "{file}");
+    assert_eq!(
+        stdout.strip_suffix('\n').unwrap_or(&stdout),
+        file.strip_suffix('\n').unwrap_or(&file)
+    );
+}
+
+#[test]
 fn css_to_file_with_features() {
     let out = std::env::temp_dir().join(format!("trug-cli-{}/out/app.css", std::process::id()));
     let output = cargo_args(trug().arg("css").arg(fixture("app").join("style/app.scss")))
