@@ -1,4 +1,5 @@
 mod json;
+mod serving;
 mod steps;
 mod term;
 
@@ -10,6 +11,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fanfare::{App, Cell, Diagnostic, List, Scope, Table};
+use serving::{Out, Shown};
 use steps::Steps;
 use term::Term;
 use trug::{CssRequest, OutputStyle, Query};
@@ -225,20 +227,16 @@ fn main() -> ExitCode {
         Command::Serve { message_format, .. } => (*message_format, "serve"),
         _ => (json::MessageFormat::Human, ""),
     };
-    let serve = matches!(cli.command, Command::Serve { .. });
-    if format == json::MessageFormat::Human && !serve {
+    if format == json::MessageFormat::Human {
         let app = App::builder("trug").flags(cli.flags).start();
         return app.run(|scope| run(cli.command, scope, options));
     }
-    let term = match format {
-        json::MessageFormat::Human => Term::new(Box::new(std::io::stderr()), options),
-        json::MessageFormat::Json => match json::stdout() {
-            Ok(out) => Term::json(json::Json::new(out), options),
-            Err(error) => {
-                eprintln!("error: stdout for --message-format json: {error}");
-                return ExitCode::FAILURE;
-            }
-        },
+    let term = match json::stdout() {
+        Ok(out) => Term::new(json::Json::new(out), options),
+        Err(error) => {
+            eprintln!("error: stdout for --message-format json: {error}");
+            return ExitCode::FAILURE;
+        }
     };
     term.hello(name);
     match run_term(cli.command, &term) {
@@ -267,7 +265,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
-/// Runs a command under fanfare: everything but `serve` and `--message-format json`.
+/// Runs a command under fanfare: everything but `--message-format json`.
 fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCode> {
     let request =
         |config, root, query, release, jobs, public_url, reporter| trug::build::BuildRequest {
@@ -330,7 +328,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                     public_url,
                     Steps::new(scope).reporter(),
                 ))?;
-                built(scope, &report, release);
+                built(scope, &report, release, None);
                 Ok::<_, trug::build::Error>(report)
             })?;
             print_report(scope, &report);
@@ -348,8 +346,10 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 .step("check")
                 .run(|scope| check(scope, config, root, cargo, inventory, options));
         }
-        Command::Serve { .. } => {
-            return Err("`trug serve` runs on its own".into());
+        command @ Command::Serve { .. } => {
+            let shown = Shown::new(scope);
+            let result = serve(command, &Out::Watch(shown.clone()), options);
+            shown.end(result)?;
         }
         Command::Clean {
             config,
@@ -561,9 +561,10 @@ fn check(
     Ok(ExitCode::SUCCESS)
 }
 
-/// What a finished build says about itself: its profile and the steps it reused, and why
-/// wasm-opt didn't run when it didn't.
-fn built(scope: &Scope, report: &trug::build::Report, release: bool) {
+/// What a finished build says about itself: its profile and the steps it reused, how many pages
+/// were told to reload after it when it is `trug serve`'s, and why wasm-opt didn't run when it
+/// didn't.
+fn built(scope: &Scope, report: &trug::build::Report, release: bool, reloaded: Option<usize>) {
     use trug::build::WasmOpt;
 
     let skipped = match report.wasm_opt {
@@ -576,11 +577,17 @@ fn built(scope: &Scope, report: &trug::build::Report, release: bool) {
     if let Some(reason) = skipped {
         scope.step("optimizing wasm").skip(reason);
     }
-    let profile = if release { "release" } else { "dev" };
-    match term::reused(&report.reused) {
-        reused if reused.is_empty() => scope.result(profile),
-        reused => scope.result(format_args!("{profile}, reused {reused}")),
+    let mut result = (if release { "release" } else { "dev" }).to_owned();
+    let reused = term::reused(&report.reused);
+    if !reused.is_empty() {
+        result.push_str(", reused ");
+        result.push_str(&reused);
     }
+    if let Some(pages) = reloaded {
+        let plural = if pages == 1 { "" } else { "s" };
+        result.push_str(&format!(", reloaded {pages} page{plural}"));
+    }
+    scope.result(result);
 }
 
 /// The files a build wrote, with their gzipped sizes, then its stylesheets and modules.
@@ -721,8 +728,7 @@ fn outdated(scope: &Scope, rows: &[trug::modules::outdated::Outdated]) {
     }
 }
 
-/// Runs what keeps trug's own output: `serve`, and `build` and `check` with
-/// `--message-format json`.
+/// Runs `build`, `check` and `serve` with `--message-format json`.
 fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
     let quiet = term.options().quiet;
     match command {
@@ -748,7 +754,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
                 color: term.options().color,
                 reporter: term.reporter(),
             })?;
-            term.finished(&report, release, start.elapsed(), true);
+            term.finished(&report, release, start.elapsed());
         }
         Command::Check {
             config,
@@ -807,134 +813,147 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
                 ),
             );
         }
-        Command::Serve {
-            config,
-            dist,
-            release,
-            jobs,
-            public_url,
-            addresses,
-            port,
-            open,
-            no_watch,
-            ignore,
-            message_format: _,
-            cargo,
-        } => {
-            let file = trug::build::ConfigFile {
-                path: std::path::absolute(config_path(config.as_ref()))?,
-                dist: None,
-                optional: config.is_none(),
-            };
-            let dist_flag = dist.is_some();
-            // The first build reads the file again and gives its warnings.
-            let (config, root) = load_config(config, dist, |_| {})?;
-            let startup = config.clone();
-            let serve = config.serve.clone();
-            let proxies = config.proxy.clone();
-            let dist = config.paths(&root).dist;
-            let request = trug::build::BuildRequest {
-                config,
-                root,
-                query: cargo.into(),
-                release,
-                jobs,
-                public_url,
-                quiet: term.options().quiet,
-                color: term.options().color,
-                reporter: term.reporter(),
-            };
-            let start = Instant::now();
-            // Rebuilds read Trug.toml again, but keep writing the dist being served.
-            let mut pipeline =
-                trug::build::Pipeline::new(request).with_config_file(trug::build::ConfigFile {
-                    dist: Some(dist.clone()),
-                    ..file
-                });
-            // With watching, a failed first build is shown like any failed rebuild, and the
-            // server waits for a fix; without it, nothing could ever fix it.
-            let (public_url, observed, metadata, failed) = match pipeline.build() {
-                Ok(report) => {
-                    term.finished(&report, release, start.elapsed(), true);
-                    (report.public_url, report.inputs, report.metadata, None)
-                }
-                Err(error) if !no_watch => {
-                    term.first_build_failed(&error.to_string());
-                    let public_url = trug::build::public_url(pipeline.request());
-                    (
-                        public_url,
-                        error.inputs().clone(),
-                        None,
-                        Some(error.detail()),
-                    )
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let addresses = if addresses.is_empty() {
-                serve.addresses.unwrap_or_else(|| vec!["127.0.0.1".into()])
-            } else {
-                addresses
-            };
-            let port = port.or(serve.port).unwrap_or(8080);
-            let mut site = trug::serve::Site::new(dist, &serve.headers)?
-                .with_proxies(&proxies)?
-                .with_public_url(&public_url)
-                .with_reporter(term.reporter());
-            if !no_watch {
-                site = site.with_reload();
-            }
-            if let Some(detail) = &failed {
-                site.notify_error(detail);
-            }
-            let mut proxied = Vec::new();
-            for proxy in &proxies {
-                proxied.extend(trug::proxy::Proxy::new(proxy)?.routes());
-            }
-            let root = pipeline.request().root.clone();
-            let watcher = if no_watch {
-                None
-            } else {
-                Some(start_watch(
-                    pipeline,
-                    Fixed {
-                        config: startup,
-                        dist_flag,
-                        public_url: public_url.clone(),
-                    },
-                    ignore,
-                    &observed,
-                    metadata,
-                    site.clone(),
-                    term.clone(),
-                )?)
-            };
-            let mut watching = watcher.as_ref().map_or_else(Vec::new, |(_, paths)| {
-                paths
-                    .iter()
-                    .map(|p| shown_path(&root, p))
-                    .collect::<Vec<_>>()
-            });
-            // The app's own paths first, then those outside it.
-            watching.sort_by_key(|p| std::path::Path::new(p).is_absolute());
-            tokio::runtime::Runtime::new()?.block_on(async {
-                let listeners = trug::serve::bind(&addresses, port).await?;
-                let urls = listeners
-                    .iter()
-                    .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                term.banner(&urls, &proxied, &watching);
-                if open && let Some(listener) = listeners.first() {
-                    open_browser(browser_url(listener.local_addr()?, &public_url), term);
-                }
-                tokio::select! {
-                    result = site.serve(listeners) => result?,
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-                Ok::<_, Box<dyn std::error::Error>>(())
-            })?;
+        command @ Command::Serve { .. } => {
+            serve(command, &Out::Json(term.clone()), term.options())?
         }
-        _ => return Err("only `serve`, and `build` and `check` with JSON, run here".into()),
+        _ => return Err("only `build`, `check` and `serve` have JSON output".into()),
     }
+    Ok(())
+}
+
+/// `trug serve`, until Ctrl-C.
+fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
+    let Command::Serve {
+        config,
+        dist,
+        release,
+        jobs,
+        public_url,
+        addresses,
+        port,
+        open,
+        no_watch,
+        ignore,
+        message_format: _,
+        cargo,
+    } = command
+    else {
+        return Err("not `trug serve`".into());
+    };
+    let file = trug::build::ConfigFile {
+        path: std::path::absolute(config_path(config.as_ref()))?,
+        dist: None,
+        optional: config.is_none(),
+    };
+    let dist_flag = dist.is_some();
+    // The first build reads the file again and gives its warnings.
+    let (config, root) = load_config(config, dist, |_| {})?;
+    let startup = config.clone();
+    let serve = config.serve.clone();
+    let proxies = config.proxy.clone();
+    let dist = config.paths(&root).dist;
+    let request = trug::build::BuildRequest {
+        config,
+        root,
+        query: cargo.into(),
+        release,
+        jobs,
+        public_url,
+        quiet: options.quiet,
+        color: options.color,
+        reporter: out.reporter(),
+    };
+    let building = out.build(None);
+    // Rebuilds read Trug.toml again, but keep writing the dist being served.
+    let mut pipeline =
+        trug::build::Pipeline::new(request).with_config_file(trug::build::ConfigFile {
+            dist: Some(dist.clone()),
+            ..file
+        });
+    // With watching, a failed first build is shown like any failed rebuild, and the
+    // server waits for a fix; without it, nothing could ever fix it.
+    let (public_url, observed, metadata, failed) = match pipeline.build() {
+        Ok(report) => {
+            building.ok(&report, release, None);
+            (report.public_url, report.inputs, report.metadata, None)
+        }
+        Err(error) if !no_watch => {
+            building.failed(&error);
+            let public_url = trug::build::public_url(pipeline.request());
+            (
+                public_url,
+                error.inputs().clone(),
+                None,
+                Some(error.detail()),
+            )
+        }
+        Err(error) => {
+            building.fail();
+            return Err(error.into());
+        }
+    };
+    let addresses = if addresses.is_empty() {
+        serve.addresses.unwrap_or_else(|| vec!["127.0.0.1".into()])
+    } else {
+        addresses
+    };
+    let port = port.or(serve.port).unwrap_or(8080);
+    let mut site = trug::serve::Site::new(dist, &serve.headers)?
+        .with_proxies(&proxies)?
+        .with_public_url(&public_url)
+        .with_reporter(out.reporter());
+    if !no_watch {
+        site = site.with_reload();
+    }
+    if let Some(detail) = &failed {
+        site.notify_error(detail);
+    }
+    let mut proxied = Vec::new();
+    for proxy in &proxies {
+        proxied.extend(trug::proxy::Proxy::new(proxy)?.routes());
+    }
+    let root = pipeline.request().root.clone();
+    let watcher = if no_watch {
+        None
+    } else {
+        Some(start_watch(
+            pipeline,
+            Fixed {
+                config: startup,
+                dist_flag,
+                public_url: public_url.clone(),
+            },
+            ignore,
+            &observed,
+            metadata,
+            site.clone(),
+            out.clone(),
+        )?)
+    };
+    let mut watching = watcher.as_ref().map_or_else(Vec::new, |(_, paths)| {
+        paths
+            .iter()
+            .map(|p| shown_path(&root, p))
+            .collect::<Vec<_>>()
+    });
+    // The app's own paths first, then those outside it.
+    watching.sort_by_key(|p| std::path::Path::new(p).is_absolute());
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let listeners = trug::serve::bind(&addresses, port).await?;
+        let urls = listeners
+            .iter()
+            .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        out.serving(&urls, &proxied, &watching);
+        if open && let Some(listener) = listeners.first() {
+            open_browser(browser_url(listener.local_addr()?, &public_url), out);
+        }
+        tokio::select! {
+            result = site.serve(listeners) => result?,
+            () = out.stopped() => {}
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
     Ok(())
 }
 
@@ -1003,11 +1022,11 @@ fn browser_url(mut addr: SocketAddr, public_url: &str) -> String {
 }
 
 /// Opens `url` on a thread of its own, since a text browser in `$BROWSER` blocks until it exits.
-fn open_browser(url: String, term: &Arc<Term>) {
+fn open_browser(url: String, out: &Out) {
     let warn = {
-        let term = term.clone();
+        let out = out.clone();
         move |url: &str, error: &dyn std::fmt::Display| {
-            term.warning(&format!("cannot open {url} in a browser: {error}"));
+            out.warning(&format!("cannot open {url} in a browser: {error}"));
         }
     };
     let opened = std::thread::Builder::new().spawn({
@@ -1150,7 +1169,7 @@ fn start_watch(
     observed: &trug::Inputs,
     metadata: Option<Arc<cargo_metadata::Metadata>>,
     site: trug::serve::Site,
-    term: Arc<Term>,
+    out: Out,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
     let request = pipeline.request().clone();
     let root = request.root.clone();
@@ -1183,7 +1202,7 @@ fn start_watch(
         |path| shown_path(&settings.root, path),
     );
     for warning in trug::watch::lint(&applied, &settings.root, &ignore) {
-        term.warning(&format!("{file}: {warning}"));
+        out.warning(&format!("{file}: {warning}"));
     }
     let debounce = applied.debounce_ms.map_or(
         trug::watch::DEFAULT_DEBOUNCE,
@@ -1211,17 +1230,14 @@ fn start_watch(
             paths: watch.clone(),
             ignore,
             debounce,
-            reporter: term.reporter(),
+            reporter: out.reporter(),
             handle: handle.clone(),
         },
         {
-            let term = term.clone();
-            let site = site.clone();
             let handle = handle.clone();
             let mut warned: Vec<String> = Vec::new();
             let mut url_changed = false;
             move |changed: &[PathBuf]| {
-                let start = Instant::now();
                 let config = &pipeline.request().config;
                 // No step reads a path module's sources: its build is cargo's to decide.
                 let sources = config.modules.iter().filter_map(|m| m.path.as_ref());
@@ -1242,13 +1258,13 @@ fn start_watch(
                 );
                 match rebuild {
                     Rebuild::Nothing(unread) => {
-                        term.unread(&unread);
+                        out.unread(&unread);
                         return Ok(false);
                     }
                     Rebuild::Full => pipeline.forget(),
                     Rebuild::Dirty => {}
                 }
-                term.reporter().emit(&trug::Event::Changed(changed));
+                let building = out.build(Some(changed));
                 let result = pipeline.build();
                 if let Some(read) = pipeline.config_read() {
                     let file = pipeline.config_read_path().map_or_else(
@@ -1269,7 +1285,7 @@ fn start_watch(
                                 applied = read.watch.clone();
                                 applied_hooks = read.hooks.clone();
                             }
-                            Err(error) => term.warning(&format!("{file}: {error}")),
+                            Err(error) => out.warning(&format!("{file}: {error}")),
                         }
                     }
                     if let Ok(report) = &result {
@@ -1284,26 +1300,29 @@ fn start_watch(
                         restart.push("the public URL changed".to_owned());
                     }
                     for line in restart.iter().filter(|line| !warned.contains(line)) {
-                        term.warning(&format!("{line}; restart trug serve to apply"));
+                        out.warning(&format!("{line}; restart trug serve to apply"));
                     }
                     warned = restart;
                 }
                 handle.add(&fixed_paths(&pipeline.request().config));
                 match result {
                     Ok(report) => {
-                        term.finished(&report, request.release, start.elapsed(), false);
                         handle.add_inputs(&report.inputs);
+                        // Only a build which went well replaced what is served.
+                        let pages = site.notify_reload();
+                        building.ok(&report, request.release, Some(pages));
                         Ok(true)
                     }
                     Err(error) => {
                         handle.add_inputs(error.inputs());
                         site.notify_error(&error.detail());
+                        building.failed(&error);
                         Err(error)
                     }
                 }
             }
         },
-        move || term.reloaded(site.notify_reload()),
+        || {},
     )?;
     watch.extend(handle.add(&extra));
     watch.extend(handle.add_inputs(observed));

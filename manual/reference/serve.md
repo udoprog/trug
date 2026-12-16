@@ -8,8 +8,29 @@ error overlay, over the previous `dist` if there is one. It listens on every
 address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 `--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
 
-On start it prints the URLs it serves, each proxy prefix and the backend URL it goes to, and
-the paths it watches.
+## What it shows
+
+Each build is a line once it is done: how it went, its profile, the steps it
+reused and how many open pages were told to reload, then what changed to start
+it. When stderr is a terminal, a last line stays below them with the URLs it
+serves and what it is doing. Without a terminal, that line is printed whenever
+it changes:
+
+```text
+✓   1.2s build · dev
+    info proxying /api to http://localhost:3000/api
+    info watching ., ../shared/style
+●        trug serve · http://127.0.0.1:8080/ · waiting for changes
+✓   0.1s build · dev, reused metadata, cargo, reloaded 1 page · style/app.scss changed
+✗   0.0s build › compiling styles · failed
+✗   0.0s build · style/app.scss: Undefined variable. … · style/app.scss changed
+●        trug serve · http://127.0.0.1:8080/ · serving the last good build
+○        build · skipped: no step reads it · notes.md changed
+```
+
+A failed build is shown with its error, and the step it failed in. Its steps
+are only shown while they run, or if they fail; `-v` shows all of them. Ctrl-C
+ends it with a line counting the builds, and exit code 0.
 
 ## Opening a browser
 
@@ -105,12 +126,12 @@ the backend's headers.
   however many there were.
 - **What a rebuild runs:** only the steps whose inputs (the list above, by
   content), configuration or upstream output changed; the rest reuse their
-  last output, listed on a `Reused` line. A hook with `inputs` runs only when
+  last output, named after `reused` in the build's line. A hook with `inputs` runs only when
   they changed or an output is missing; a hook without `inputs` always runs,
   and while there is one, so does cargo. `dist` is still replaced whole, and
   is the same as a fresh build's.
 - **A change no step reads:** with no `[watch] watch` key, nothing is built:
-  editing `notes.md` prints a `Skipped` line ("no step reads") naming it, and
+  editing `notes.md` shows a skipped build ("no step reads it") naming it, and
   the page is not reloaded. Every step runs instead when the file is under a path
   `[watch] watch` lists, under a path module's directory, or when there is a
   hook without `inputs`. Give hooks `inputs` and `outputs` (see

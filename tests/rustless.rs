@@ -310,9 +310,8 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
 
     let mut serve = serve(&site);
     serve.wait_for("hello-module");
-    serve.wait_for("for a change to rebuild");
-    let line = serve.wait_for("Serving");
-    let url = line.split_whitespace().last().unwrap().to_owned();
+    let line = serve.wait_for("waiting for changes");
+    let url = common::url(&line);
     let addr = url
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -328,7 +327,7 @@ fn serve_rebuilds_once_a_failed_first_builds_granted_input_appears() {
     );
 
     std::fs::write(repo.join("name.txt"), "world\n").unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     assert_eq!(
         std::fs::read_to_string(site.join("dist/hello.txt")).unwrap(),
         "Hi, world!  name.txt"
@@ -368,8 +367,8 @@ fn serve_open_opens_the_page_once() {
         .args(["serve", "--offline", "--port", "0", "--open"])
         .args(["--address", "0.0.0.0", "--public-url", "/app/"]);
     let mut serve = Serve::spawn(command);
-    let line = serve.wait_for("Serving");
-    let url = line.split_whitespace().last().unwrap();
+    let line = serve.wait_for("trug serve ·");
+    let url = common::url(&line);
     let expected = format!("{}\n", url.replace("0.0.0.0", "127.0.0.1"));
     assert!(expected.ends_with("/app/\n"), "{expected}");
     let read = || std::fs::read_to_string(&opened).unwrap_or_default();
@@ -386,7 +385,7 @@ fn serve_open_opens_the_page_once() {
         "<html><head></head><body>hi</body></html>",
     )
     .unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     assert_eq!(read(), expected);
     drop(serve);
     let _ = std::fs::remove_dir_all(&site);
@@ -436,11 +435,8 @@ fn serve_applies_trug_toml_edits_on_the_next_build() {
     let read = |path: &str| std::fs::read_to_string(site.join("dist").join(path)).unwrap();
 
     let mut serve = serve(&site);
-    let line = serve.wait_for("Serving");
-    let addr = line
-        .split_whitespace()
-        .last()
-        .unwrap()
+    let line = serve.wait_for("trug serve ·");
+    let addr = common::url(&line)
         .trim_start_matches("http://")
         .trim_end_matches('/')
         .to_owned();
@@ -461,7 +457,7 @@ fn serve_applies_trug_toml_edits_on_the_next_build() {
         warning.contains("`[serve]` changed in Trug.toml"),
         "{warning}"
     );
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     assert!(read("one/tiny.txt").contains("second"));
     assert!(read("two/tiny.txt").contains("third"));
 
@@ -481,7 +477,7 @@ fn serve_applies_trug_toml_edits_on_the_next_build() {
         format!("{watch}{}", module("one", "fixed")),
     )
     .unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     assert!(read("one/tiny.txt").contains("fixed"));
     assert!(!site.join("dist/two").exists());
     drop(serve);
@@ -498,18 +494,14 @@ fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
     let read = || std::fs::read_to_string(site.join("dist/index.html")).unwrap();
 
     let mut serve = serve(&site);
-    serve.wait_for("Serving");
+    serve.wait_for("trug serve ·");
     // The default: a file no step reads builds nothing.
     std::fs::write(site.join("notes.md"), "notes").unwrap();
     let line = serve.wait_for("no step reads");
-    assert!(line.contains("`notes.md`"), "{line}");
-    assert!(
-        !serve.seen.contains("Rebuilding notes.md"),
-        "{}",
-        serve.seen
-    );
+    assert!(line.contains("notes.md changed"), "{line}");
+    assert!(!serve.seen.contains("reloaded"), "{}", serve.seen);
     std::fs::write(site.join("index.html"), "<html><body>two</body></html>").unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     assert!(read().contains("two"));
 
     // An explicit `[watch] watch` path rebuilds everything, read or not.
@@ -518,14 +510,16 @@ fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
         "[watch]\ndebounce_ms = 50\nwatch = [\"tools\"]\n",
     )
     .unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     std::fs::write(site.join("tools/gen.py"), "print()").unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     let shown = std::path::Path::new("tools").join("gen.py");
     assert!(line.contains(&shown.display().to_string()), "{line}");
-    serve.wait_for("Reloaded");
     assert!(
-        !serve.seen.contains("no step reads `tools"),
+        !serve
+            .seen
+            .lines()
+            .any(|line| line.contains("no step reads") && line.contains("gen.py")),
         "{}",
         serve.seen
     );

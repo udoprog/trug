@@ -113,7 +113,6 @@ the tool is being built with `cargo install`, whose output goes to stderr.
 {"reason":"warning","message":"careful\n    style/app.scss 3:1  root stylesheet","location":{"file":"style/app.scss","line":3,"column":1}}
 {"reason":"info","message":"wrote dist/install.sh"}
 {"reason":"debug","message":"style/app.scss:4 DEBUG: 12px","location":null}
-{"reason":"error","message":"…"}
 ```
 
 `warning` is a Sass `@warn` or deprecation, a `Trug.toml` warning, a missing
@@ -127,8 +126,7 @@ stack frame, with `file` as Sass shows it (relative to the current directory
 when below it) and 1-based `line` and `column`. It is `null` when there is
 none. `build_failed` has the same `location`.
 
-`error` is any other error line, which `--message-format human` shows as
-`error:`; the command's own final error is `build_failed`.
+The command's own final error is `build_failed`.
 
 ```json
 {"reason":"compiler_message","level":"warning","message":"function `unused` is never used","code":"dead_code",

@@ -293,13 +293,13 @@ fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
         .env("TRUG_CACHE_DIR", work_dir().join("cache"))
         .args(["serve", "--port", "0"]);
     let mut serve = common::Serve::spawn(command);
-    serve.wait_for("Serving");
-    serve.wait_for("Watching");
+    serve.wait_for("info watching");
+    serve.wait_for("trug serve ·");
 
     let base = root.join("dep-a/style/_base.scss");
     let partial = std::fs::read_to_string(&base).unwrap();
     std::fs::write(&base, format!("{partial}.a-edited {{ color: teal; }}\n")).unwrap();
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     let dist = app.join("dist");
     let sheet = listing(&dist)
         .into_iter()
@@ -311,9 +311,8 @@ fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
     let lib = root.join("dep-a/src/lib.rs");
     let source = std::fs::read_to_string(&lib).unwrap();
     std::fs::write(&lib, format!("{source}\npub fn edited() {{}}\n")).unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     assert!(line.contains("lib.rs"), "{line}");
-    serve.wait_for("Reloaded");
     drop(serve);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -385,16 +384,15 @@ fn serve_rebuilds_the_app_when_an_included_manual_changes() {
         .env("TRUG_CACHE_DIR", work_dir().join("cache"))
         .args(["serve", "--port", "0"]);
     let mut serve = common::Serve::spawn(command);
-    serve.wait_for("Serving");
-    serve.wait_for("Watching");
+    serve.wait_for("info watching");
+    serve.wait_for("trug serve ·");
     let dist = app.join("dist");
     assert!(contains(&dist_wasm(&dist), "marker-one"));
     assert!(!dist.join("manual.json").exists());
 
     std::fs::write(&readme, "# Manual\n\nmarker-two\n").unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     assert!(line.contains("README.md"), "{line}");
-    serve.wait_for("Reloaded");
     let wasm = dist_wasm(&dist);
     assert!(contains(&wasm, "marker-two"));
     assert!(!contains(&wasm, "marker-one"));

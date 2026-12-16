@@ -18,6 +18,15 @@ pub fn query(name: &str) -> Query {
     }
 }
 
+/// The address `trug serve`'s line says it serves at.
+pub fn url(line: &str) -> String {
+    let url = line
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"));
+    url.unwrap_or_else(|| panic!("no URL in {line:?}"))
+        .to_owned()
+}
+
 /// A running `trug serve`, its stderr read line by line on a thread; killed on drop.
 pub struct Serve {
     child: std::process::Child,

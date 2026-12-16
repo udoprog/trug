@@ -583,33 +583,31 @@ fn serve_picks_up_added_and_removed_icons_without_watch_config() {
         .env("TRUG_CACHE_DIR", work_dir().join("cache"))
         .args(["serve", "--offline", "--port", "0"]);
     let mut serve = common::Serve::spawn(command);
-    serve.wait_for("Serving");
-    serve.wait_for("Watching");
+    serve.wait_for("info watching");
+    serve.wait_for("trug serve ·");
     let quiet = std::time::Duration::from_secs(3);
-    serve.expect_none("Rebuilding", quiet);
+    serve.expect_none(" changed", quiet);
     let style = std::fs::read_to_string(&style_rs).unwrap();
     assert!(!names(&style).contains(&"Plus".to_owned()), "{style}");
 
     std::fs::write(app.join("icons/plus.svg"), "<svg><!-- plus --></svg>\n").unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     assert!(line.contains("plus.svg"), "{line}");
-    serve.wait_for("Reloaded");
     let style = std::fs::read_to_string(&style_rs).unwrap();
     assert!(names(&style).contains(&"Plus".to_owned()), "{style}");
     let plus = url_of(&style, "Plus");
     assert!(app.join("dist").join(&plus).is_file(), "{plus}");
-    serve.expect_none("Rebuilding", quiet);
+    serve.expect_none(" changed", quiet);
 
     std::fs::remove_file(app.join("icons/unused-thing.svg")).unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     assert!(line.contains("unused-thing.svg"), "{line}");
-    serve.wait_for("Reloaded");
     let style = std::fs::read_to_string(&style_rs).unwrap();
     assert!(
         !names(&style).contains(&"UnusedThing".to_owned()),
         "{style}"
     );
-    serve.expect_none("Rebuilding", quiet);
+    serve.expect_none(" changed", quiet);
 
     // The kit sits outside the app: its directory is watched because of the pkg: grant.
     std::fs::write(
@@ -617,17 +615,15 @@ fn serve_picks_up_added_and_removed_icons_without_watch_config() {
         "<svg><!-- left --></svg>\n",
     )
     .unwrap();
-    let line = serve.wait_for("Rebuilding");
+    let line = serve.wait_for("reloaded");
     assert!(line.contains("chevron-left.svg"), "{line}");
-    serve.wait_for("Reloaded");
     let style = std::fs::read_to_string(&style_rs).unwrap();
     assert!(names(&style).contains(&"ChevronLeft".to_owned()), "{style}");
     std::fs::remove_file(kit.join("svg/chevron-up.svg")).unwrap();
-    serve.wait_for("Rebuilding");
-    serve.wait_for("Reloaded");
+    serve.wait_for("reloaded");
     let style = std::fs::read_to_string(&style_rs).unwrap();
     assert!(!names(&style).contains(&"ChevronUp".to_owned()), "{style}");
-    serve.expect_none("Rebuilding", quiet);
+    serve.expect_none(" changed", quiet);
 
     drop(serve);
     let _ = std::fs::remove_dir_all(&app);

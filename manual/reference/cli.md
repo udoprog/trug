@@ -35,7 +35,8 @@ once the command is done: `trug build`'s summary and `dist` line, `trug css`
 (without `-o`), `trug packages`, `trug check -v`'s class table, `trug clean`'s
 removed paths and the tables of `trug modules`. Tables are for people; only
 the last line of `trug build` and the output of `trug css` are meant for
-scripts. `trug serve` keeps the output it had before these changes.
+scripts. `trug serve` writes nothing to stdout; what it shows is described in
+[The dev server](serve.md#what-it-shows).
 
 `build`, `check` and `serve` also take `--message-format human|json`
 (default `human`): `json` replaces all of the above with one JSON message per

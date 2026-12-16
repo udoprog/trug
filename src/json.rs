@@ -179,8 +179,6 @@ pub enum Message<'a> {
     },
     #[musli(name_all = "snake_case")]
     Reloaded { pages: u64 },
-    #[musli(name_all = "snake_case")]
-    Error { message: &'a str },
 }
 
 /// Writes messages as lines, flushing each.
