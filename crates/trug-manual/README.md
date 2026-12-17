@@ -244,13 +244,13 @@ crate has no dependencies.
 
 ## With sockel
 
-The `sockel-core024` feature makes a [`Manual`] a manual for the `Manual`
-component of [sockel](https://docs.rs/sockel) 0.24. It implements
+The `sockel-core026` feature makes a [`Manual`] a manual for the `Manual`
+component of [sockel](https://docs.rs/sockel) 0.26. It implements
 sockel-core's `ManualSource`, so the included manual goes straight into
 the component:
 
 ```toml
-trug-manual = { version = "0.3", default-features = false, features = ["sockel-core024"] }
+trug-manual = { version = "0.4", default-features = false, features = ["sockel-core026"] }
 ```
 
 ```rust
@@ -259,8 +259,10 @@ html! { <sockel::Manual manual={trug_manual::include!()} {route} /> }
 
 The `manual` prop also takes an owned `Manual`, such as one from
 `fetch`, an `Rc<Manual>`, or an `Option` of an `Rc` or a `&'static` one
-for a manual still loading. The feature is named for the sockel-core it
-implements, so a later one can sit beside it.
+for a manual still loading.
+
+For sockel 0.24, use the `sockel-core024` feature instead. Each feature is
+named for the sockel-core it implements, so both can be enabled together.
 
 [`Manual`]: https://docs.rs/trug-manual/latest/trug_manual/struct.Manual.html
 [`include!`]: https://docs.rs/trug-manual/latest/trug_manual/macro.include.html

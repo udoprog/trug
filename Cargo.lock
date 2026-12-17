@@ -2823,7 +2823,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f5cc8beb3754566623e9293a56952a78c5c5098ba4b456353146b8b9d1f3a66"
 dependencies = [
  "js-sys",
- "sockel-core",
+ "sockel-core 0.24.9",
  "wasm-bindgen",
  "web-sys",
  "yew",
@@ -2834,6 +2834,15 @@ name = "sockel-core"
 version = "0.24.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4baca691c0429b466d23bbd70f009c7e5da271b819cf116b69b7b00713269650"
+dependencies = [
+ "yew",
+]
+
+[[package]]
+name = "sockel-core"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24faab304306905e989621f1d4ca16d26ceadec87a8f8b0a213ae60b2bf4b3fa"
 dependencies = [
  "yew",
 ]
@@ -3357,7 +3366,8 @@ version = "0.4.1"
 dependencies = [
  "musli",
  "pulldown-cmark",
- "sockel-core",
+ "sockel-core 0.24.9",
+ "sockel-core 0.26.0",
  "syntect",
  "trug-include",
  "trug-module",
