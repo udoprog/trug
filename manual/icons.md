@@ -184,6 +184,37 @@ from:
 - `trug serve` picks up icons added to or removed from a set's folder, such as
   a path dependency you are editing.
 
+### Named sets
+
+A crate can ship more than one set, such as brand logos it keeps apart from
+its icons under their owners' terms. It names each extra set's folder under
+`icon-sets` (see [crate metadata](reference/crate-metadata.md#icons)):
+
+```toml
+[package.metadata.trug]
+icons = "icons"
+
+[package.metadata.trug.icon-sets]
+github = "brands/github"
+```
+
+The app takes a named set as `"<crate>:<set>"`, with a grant on its folder,
+beside or instead of the crate's `icons` set, which the bare crate name keeps
+naming:
+
+```toml
+[[module]]
+package = "trug-icons"
+version = "0.2"
+read = ["pkg:sockel/icons/*.svg", "pkg:sockel/brands/github/*.svg"]
+config = { sets = { sockel = ["x-mark"], "sockel:github" = ["github-*"] } }
+```
+
+- A named set follows the same rules as the `icons` set: only `.svg` files
+  directly in its folder are read, so a README can sit beside them.
+- A set the crate does not ship fails the build, listing the sets it does.
+- Errors and warnings name the set as it is keyed (`set sockel:github: ...`).
+
 ## Configuration
 
 Everything is optional:
@@ -201,7 +232,7 @@ sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 | `dir` | `"icons"` | The folder the SVGs are read from, relative to `Trug.toml`. Only `.svg` files directly in it are read; grant them with `read = ["<dir>/*.svg"]`. |
 | `out` | `"icons"` | The folder in `dist` the files are written to, below the `[[module]]` entry's `dir`. `"."` writes them beside it. |
 | `dynamic` | none | Patterns of the stems `Icon::from_name` returns. Without `dynamic` there is no `from_name`. |
-| `sets` | none | For each crate shipping icons, the patterns of the stems to take from it. Each needs a `read = ["pkg:<crate>/<folder>/*.svg"]` grant. |
+| `sets` | none | For each set taken from a crate, keyed `"<crate>"` for its `icons` set or `"<crate>:<set>"` for a [named set](#named-sets), the patterns of the stems to take from it. Each needs a `read = ["pkg:<crate>/<folder>/*.svg"]` grant. |
 
 With `dir = "app"` on the `[[module]]` entry, the files go to
 `dist/app/icons/` and each URL starts with `app/icons/`.

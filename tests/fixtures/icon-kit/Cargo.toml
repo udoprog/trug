@@ -1,4 +1,5 @@
-# Stands in for a UI library (sockel) that ships an icon set for trug-icons to pull from.
+# Stands in for a UI library (sockel) that ships an icon set for trug-icons to pull from,
+# and a named set of brand logos in a folder of their own.
 [package]
 name = "icon-kit"
 version = "0.2.0"
@@ -10,3 +11,6 @@ path = "src/lib.rs"
 
 [package.metadata.trug]
 icons = "svg"
+
+[package.metadata.trug.icon-sets]
+acme = "brands/acme"

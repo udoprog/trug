@@ -275,3 +275,103 @@ fn arms_too_long_for_one_line_are_wrapped_as_rustfmt_does() {
         planned.section
     );
 }
+
+#[test]
+fn set_keys_name_the_crate_and_the_set() {
+    assert_eq!(set_key("sockel").unwrap(), ("sockel".to_owned(), None));
+    assert_eq!(set_key("icon_kit").unwrap(), ("icon-kit".to_owned(), None));
+    assert_eq!(
+        set_key("sockel:github").unwrap(),
+        ("sockel".to_owned(), Some("github"))
+    );
+    // Only the crate's name is spelled as trug keys packages; the set's is the crate's own.
+    assert_eq!(
+        set_key("icon_kit:brand_logos").unwrap(),
+        ("icon-kit".to_owned(), Some("brand_logos"))
+    );
+    for bad in ["", ":github", "sockel:"] {
+        let error = set_key(bad).unwrap_err();
+        assert!(
+            error.starts_with(&format!("set {bad}: name a crate's default set")),
+            "{error}"
+        );
+    }
+}
+
+fn icon_sets(sets: &[(&str, &str)]) -> BTreeMap<String, String> {
+    sets.iter()
+        .map(|(name, folder)| ((*name).to_owned(), (*folder).to_owned()))
+        .collect()
+}
+
+#[test]
+fn set_folders_come_from_icons_and_icon_sets() {
+    let sets = icon_sets(&[("github", "brands/github/"), ("gitlab", "brands/gitlab")]);
+    assert_eq!(
+        set_folder("sockel", "sockel", None, Some("/icons/"), &sets).unwrap(),
+        "icons"
+    );
+    assert_eq!(
+        set_folder(
+            "sockel:github",
+            "sockel",
+            Some("github"),
+            Some("icons"),
+            &sets
+        )
+        .unwrap(),
+        "brands/github"
+    );
+    // A crate may ship only named sets.
+    assert_eq!(
+        set_folder("sockel:gitlab", "sockel", Some("gitlab"), None, &sets).unwrap(),
+        "brands/gitlab"
+    );
+}
+
+#[test]
+fn an_unknown_set_lists_the_sets_the_crate_ships() {
+    let sets = icon_sets(&[("github", "brands/github")]);
+    assert_eq!(
+        set_folder(
+            "sockel:bitbucket",
+            "sockel",
+            Some("bitbucket"),
+            Some("icons"),
+            &sets
+        )
+        .unwrap_err(),
+        "set sockel:bitbucket: the crate's [package.metadata.trug.icon-sets] has no set \
+         \"bitbucket\"; it ships sockel, sockel:github"
+    );
+    assert_eq!(
+        set_folder("sockel", "sockel", None, None, &sets).unwrap_err(),
+        "set sockel: the crate's [package.metadata.trug] has no `icons` folder; it ships \
+         sockel:github"
+    );
+    assert_eq!(
+        set_folder("kit:x", "kit", Some("x"), None, &BTreeMap::new()).unwrap_err(),
+        "set kit:x: the crate's [package.metadata.trug.icon-sets] has no set \"x\"; it ships none"
+    );
+}
+
+#[test]
+fn a_clash_with_a_named_set_names_both_files() {
+    let error = plan(
+        vec![
+            svg(Some("sockel"), "pkg:sockel/icons/github.svg", "a"),
+            svg(
+                Some("sockel:github"),
+                "pkg:sockel/brands/github/github.svg",
+                "b",
+            ),
+        ],
+        &options(&[]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "pkg:sockel/icons/github.svg and pkg:sockel/brands/github/github.svg both give the \
+         variant Icon::Github; rename one or leave it out of the set's filter"
+    );
+}

@@ -555,6 +555,141 @@ fn pulled_set_clashes_and_missing_grants_fail_naming_the_fix() {
     let _ = std::fs::remove_dir_all(&kit);
 }
 
+/// The icons app's `Trug.toml` with `read` grants and `sets` as an inline table's body.
+fn sets_toml(read: &str, sets: &str) -> String {
+    format!(
+        "[style]\nclasses = true\n\n\
+         [[module]]\npackage = \"trug-icons\"\npath = {:?}\nread = [{read}]\n\n\
+         [module.config]\ndynamic = [\"flag-*\"]\nsets = {{ {sets} }}\n",
+        icons_module()
+    )
+}
+
+#[test]
+#[ignore]
+fn named_sets_come_from_icon_sets_beside_the_default_one() {
+    let _lock = APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, kit) = kit_app("icons-named", KIT_READ, "\"bell\"");
+    let read = "\"icons/*.svg\", \"pkg:icon-kit/svg/*.svg\", \"pkg:icon-kit/brands/acme/*.svg\"";
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(
+            read,
+            "icon-kit = [\"bell\"], \"icon-kit:acme\" = [\"acme-*\"]",
+        ),
+    )
+    .unwrap();
+    let style_rs = app.join("src/style.rs");
+    let (request, lines) = logged(&app);
+    build(&mut Pipeline::new(request));
+
+    // The default set and the named one come through side by side; the README beside the
+    // logos is no icon.
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert_eq!(
+        names(&style),
+        [
+            "AcmeLockup",
+            "AcmeMark",
+            "Bell",
+            "Check",
+            "FlagBlue",
+            "FlagRed",
+            "UnusedThing",
+            "XMark"
+        ]
+    );
+    assert!(
+        style.contains("/// `pkg:icon-kit/brands/acme/acme-mark.svg`"),
+        "{style}"
+    );
+    let dist = request_dist(&app);
+    assert_eq!(
+        std::fs::read(dist.join(url_of(&style, "AcmeMark"))).unwrap(),
+        std::fs::read(kit.join("brands/acme/acme-mark.svg")).unwrap()
+    );
+    let log = lines.lock().unwrap().clone();
+    assert!(!log.iter().any(|l| l.starts_with("warning: ")), "{log:?}");
+
+    // A filter that matches nothing in the named set warns naming it.
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(read, "\"icon-kit:acme\" = [\"nope\"]"),
+    )
+    .unwrap();
+    let (request, lines) = logged(&app);
+    build(&mut Pipeline::new(request));
+    let log = lines.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l.starts_with("warning: ")
+            && l.ends_with(
+                "set icon-kit:acme: \"nope\" matches no icon in pkg:icon-kit/brands/acme"
+            )),
+        "{log:?}"
+    );
+
+    // An unknown set fails listing those the crate ships.
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(read, "\"icon-kit:globex\" = [\"*\"]"),
+    )
+    .unwrap();
+    let error = Pipeline::new(self::request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains(
+            "set icon-kit:globex: the crate's [package.metadata.trug.icon-sets] has no set \
+             \"globex\"; it ships icon-kit, icon-kit:acme"
+        ),
+        "{error}"
+    );
+
+    // Without the named set's grant, the error names the set and the grant.
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(KIT_READ, "\"icon-kit:acme\" = [\"*\"]"),
+    )
+    .unwrap();
+    let error = Pipeline::new(self::request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains(
+            "set icon-kit:acme: cannot list \"pkg:icon-kit/brands/acme\": grant it with read = \
+             [\"pkg:icon-kit/brands/acme/*.svg\"]"
+        ),
+        "{error}"
+    );
+
+    // A named set whose folder is missing fails naming the folder and the key.
+    std::fs::remove_dir_all(kit.join("brands/acme")).unwrap();
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(read, "\"icon-kit:acme\" = [\"*\"]"),
+    )
+    .unwrap();
+    let error = Pipeline::new(self::request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(
+        error.contains(
+            "set icon-kit:acme: cannot list \"pkg:icon-kit/brands/acme\": the crate's \
+             [package.metadata.trug.icon-sets] acme names a folder that does not exist"
+        ),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&kit);
+}
+
 fn request_dist(app: &Path) -> PathBuf {
     request(app).config.paths(app).dist
 }

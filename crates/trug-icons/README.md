@@ -30,19 +30,27 @@ dynamic = ["flag-*"]    # icons the app looks up by name at runtime
 sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 ```
 
-A crate ships a set by naming its icon folder in its `Cargo.toml`:
+A crate ships a set by naming its icon folder in its `Cargo.toml`, and
+more sets, such as brand logos kept apart from its icons, by name:
 
 ```toml
 [package.metadata.trug]
 icons = "icons"
+
+[package.metadata.trug.icon-sets]
+github = "brands/github"
 ```
 
-A set is read through a `pkg:<crate>/<folder>/*.svg` read grant on the
-crate as the app's dependency graph has it, and only the stems its filter
-matches are bundled. A crate the graph lacks (an optional dependency turned
-off) drops its set with an info line, while a crate whose `icons` folder
-does not exist fails the build naming it; a filter or `dynamic` pattern that
-matches nothing is a warning.
+The app keys `sets` by the crate's name for its `icons` set, and by
+`"<crate>:<set>"` for a named one, such as
+`sets = { sockel = ["x-mark"], "sockel:github" = ["github-*"] }`. A set is
+read through a `pkg:<crate>/<folder>/*.svg` read grant on the crate as the
+app's dependency graph has it, only the `.svg` files directly in its folder,
+and only the stems its filter matches are bundled. A crate the graph lacks
+(an optional dependency turned off) drops its set with an info line, while
+a set the crate does not ship fails the build listing those it does, and a
+set whose folder does not exist fails naming it; a filter or `dynamic`
+pattern that matches nothing is a warning.
 
 Each `<name>.svg` in `dir` becomes `<out>/<name>-<hash>.svg` in `dist` and
 one variant of

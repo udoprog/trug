@@ -27,19 +27,27 @@
 //! sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 //! ```
 //!
-//! A crate ships a set by naming its icon folder in its `Cargo.toml`:
+//! A crate ships a set by naming its icon folder in its `Cargo.toml`, and
+//! more sets, such as brand logos kept apart from its icons, by name:
 //!
 //! ```toml
 //! [package.metadata.trug]
 //! icons = "icons"
+//!
+//! [package.metadata.trug.icon-sets]
+//! github = "brands/github"
 //! ```
 //!
-//! A set is read through a `pkg:<crate>/<folder>/*.svg` read grant on the
-//! crate as the app's dependency graph has it, and only the stems its filter
-//! matches are bundled. A crate the graph lacks (an optional dependency turned
-//! off) drops its set with an info line, while a crate whose `icons` folder
-//! does not exist fails the build naming it; a filter or `dynamic` pattern that
-//! matches nothing is a warning.
+//! The app keys `sets` by the crate's name for its `icons` set, and by
+//! `"<crate>:<set>"` for a named one, such as
+//! `sets = { sockel = ["x-mark"], "sockel:github" = ["github-*"] }`. A set is
+//! read through a `pkg:<crate>/<folder>/*.svg` read grant on the crate as the
+//! app's dependency graph has it, only the `.svg` files directly in its folder,
+//! and only the stems its filter matches are bundled. A crate the graph lacks
+//! (an optional dependency turned off) drops its set with an info line, while
+//! a set the crate does not ship fails the build listing those it does, and a
+//! set whose folder does not exist fails naming it; a filter or `dynamic`
+//! pattern that matches nothing is a warning.
 //!
 //! Each `<name>.svg` in `dir` becomes `<out>/<name>-<hash>.svg` in `dist` and
 //! one variant of
@@ -93,8 +101,9 @@ mod module;
 /// One SVG file found for the enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Svg {
-    /// The set it came from: `None` for the project's own folder, else the
-    /// name of the crate that ships it.
+    /// The set it came from: `None` for the project's own folder, else its
+    /// key under `sets`: the crate's name for its default set, or
+    /// `<crate>:<set>` for a named one.
     pub set: Option<String>,
     /// The file's name without `.svg`.
     pub stem: String,
@@ -123,6 +132,58 @@ pub struct Options<'a> {
     /// Patterns (`*` matches any run of characters) of the stems that get a
     /// `from_name` arm.
     pub dynamic: &'a [String],
+}
+
+/// A key of `sets`, `<crate>` or `<crate>:<set>`, split into the crate's name
+/// as trug keys packages (`_` written `-`) and the named set, `None` for the
+/// crate's default `icons` set.
+pub fn set_key(key: &str) -> Result<(String, Option<&str>), String> {
+    let (krate, set) = match key.split_once(':') {
+        Some((krate, set)) => (krate, Some(set)),
+        None => (key, None),
+    };
+    if krate.is_empty() || set.is_some_and(str::is_empty) {
+        return Err(format!(
+            "set {key}: name a crate's default set as \"<crate>\" or a named one as \"<crate>:<set>\""
+        ));
+    }
+    Ok((krate.replace('_', "-"), set))
+}
+
+/// The folder, relative to the crate's root, of the set `key` names, from
+/// the crate's `[package.metadata.trug]` `icons` and `icon-sets`. `krate` and
+/// `set` are what [`set_key`] gives for `key`.
+pub fn set_folder(
+    key: &str,
+    krate: &str,
+    set: Option<&str>,
+    icons: Option<&str>,
+    icon_sets: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let shipped = || {
+        let mut sets: Vec<String> = icons.map(|_| krate.to_owned()).into_iter().collect();
+        sets.extend(icon_sets.keys().map(|name| format!("{krate}:{name}")));
+        if sets.is_empty() {
+            "it ships none".to_owned()
+        } else {
+            format!("it ships {}", sets.join(", "))
+        }
+    };
+    let folder = match set {
+        None => icons.ok_or_else(|| {
+            format!(
+                "set {key}: the crate's [package.metadata.trug] has no `icons` folder; {}",
+                shipped()
+            )
+        })?,
+        Some(name) => icon_sets.get(name).map(String::as_str).ok_or_else(|| {
+            format!(
+                "set {key}: the crate's [package.metadata.trug.icon-sets] has no set {name:?}; {}",
+                shipped()
+            )
+        })?,
+    };
+    Ok(folder.trim_matches('/').to_owned())
 }
 
 /// `stem` in UpperCamelCase, split at `-` and `_`: `x-mark` is `XMark`.

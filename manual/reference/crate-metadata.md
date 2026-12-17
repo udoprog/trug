@@ -143,22 +143,26 @@ The crate also needs `crate-type = ["cdylib", "rlib"]` in its `[lib]`.
 ## icons
 
 A crate ships an icon set for [trug-icons](../icons.md#icons-from-other-crates)
-by naming the folder its SVGs are in:
+by naming the folder its SVGs are in, and more sets by name:
 
 ```toml
 [package.metadata.trug]
 icons = "icons"
+
+[package.metadata.trug.icon-sets]
+github = "brands/github"
 ```
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `icons` | string | none | The folder of the crate's icons, relative to the crate root. trug-icons reads the `.svg` files directly in it as `pkg:<crate>/<icons>/<name>.svg`. |
+| `icons` | string | none | The folder of the crate's icons, relative to the crate root. trug-icons reads the `.svg` files directly in it as `pkg:<crate>/<icons>/<name>.svg`. An app takes it under `sets` keyed by the crate's name. |
+| `icon-sets` | table of strings | none | [Named sets](../icons.md#named-sets): each a folder relative to the crate root, read the same way. An app takes one under `sets` keyed `"<crate>:<set>"`. |
 
-- trug itself does not read the key: it reaches trug-icons through
+- trug itself does not read the keys: they reach trug-icons through
   [`Input::packages`](modules.md#input). So `icons` alone doesn't make the crate
   ship styles; with styles in the default directory as well, set
   `dir = "style"` (see [Styles](#styles)).
-- The folder must exist and be in the package's `include`. An app that takes a
-  set from a crate whose folder is missing fails to build, naming the folder.
+- Each folder must exist and be in the package's `include`. An app that takes a
+  set whose folder is missing fails to build, naming the folder.
 - Draw the icons in `currentColor`, or any single color: trug-icons renders
   them as a mask, so only their shape counts.
