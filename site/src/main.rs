@@ -14,10 +14,29 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
-use sockel::{Cluster, Gap, Justify};
+use sockel::{BrandLogo, Cluster, Gap, Justify};
 
 use manual::ManualPage;
 use route::Route;
+
+/// GitHub's logo, for a link whose label already names it.
+fn github_logo() -> Html {
+    let light = class::Icon::GitHubInvertocatBlack.url();
+    let dark = class::Icon::GitHubInvertocatWhite.url();
+
+    html! { <BrandLogo src={light} dark={dark} alt="" /> }
+}
+
+/// The label of a text link to the repository. The text stays inline, so that the
+/// link's underline reaches it.
+fn github_label() -> Html {
+    html! {
+        <>
+            { github_logo() }
+            { "\u{a0}GitHub" }
+        </>
+    }
+}
 
 fn current_route() -> Route {
     let hash = web_sys::window()
@@ -102,7 +121,7 @@ fn App() -> Html {
                             aria-current={in_manual.then_some("page")}>{ "Manual" }</a>
                         <a href="#install" class={class::BAR_LINK}>{ "Install" }</a>
                         <a href="https://docs.rs/trug" class={class::BAR_LINK}>{ "API" }</a>
-                        <a href={GITHUB} class={class::BAR_LINK}>{ "GitHub" }</a>
+                        <a href={GITHUB} class={class::BAR_LINK}>{ github_label() }</a>
                     </Cluster>
                 </Cluster>
             </header>
@@ -110,7 +129,7 @@ fn App() -> Html {
             <footer class={class::FOOTER}>
                 <Cluster gap={Gap::Loose} justify={Justify::Center}>
                     <a href="#/manual/">{ "Manual" }</a>
-                    <a href={GITHUB}>{ "GitHub" }</a>
+                    <a href={GITHUB}>{ github_label() }</a>
                     <a href={format!("{GITHUB}/releases")}>{ "Releases" }</a>
                     <span>{ "MIT or Apache-2.0" }</span>
                 </Cluster>

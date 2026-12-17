@@ -6,7 +6,7 @@ use sockel::{
     Stack,
 };
 
-use crate::{GITHUB, class};
+use crate::{GITHUB, class, github_logo};
 
 const INSTALL: &str = "curl -fsSL https://udoprog.github.io/trug/install.sh | sh";
 const FROM_SOURCE: &str = "cargo install trug";
@@ -112,7 +112,7 @@ pub fn Home() -> Html {
                     <Cluster>
                         <Button variant={ButtonVariant::Primary} href="#/manual/">{ "Read the manual" }</Button>
                         <Button href="#install">{ "Install" }</Button>
-                        <Button variant={ButtonVariant::Ghost} href={GITHUB}>{ "GitHub" }</Button>
+                        <Button variant={ButtonVariant::Ghost} href={GITHUB} icon={github_logo()}>{ "GitHub" }</Button>
                     </Cluster>
                 </Stack>
             </section>

@@ -12,6 +12,13 @@ package = "reinstallme-trug"
 version = "0.1"
 config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "aarch64-macos"], version = "semver", windows = "zip" }
 
+# GitHub's logo, which sockel ships, for the links to the repository.
+[[module]]
+package = "trug-icons"
+version = "0.2"
+read = ["icons/*.svg", "pkg:sockel/brands/github/*.svg"]
+config = { sets = { "sockel:github" = ["GitHub_Invertocat_Black", "GitHub_Invertocat_White"] } }
+
 # manual.rs is rendered from ../manual by the trug-manual module and
 # compiled in through build.rs.
 [[module]]
