@@ -76,6 +76,100 @@ fn manifest_rejects_conflicting_entries() {
 }
 
 #[test]
+fn locked_ignores_only_path_versions() {
+    const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    // A path `guest` beside a registry one of the same version, as when a module in the
+    // repository and one from crates.io share a guest crate.
+    let old = format!(
+        r#"
+version = 4
+
+[[package]]
+name = "guest"
+version = "0.4.0"
+dependencies = ["musli"]
+
+[[package]]
+name = "guest"
+version = "0.4.0"
+source = "{REGISTRY}"
+checksum = "aa"
+
+[[package]]
+name = "icons"
+version = "0.2.2"
+source = "{REGISTRY}"
+checksum = "bb"
+dependencies = ["guest 0.4.0 ({REGISTRY})"]
+
+[[package]]
+name = "manual"
+version = "0.4.1"
+dependencies = ["guest 0.4.0", "musli"]
+
+[[package]]
+name = "musli"
+version = "0.2.1"
+source = "{REGISTRY}"
+checksum = "cc"
+
+[[package]]
+name = "trug-modules"
+version = "0.0.0"
+dependencies = ["icons", "manual"]
+"#
+    );
+    assert!(differs_only_in_path_versions(&old, &old));
+
+    let released = old.replace("\"0.4.1\"", "\"0.4.2\"");
+    assert!(differs_only_in_path_versions(&old, &released));
+
+    // Cargo abbreviates entries anew and reorders packages once the two `guest`s differ.
+    let registry = format!(
+        "[[package]]\nname = \"guest\"\nversion = \"0.4.0\"\nsource = \"{REGISTRY}\"\nchecksum = \"aa\"\n\n"
+    );
+    let path = "[[package]]\nname = \"guest\"\nversion = \"0.4.0\"\ndependencies = [\"musli\"]\n\n";
+    let bumped = old
+        .replace(&registry, "")
+        .replace(
+            path,
+            &format!("{registry}{}", path.replace("0.4.0", "0.5.0")),
+        )
+        .replace(&format!("guest 0.4.0 ({REGISTRY})"), "guest 0.4.0")
+        .replace(
+            "[\"guest 0.4.0\", \"musli\"]",
+            "[\"guest 0.5.0\", \"musli\"]",
+        );
+    assert_ne!(bumped, old);
+    assert!(differs_only_in_path_versions(&old, &bumped), "{bumped}");
+
+    for (from, to) in [
+        // A registry package moved.
+        ("\"0.2.1\"", "\"0.2.2\""),
+        ("\"cc\"", "\"dd\""),
+        // A path package gained a dependency.
+        (
+            "[\"guest 0.4.0\", \"musli\"]",
+            "[\"guest 0.4.0\", \"icons\", \"musli\"]",
+        ),
+        // It now depends on the registry `guest` instead of the path one.
+        (
+            "[\"guest 0.4.0\", \"musli\"]",
+            &format!("[\"guest 0.4.0 ({REGISTRY})\", \"musli\"]"),
+        ),
+        // A package was added.
+        (
+            "[[package]]\nname = \"musli\"",
+            "[[package]]\nname = \"new\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"musli\"",
+        ),
+    ] {
+        let changed = released.replace(&from.replace("0.4.1", "0.4.2"), to);
+        assert_ne!(changed, released, "{from}");
+        assert!(!differs_only_in_path_versions(&old, &changed), "{to}");
+    }
+}
+
+#[test]
 fn reads_module_metadata() {
     let dir = Path::new("/crate");
     let metadata = json!({"trug": {"module": {"abi": "1.0", "wasm": "trug/m.wasm", "capabilities": ["read", "env"]}}});

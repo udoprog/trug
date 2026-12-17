@@ -476,7 +476,10 @@ without breaking anything.
 
 - `trug build --locked` and `trug serve --locked` pass `--locked` to cargo
   for the hidden workspace. They fail if `Trug.lock` would change, which is
-  what CI wants.
+  what CI wants. The versions of path packages are left out: they are built
+  from source, so releasing a module in the repository does not make the lock
+  stale. Cargo cannot skip them itself, so when it refuses the lock trug runs
+  it again without `--locked` and compares the working lock with `Trug.lock`.
 - `trug modules update [<package>]` runs `cargo update` in the hidden
   workspace and writes `Trug.lock`.
 - `trug modules outdated` compares each crates.io module's version in
@@ -605,7 +608,7 @@ put a lock file anywhere but beside the workspace root, so trug copies it:
    and gives each module's `manifest_path`, source kind and
    `[package.metadata.trug.module]`.
 4. It copies the working lock back to `Trug.lock` if the lock changed.
-   Nothing is written when nothing changed.
+   Nothing is written when nothing changed, or under `--locked`.
 
 A project with no `[[module]]` entries writes no hidden manifest and no
 `Trug.lock`, and runs no extra cargo.

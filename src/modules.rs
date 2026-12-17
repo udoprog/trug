@@ -18,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use cargo_metadata::{Message, Metadata, MetadataCommand, Package, TargetKind};
+use serde::Deserialize;
 
 use crate::config::{Module, ModuleBuild};
 use crate::packages::{METADATA_KEY, Query, normalize};
@@ -173,51 +174,67 @@ impl Workspace {
     }
 
     /// Writes the hidden manifest and the working lock, then resolves the
-    /// modules with `cargo metadata` and copies the working lock back to
-    /// `Trug.lock` if it changed. Does nothing without modules.
+    /// modules with `cargo metadata` and, unless `--locked`, copies the working
+    /// lock back to `Trug.lock` if it changed. Does nothing without modules.
     pub fn resolve(&self, modules: &[Module], query: &Query) -> Result<Vec<Resolved>, Error> {
         if modules.is_empty() {
             return Ok(Vec::new());
         }
         self.write(modules)?;
+        let metadata = match self.metadata(query, query.locked) {
+            Err(cargo_metadata::Error::CargoMetadata { stderr })
+                if query.locked && stderr.contains("because --locked was passed") =>
+            {
+                self.metadata_at_new_path_versions(query)?
+            }
+            result => result?,
+        };
+        if !query.locked {
+            self.save_lock()?;
+        }
+        resolved(&metadata, modules)
+    }
+
+    fn metadata(&self, query: &Query, locked: bool) -> Result<Metadata, cargo_metadata::Error> {
         let mut command = MetadataCommand::new();
         command.manifest_path(self.manifest_path());
         let mut other = vec!["--filter-platform".to_owned(), WASM_TARGET.to_owned()];
-        if query.locked {
+        if locked {
             other.push("--locked".to_owned());
         }
         if query.offline {
             other.push("--offline".to_owned());
         }
         command.other_options(other);
-        let metadata = command
-            .exec()
-            .map_err(|error| self.resolve_error(error, query))?;
-        self.save_lock()?;
-        resolved(&metadata, modules)
+        command.exec()
     }
 
-    /// Cargo's own message for a stale lock names the working lock under
-    /// `target`, which is not the file to update.
-    fn resolve_error(&self, error: cargo_metadata::Error, query: &Query) -> Error {
-        match &error {
-            cargo_metadata::Error::CargoMetadata { stderr }
-                if query.locked && stderr.contains("because --locked was passed") =>
-            {
-                let lock = self.lock_path();
-                let state = if lock.is_file() {
-                    "is out of date"
-                } else {
-                    "does not exist"
-                };
-                Error::Command(format!(
-                    "{} {state} and --locked was passed; run `trug build` without --locked to \
-                     write it, then commit it",
-                    lock.display()
-                ))
-            }
-            _ => Error::Cargo(error),
+    /// For a lock cargo refuses under `--locked`: lets cargo update the working
+    /// lock and accepts the result if only path packages changed version.
+    /// `Trug.lock` is left as it is.
+    fn metadata_at_new_path_versions(&self, query: &Query) -> Result<Metadata, Error> {
+        let lock = self.lock_path();
+        let stale = |state: &str| {
+            Error::Command(format!(
+                "{} {state} and --locked was passed; run `trug build` without --locked to \
+                 write it, then commit it",
+                lock.display()
+            ))
+        };
+        if !lock.is_file() {
+            return Err(stale("does not exist"));
         }
+        // Cargo's own message names the working lock under `target`, which is
+        // not the file to update.
+        let Ok(metadata) = self.metadata(query, false) else {
+            return Err(stale("is out of date"));
+        };
+        let read =
+            |path: &Path| std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_owned(), e));
+        if !differs_only_in_path_versions(&read(&lock)?, &read(&self.dir.join("Cargo.lock"))?) {
+            return Err(stale("is out of date"));
+        }
+        Ok(metadata)
     }
 
     /// `cargo update` in the hidden workspace, for one package or all, then
@@ -441,6 +458,104 @@ pub fn manifest(root: &Path, modules: &[Module]) -> Result<String, Error> {
     Ok(format!(
         "# Written by trug from Trug.toml; do not edit.\n{body}"
     ))
+}
+
+#[derive(Deserialize, PartialEq)]
+struct CargoLock {
+    #[serde(default)]
+    package: Vec<CargoLockPackage>,
+    #[serde(flatten)]
+    rest: toml::Table,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct CargoLockPackage {
+    name: String,
+    version: Option<String>,
+    source: Option<String>,
+    checksum: Option<String>,
+    replace: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+/// Whether two lock files hold the same packages and dependencies, not counting
+/// the versions of path packages (those without a `source`).
+fn differs_only_in_path_versions(old: &str, new: &str) -> bool {
+    match (without_path_versions(old), without_path_versions(new)) {
+        (Some(old), Some(new)) => old == new,
+        _ => false,
+    }
+}
+
+/// Parses a lock, dropping the versions of path packages. Dependency entries are
+/// spelled out in full, since how cargo abbreviates them depends on which
+/// versions the lock holds.
+fn without_path_versions(lock: &str) -> Option<CargoLock> {
+    let mut lock: CargoLock = toml::from_str(lock).ok()?;
+    // Path packages sharing a name are only told apart by version, so theirs stay.
+    let mut paths: BTreeMap<&str, usize> = BTreeMap::new();
+    for package in lock.package.iter().filter(|p| p.source.is_none()) {
+        let count = paths.entry(&package.name).or_default();
+        *count = count.saturating_add(1);
+    }
+    let unversioned =
+        |p: &CargoLockPackage| p.source.is_none() && paths.get(p.name.as_str()) == Some(&1);
+
+    // An entry is `name`, `name version` or `name version (source)`.
+    let spell = |entry: &String| {
+        let mut parts = entry.splitn(3, ' ');
+        let name = parts.next().unwrap_or_default();
+        let version = parts.next();
+        let source = parts
+            .next()
+            .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
+        let mut found = lock.package.iter().filter(|p| {
+            p.name == name
+                && version.is_none_or(|v| p.version.as_deref() == Some(v))
+                && source.is_none_or(|s| {
+                    // A git package's `source` ends in the commit, its entries don't.
+                    p.source.as_deref().and_then(|p| p.split('#').next()) == s.split('#').next()
+                })
+        });
+        // Without a source, an entry that several packages match means the path one.
+        let first = found.next()?;
+        let package = match first.source {
+            None => first,
+            Some(_) => found.find(|p| p.source.is_none()).unwrap_or(first),
+        };
+        Some(if unversioned(package) {
+            package.name.clone()
+        } else {
+            format!(
+                "{} {} {}",
+                package.name,
+                package.version.as_deref().unwrap_or_default(),
+                package.source.as_deref().unwrap_or_default()
+            )
+        })
+    };
+
+    let mut packages = Vec::new();
+    for package in &lock.package {
+        let mut dependencies = package
+            .dependencies
+            .iter()
+            .map(spell)
+            .collect::<Option<Vec<_>>>()?;
+        dependencies.sort();
+        packages.push(CargoLockPackage {
+            name: package.name.clone(),
+            version: package.version.clone().filter(|_| !unversioned(package)),
+            source: package.source.clone(),
+            checksum: package.checksum.clone(),
+            replace: package.replace.clone(),
+            dependencies,
+        });
+    }
+    packages.sort();
+    lock.package = packages;
+    Some(lock)
 }
 
 /// The `[[module]]` packages among the hidden package's direct dependencies.
