@@ -21,8 +21,8 @@ use route::Route;
 
 /// GitHub's logo, for a link whose label already names it.
 fn github_logo() -> Html {
-    let light = class::Icon::GitHubInvertocatBlack.url();
-    let dark = class::Icon::GitHubInvertocatWhite.url();
+    let light = class::Icon::GithubInvertocatBlack.url();
+    let dark = class::Icon::GithubInvertocatWhite.url();
 
     html! { <BrandLogo src={light} dark={dark} alt="" /> }
 }

@@ -2818,12 +2818,12 @@ dependencies = [
 
 [[package]]
 name = "sockel"
-version = "0.24.9"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f5cc8beb3754566623e9293a56952a78c5c5098ba4b456353146b8b9d1f3a66"
+checksum = "45136899621c3304e781b491dd558fbae8e768d996e9cc5212e05a5d3a43d3e2"
 dependencies = [
  "js-sys",
- "sockel-core 0.24.9",
+ "sockel-core 0.26.0",
  "wasm-bindgen",
  "web-sys",
  "yew",
