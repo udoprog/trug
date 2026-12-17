@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use trug_module::{Entry, Error, Kind};
+
 use super::*;
+use crate::module::{Files, own_folder};
 
 fn svg(set: Option<&str>, path: &str, bytes: &str) -> Svg {
     let name = path.rsplit('/').next().unwrap();
@@ -374,4 +377,66 @@ fn a_clash_with_a_named_set_names_both_files() {
         "pkg:sockel/icons/github.svg and pkg:sockel/brands/github/github.svg both give the \
          variant Icon::Github; rename one or leave it out of the set's filter"
     );
+}
+
+/// A project whose `icons` folder holds `x.svg`, listed only when granted.
+struct Project {
+    granted: bool,
+}
+
+impl Files for Project {
+    fn list(&mut self, dir: &str) -> Result<Vec<Entry>, Error> {
+        if !self.granted {
+            return Err(Error::Denied(format!("{dir:?} is not covered")));
+        }
+        Ok(vec![Entry {
+            name: "x.svg".to_owned(),
+            kind: Kind::File,
+        }])
+    }
+
+    fn read(&mut self, _: &str) -> Result<Vec<u8>, Error> {
+        Ok(b"<svg/>".to_vec())
+    }
+
+    fn warn(&mut self, message: &str) {
+        panic!("{message}");
+    }
+}
+
+#[test]
+fn sets_need_no_grant_for_the_default_folder() {
+    let mut project = Project { granted: false };
+    assert_eq!(own_folder(&mut project, None, true), Ok(Vec::new()));
+}
+
+#[test]
+fn a_granted_default_folder_joins_the_sets() {
+    let mut project = Project { granted: true };
+    assert_eq!(
+        own_folder(&mut project, None, true),
+        Ok(vec![svg(None, "icons/x.svg", "<svg/>")])
+    );
+}
+
+#[test]
+fn without_sets_the_default_folder_needs_a_grant() {
+    let mut project = Project { granted: false };
+    let error = own_folder(&mut project, None, false).unwrap_err();
+    assert!(
+        error.contains("grant it with read = [\"icons/*.svg\"]"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_named_folder_needs_a_grant_even_with_sets() {
+    let mut project = Project { granted: false };
+    for dir in ["icons", "art"] {
+        let error = own_folder(&mut project, Some(dir), true).unwrap_err();
+        assert!(
+            error.contains(&format!("grant it with read = [\"{dir}/*.svg\"]")),
+            "{error}"
+        );
+    }
 }

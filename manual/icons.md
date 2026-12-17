@@ -179,7 +179,8 @@ from:
 - A set's icon that gives the same variant as another icon (yours or another
   set's) fails the build, naming both files. Rename yours, or narrow the set's
   pattern so it leaves that icon out.
-- With sets, the project's own `icons` folder may be absent.
+- With sets, the project's own `icons` folder may be absent, and needs no
+  grant. A `dir` you set yourself still does.
 - `dynamic` patterns cover a set's icons like your own.
 - `trug serve` picks up icons added to or removed from a set's folder, such as
   a path dependency you are editing.
@@ -200,7 +201,9 @@ github = "brands/github"
 
 The app takes a named set as `"<crate>:<set>"`, with a grant on its folder,
 beside or instead of the crate's `icons` set, which the bare crate name keeps
-naming:
+naming. An app that takes only sets, like this one, has no icons of its own
+and grants nothing for an `icons` folder. If it does have one, grant it with
+`"icons/*.svg"`, or its icons are left out:
 
 ```toml
 [[module]]

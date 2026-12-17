@@ -611,6 +611,25 @@ fn named_sets_come_from_icon_sets_beside_the_default_one() {
     let log = lines.lock().unwrap().clone();
     assert!(!log.iter().any(|l| l.starts_with("warning: ")), "{log:?}");
 
+    // With sets, no grant on the default folder is needed: the module runs and leaves it
+    // out, so only the app's own uses of those icons fail to compile.
+    std::fs::write(
+        app.join("Trug.toml"),
+        sets_toml(
+            "\"pkg:icon-kit/brands/acme/*.svg\"",
+            "\"icon-kit:acme\" = [\"acme-*\"]",
+        ),
+    )
+    .unwrap();
+    let error = Pipeline::new(self::request(&app))
+        .build()
+        .unwrap_err()
+        .detail()
+        .to_string();
+    assert!(!error.contains("grant it"), "{error}");
+    let style = std::fs::read_to_string(&style_rs).unwrap();
+    assert_eq!(names(&style), ["AcmeLockup", "AcmeMark"]);
+
     // A filter that matches nothing in the named set warns naming it.
     std::fs::write(
         app.join("Trug.toml"),

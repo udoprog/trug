@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use musli::Decode;
-use trug_module::{Context, Error, Input, Kind};
+use trug_module::{Context, Entry, Error, Input, Kind};
 
 use crate::{Options, Svg, matches, plan, set_folder, set_key, unmatched};
 
@@ -33,15 +33,48 @@ struct Metadata {
     icon_sets: BTreeMap<String, String>,
 }
 
+/// What the run asks of trug to find icons.
+pub(crate) trait Files {
+    fn list(&mut self, dir: &str) -> Result<Vec<Entry>, Error>;
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, Error>;
+    fn warn(&mut self, message: &str);
+}
+
+impl Files for Context {
+    fn list(&mut self, dir: &str) -> Result<Vec<Entry>, Error> {
+        Context::list(self, dir)
+    }
+
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
+        Context::read(self, path)
+    }
+
+    fn warn(&mut self, message: &str) {
+        Context::warn(self, message);
+    }
+}
+
+/// The project's own icons, from `dir` or `icons` when it is left out.
+pub(crate) fn own_folder(
+    files: &mut impl Files,
+    dir: Option<&str>,
+    has_sets: bool,
+) -> Result<Vec<Svg>, String> {
+    // With sets, a project may have no icons of its own, and so no reason to
+    // grant the default folder. trug refuses an ungranted folder whether or not
+    // it exists.
+    let skip_denied = has_sets && dir.is_none();
+    let dir = dir.unwrap_or("icons").trim_matches('/');
+    match folder_svgs(files, None, dir, None, skip_denied)? {
+        Some(svgs) => Ok(svgs),
+        None if has_sets => Ok(Vec::new()),
+        None => Err(format!("cannot list {dir:?}: it does not exist")),
+    }
+}
+
 fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
     let config: Config = input.config()?;
-    let dir = config.dir.as_deref().unwrap_or("icons").trim_matches('/');
-    let mut svgs = match folder_svgs(ctx, None, dir, None)? {
-        Some(svgs) => svgs,
-        // With sets, a project may have no icons of its own.
-        None if !config.sets.is_empty() => Vec::new(),
-        None => return Err(format!("cannot list {dir:?}: it does not exist")),
-    };
+    let mut svgs = own_folder(ctx, config.dir.as_deref(), !config.sets.is_empty())?;
     for (name, filter) in &config.sets {
         svgs.extend(set(ctx, &input, name, filter)?);
     }
@@ -96,7 +129,7 @@ fn set(
     };
     // The crate is in the graph, so a missing folder is the crate's mistake, not a
     // feature turned off: an empty set would hide it.
-    folder_svgs(ctx, Some(name), &dir, Some(filter))?.ok_or_else(|| {
+    folder_svgs(ctx, Some(name), &dir, Some(filter), false)?.ok_or_else(|| {
         format!(
             "set {name}: cannot list {dir:?}: the crate's {names} names a folder that does \
              not exist"
@@ -105,16 +138,19 @@ fn set(
 }
 
 /// The `.svg` files directly in `dir`, read through the context, those whose
-/// stem matches `filter` when there is one; `None` when `dir` does not exist.
+/// stem matches `filter` when there is one; `None` when `dir` does not exist, or
+/// when `skip_denied` and no grant covers it.
 fn folder_svgs(
-    ctx: &mut Context,
+    ctx: &mut impl Files,
     set: Option<&str>,
     dir: &str,
     filter: Option<&[String]>,
+    skip_denied: bool,
 ) -> Result<Option<Vec<Svg>>, String> {
     let prefix = set.map(|set| format!("set {set}: ")).unwrap_or_default();
     let entries = match ctx.list(dir) {
         Ok(entries) => entries,
+        Err(Error::Denied(_)) if skip_denied => return Ok(None),
         Err(Error::Denied(_)) => {
             return Err(format!(
                 "{prefix}cannot list {dir:?}: grant it with read = [\"{dir}/*.svg\"] in the \
