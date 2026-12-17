@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::{Error, Obtain, Workspace, obtain};
 use crate::config::{Module, ModuleLimits};
 use crate::inputs::Inputs;
-use crate::module::{self, Grants, Level, Limits, Observation, Outcome, Runtime, Sandbox};
+use crate::module::{self, Denial, Grants, Level, Limits, Observation, Outcome, Runtime, Sandbox};
 use crate::packages::{Query, normalize};
 use crate::report::{Event, Reporter};
 
@@ -52,7 +52,7 @@ pub struct ModuleRun {
     pub includes: Vec<(PathBuf, u64)>,
     /// Its section of the app's generated style module (ABI 1.2), if it sent one.
     pub style: Option<String>,
-    /// What the context denied, in call order.
+    /// What the context denied, in call order, without paths which don't exist.
     pub denied: Vec<String>,
     /// Paths to watch: what the module observed and its grants' prefixes.
     pub watch: Vec<PathBuf>,
@@ -161,7 +161,8 @@ pub fn run(
                 Level::Warning => Event::Warning(&line),
             });
         }
-        for denied in &outcome.denied {
+        let denied = sandbox.reportable(&outcome.denied);
+        for denied in &denied {
             request.reporter.emit(&Event::Warning(&format!(
                 "module {} was denied: {denied}; grant it with `read = [...]` or `env = [...]` in its [[module]]",
                 package.name
@@ -207,7 +208,7 @@ pub fn run(
                     .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
                     .collect(),
                 style: outcome.style,
-                denied: outcome.denied,
+                denied,
                 watch,
                 inputs,
             },
@@ -439,7 +440,7 @@ pub fn cache_key(wasm: &[u8], input: &[u8], grants: &Grants, limits: &Limits) ->
 struct Entry {
     trace: Vec<Observation>,
     logs: Vec<(Level, String)>,
-    denied: Vec<String>,
+    denied: Vec<Denial>,
     /// Output paths, in order; the bytes of the n-th are in `files/<n>`.
     files: Vec<String>,
     /// Include paths, in order; the bytes of the n-th are in `includes/<n>`.

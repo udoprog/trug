@@ -227,7 +227,40 @@ fn denies_ungranted_and_missing() {
         answers(&out),
         [Answer::Error(DENIED), Answer::Error(NOT_FOUND)]
     );
-    assert_eq!(out.denied.len(), 1);
+    assert_eq!(
+        out.denied,
+        [Denial {
+            path: Some("secret.txt".into()),
+            message: "\"secret.txt\" is not covered by a read grant".into(),
+        }]
+    );
+}
+
+#[test]
+fn only_denials_of_what_exists_are_reportable() {
+    let root = temp("reportable");
+    file(&root, "secret.txt", "no");
+    let wat = Wat::default()
+        .call("list", "icons")
+        .call("read", "secret.txt")
+        .call("stat", "gone.txt")
+        .call("env", "HOME")
+        .call("read", "pkg:kit/a.svg");
+    let open = || sandbox(&root, &[], &[]);
+    let out = run(open(), wat).unwrap();
+    assert_eq!(answers(&out), vec![Answer::Error(DENIED); 5]);
+
+    // An environment variable and an ungranted package can't be checked.
+    let reported = open().reportable(&out.denied);
+    assert_eq!(reported.len(), 3, "{reported:?}");
+    assert!(reported[0].starts_with("\"secret.txt\""), "{reported:?}");
+    assert!(reported[1].starts_with("$HOME"), "{reported:?}");
+    assert!(reported[2].starts_with("\"pkg:kit/a.svg\""), "{reported:?}");
+
+    std::fs::create_dir(root.join("icons")).unwrap();
+    let reported = open().reportable(&out.denied);
+    assert_eq!(reported.len(), 4, "{reported:?}");
+    assert!(reported[0].starts_with("\"icons\""), "{reported:?}");
 }
 
 #[test]

@@ -285,7 +285,9 @@ what the cache records (section 5).
 - **Denials** fail the call, not the build. The module decides what to do
   with the error. trug also lists each denied path in the build report
   ("module X was denied `docs/a.md`; grant it with `read = [...]`"), so a
-  missing grant is easy to spot.
+  missing grant is easy to spot. A denied path which doesn't exist is left
+  out: a grant would not change what the module gets, and a module may look
+  for an optional folder.
 - **Limits**: wasmtime fuel (a run that takes too long fails the build with
   "out of fuel"), a memory limit through `StoreLimits` (256 MiB), and quotas
   on the context: 64 MiB read in total, 64 MiB written, 1000 files written.

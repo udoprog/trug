@@ -169,7 +169,8 @@ There is no clock, randomness, network or process spawning, and no way to read
   fails the build. A module's includes and its writes are apart: both may use
   `manual.json`.
 - **Denied calls** fail the call, not the build. Each is also printed as a
-  warning naming the grant that would allow it.
+  warning naming the grant that would allow it, except for a path which does
+  not exist, where a grant would change nothing.
 - **Limits:** fuel (a run that uses it up fails with "out of fuel"), memory,
   and quotas on bytes read, bytes written and files written. Writes,
   includes and the style section count against the same write quotas. Defaults and keys are in

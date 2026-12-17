@@ -709,6 +709,42 @@ fn named_sets_come_from_icon_sets_beside_the_default_one() {
     let _ = std::fs::remove_dir_all(&kit);
 }
 
+#[test]
+#[ignore]
+fn a_denied_folder_warns_only_once_it_exists() {
+    let _lock = APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, kit) = kit_app("icons-denied", KIT_READ, "\"bell\"");
+    std::fs::write(
+        app.join("Trug.toml"),
+        kit_toml("\"pkg:icon-kit/svg/*.svg\"", "\"bell\""),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(app.join("icons")).unwrap();
+    let (request, lines) = logged(&app);
+    let mut pipeline = Pipeline::new(request);
+    let denied = |lines: &Mutex<Vec<String>>| {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("was denied: \"icons\""))
+            .count()
+    };
+
+    // The app still names icons of the folder it lacks, so cargo fails; the module has run.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    pipeline.build().unwrap_err();
+    assert_eq!(denied(&lines), 0, "{:?}", lines.lock().unwrap());
+
+    std::fs::create_dir(app.join("icons")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    pipeline.build().unwrap_err();
+    assert_eq!(denied(&lines), 1, "{:?}", lines.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&kit);
+}
+
 fn request_dist(app: &Path) -> PathBuf {
     request(app).config.paths(app).dist
 }

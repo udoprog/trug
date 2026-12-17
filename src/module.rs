@@ -398,8 +398,16 @@ pub struct Outcome {
     pub style: Option<String>,
     pub trace: Vec<Observation>,
     pub logs: Vec<(Level, String)>,
-    /// Paths and variable names that were denied, in call order, for the build report.
-    pub denied: Vec<String>,
+    /// Every denied call, in call order; [`Sandbox::reportable`] picks what a build reports.
+    pub denied: Vec<Denial>,
+}
+
+/// A call the sandbox denied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Denial {
+    /// The guest path the call named; `None` for an environment variable.
+    pub path: Option<String>,
+    pub message: String,
 }
 
 type EnvLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -634,6 +642,35 @@ impl Sandbox {
             dir.clone()
         } else {
             dir.join(rel)
+        })
+    }
+
+    /// The messages of the denials worth telling the user about, in call order: all but
+    /// those of paths which don't exist, where a grant would not change what the module
+    /// gets. Asked when reporting, since a path can appear after a run was cached.
+    pub fn reportable(&self, denied: &[Denial]) -> Vec<String> {
+        denied
+            .iter()
+            .filter(|d| !d.path.as_deref().is_some_and(|path| self.missing(path)))
+            .map(|d| d.message.clone())
+            .collect()
+    }
+
+    /// Whether nothing is at a guest path. False when that can't be told, such as for a
+    /// package without a grant, whose directory the sandbox doesn't know.
+    fn missing(&self, guest: &str) -> bool {
+        let Some((package, rel)) = split_guest(guest) else {
+            return false;
+        };
+        let scope = match &package {
+            None => Some(&self.main),
+            Some(name) => self.packages.get(name),
+        };
+        scope.is_some_and(|scope| {
+            scope
+                .dir
+                .as_ref()
+                .is_none_or(|dir| matches!(dir.join(&rel).try_exists(), Ok(false)))
         })
     }
 
@@ -1142,11 +1179,20 @@ struct State {
 
 impl State {
     fn error(&mut self, code: i64, message: String) -> i64 {
-        if code == DENIED {
-            self.outcome.denied.push(message.clone());
-        }
         self.last_error = Some(message);
         code
+    }
+
+    /// [`State::error`] for a call that reads `path`, or an environment variable without
+    /// one, which also records a denial.
+    fn refuse(&mut self, path: Option<&str>, code: i64, message: String) -> i64 {
+        if code == DENIED {
+            self.outcome.denied.push(Denial {
+                path: path.map(str::to_owned),
+                message: message.clone(),
+            });
+        }
+        self.error(code, message)
     }
 }
 
@@ -1245,7 +1291,7 @@ fn read(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
                 path: raw.to_owned(),
                 answer: Answer::Error(code),
             });
-            Ok(state.error(code, message))
+            Ok(state.refuse(Some(raw), code, message))
         }
     }
 }
@@ -1309,7 +1355,7 @@ fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     });
     match result {
         Ok(bytes) => give(caller, &bytes),
-        Err((code, message)) => Ok(state.error(code, message)),
+        Err((code, message)) => Ok(state.refuse(Some(raw), code, message)),
     }
 }
 
@@ -1342,7 +1388,7 @@ fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
             let bytes = musli::json::to_vec(&stat).map_err(wasmtime::Error::msg)?;
             give(caller, &bytes)
         }
-        Err((code, message)) => Ok(state.error(code, message)),
+        Err((code, message)) => Ok(state.refuse(Some(raw), code, message)),
     }
 }
 
@@ -1366,7 +1412,7 @@ fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
     });
     match result {
         Ok(value) => give(caller, value.as_bytes()),
-        Err((code, message)) => Ok(state.error(code, message)),
+        Err((code, message)) => Ok(state.refuse(None, code, message)),
     }
 }
 

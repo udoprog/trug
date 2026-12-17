@@ -179,7 +179,7 @@ It holds what the human summary shows:
   [`[style] prune`](trug-toml.md#pruning) dropped from it.
 - `modules`: each `[[module]]` run: `obtained` is `prebuilt` or `built`,
   `cached` whether its outputs came from the output cache, `denied` how many
-  calls its sandbox denied.
+  calls its sandbox denied, not counting paths which don't exist.
 - `wasm_opt`: `ran`, `cached`, `dev_build`, `disabled` (`[build] wasm_opt =
   false`), `missing` (no wasm-opt found) or `no_app`; `wasm_unoptimized` is the
   wasm's size before wasm-opt, when it ran.
