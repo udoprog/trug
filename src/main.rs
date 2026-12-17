@@ -945,6 +945,9 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
             .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
             .collect::<std::io::Result<Vec<_>>>()?;
         out.serving(&urls, &proxied, &watching);
+        if !no_watch {
+            out.waiting();
+        }
         if open && let Some(listener) = listeners.first() {
             open_browser(browser_url(listener.local_addr()?, &public_url), out);
         }

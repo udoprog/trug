@@ -23,7 +23,12 @@ it changes:
 ●        trug serve · http://127.0.0.1:8080/ · waiting for changes
 ✓   0.1s build · dev, reused metadata, cargo, reloaded 1 page · style/app.scss changed
 ✗   0.0s build › compiling styles · failed
-✗   0.0s build · style/app.scss: Undefined variable. … · style/app.scss changed
+✗   0.0s build · style/app.scss: Undefined variable. · style/app.scss changed
+           ╷
+         1 │ .a { color: $nope; }
+           │             ^^^^^
+           ╵
+           style/app.scss 1:13  root stylesheet
 ●        trug serve · http://127.0.0.1:8080/ · serving the last good build
 ○        build · skipped: no step reads it · notes.md changed
 ```

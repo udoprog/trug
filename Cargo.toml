@@ -32,7 +32,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 base64 = "0.23.1"
 cargo_metadata = "0.23.1"
 clap = { version = "4.6.8", features = ["derive"] }
-fanfare = { version = "0.2.0", features = ["clap"] }
+fanfare = { version = "0.3.3", features = ["clap"] }
 flate2 = "1.1.11"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 globset = "0.4.16"

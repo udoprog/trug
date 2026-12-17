@@ -128,6 +128,15 @@ impl Out {
         }
     }
 
+    /// Says that changes are waited for. The JSON banner has nothing to add.
+    pub fn waiting(&self) {
+        if let Out::Watch(shown) = self
+            && let Some(watch) = &*lock(&shown.watch)
+        {
+            watch.waiting();
+        }
+    }
+
     /// Returns once serving is to stop, at Ctrl-C.
     pub async fn stopped(&self) {
         match self {
@@ -392,6 +401,25 @@ mod tests {
             described.task("serve").warnings(),
             ["watch error: gone", "proxy: backend down"]
         );
+    }
+
+    #[test]
+    fn serving_only_waits_for_changes_when_told_to() {
+        for waits in [false, true] {
+            let recorder = Recorder::new();
+            let shown = Shown::new(&recorder);
+            let out = Out::Watch(shown.clone());
+            out.build(None).ok(&Report::default(), false, None);
+            out.serving(&["http://127.0.0.1:8080/".into()], &[], &[]);
+
+            if waits {
+                out.waiting();
+            }
+
+            shown.end(Ok::<_, std::io::Error>(())).unwrap();
+            let described = recorder.end().to_string();
+            assert_eq!(described.contains("waiting for changes"), waits);
+        }
     }
 
     #[test]
