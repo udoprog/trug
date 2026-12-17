@@ -1,8 +1,8 @@
 [package]
 name = "trug-site"
 edition = "2024"
-publish = false
 repository = "https://github.com/udoprog/trug"
+publish = false
 
 [dependencies]
 sockel = { version = "0.24.0", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual"] }
