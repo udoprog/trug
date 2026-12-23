@@ -1990,6 +1990,8 @@ pub(crate) struct Scanned {
     pub sources: std::collections::BTreeSet<PathBuf>,
     /// The classes and styles the page itself writes.
     pub page: html::Written,
+    /// The Rust pruning read.
+    pub rust: crate::source::Sources,
 }
 
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
@@ -2093,6 +2095,9 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         css,
         sources,
         page: html::written(&html),
+        rust: pruner
+            .map(crate::prune::Pruner::into_sources)
+            .unwrap_or_default(),
     })
 }
 

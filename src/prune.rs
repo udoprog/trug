@@ -18,16 +18,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
-use crate::check::{CLOSE, OPEN};
 use crate::class_module::ClassModule;
 use crate::classes::{matches, selector_list};
 use crate::config::Style;
 use crate::inputs::Inputs;
 use crate::packages::Packages;
-use crate::source::{Item, attributes, impl_header, items, module_tree, test_files};
+use crate::source::{
+    CLOSE, Item, OPEN, Source, Sources, attributes, canonical, class_module_files, identifiers,
+    impl_header, imports, items, module_tree, words,
+};
 
 /// What pruning dropped from one stylesheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,8 +99,8 @@ pub(crate) struct Pruner {
     app_idents: BTreeSet<String>,
     app_literals: BTreeSet<String>,
     allowed: Vec<String>,
-    /// The Rust files read and the directories listed.
-    inputs: Inputs,
+    /// The Rust read.
+    sources: Sources,
 }
 
 impl Pruner {
@@ -116,9 +119,7 @@ impl Pruner {
     ) -> Result<Option<Self>, String> {
         let mut libraries = Vec::new();
         let mut ids = BTreeSet::new();
-        let mut inputs = Inputs::new();
         let mut lib_files = Vec::new();
-        let mut module_files = BTreeSet::new();
         for package in packages.iter() {
             if Some(package.id.as_str()) == app {
                 continue;
@@ -126,7 +127,6 @@ impl Pruner {
             let Some(module) = &package.classes else {
                 continue;
             };
-            module_files.insert(canonical(&module.path));
             let target = metadata
                 .packages
                 .iter()
@@ -145,17 +145,17 @@ impl Pruner {
             return Ok(None);
         }
 
+        let error = |e: crate::source::ReadError| e.to_string();
+        let mut sources = Sources::default();
+        let module_files = class_module_files(&libraries);
         let mut modules = Vec::new();
         for path in &module_files {
-            let code = crate::check::code(&read(path, &mut inputs)?);
-            modules.push((Role::ClassModule, code));
+            modules.push((Role::ClassModule, sources.file(path).map_err(error)?));
         }
         for (dir, root) in &lib_files {
-            let mut files = BTreeSet::new();
-            rust_files(dir, &mut files, &mut inputs)?;
-            let codes = codes(files, &mut inputs)?;
-            let tree = module_tree(root, &codes);
-            for (file, code) in codes {
+            let files = sources.under(std::slice::from_ref(dir)).map_err(error)?;
+            let tree = module_tree(root, &files);
+            for (file, source) in files {
                 if module_files.contains(&file) {
                     continue;
                 }
@@ -166,46 +166,48 @@ impl Pruner {
                 } else {
                     Role::Loose
                 };
-                modules.push((role, code));
+                modules.push((role, source));
             }
         }
 
         let skip = skip.map(canonical);
-        let mut files = BTreeSet::new();
-        for root in roots {
-            rust_files(root, &mut files, &mut inputs)?;
-        }
-        for dir in between(metadata, app, &ids) {
-            rust_files(&dir, &mut files, &mut inputs)?;
-        }
-        let mut app = codes(files, &mut inputs)?;
-        app.retain(|file, _| skip.as_ref() != Some(file) && !module_files.contains(file));
-        let mut app: Vec<String> = app.into_values().collect();
-        let page = crate::html::written(&read(&crate::inputs::absolute(page), &mut inputs)?);
-        // As a string literal writing them.
-        app.push(format!("{OPEN}{}{CLOSE}", page.classes.join(" ")));
+        let mut roots = roots.to_vec();
+        roots.extend(between(metadata, app, &ids));
+        let mut files = sources.under(&roots).map_err(error)?;
+        files.retain(|file, _| skip.as_ref() != Some(file) && !module_files.contains(file));
+        let mut app: Vec<Arc<Source>> = files.into_values().collect();
+        let page = crate::inputs::absolute(page);
+        let html =
+            std::fs::read_to_string(&page).map_err(|e| format!("{}: {e}", page.display()))?;
+        sources.inputs.files.insert(page);
+        let page = crate::html::written(&html);
+        app.push(Arc::new(Source::writing(&page.classes)));
         let allowed = style.dynamic.iter().chain(&style.foreign).cloned();
         let mut pruner = Self::read(&libraries, &modules, &app, allowed.collect());
-        pruner.inputs = inputs;
+        pruner.sources = sources;
         Ok(Some(pruner))
     }
 
-    /// The pruner for the class modules `libraries`, the code of their crates' files, the
-    /// app's code, and the `dynamic` and `foreign` patterns.
+    /// The pruner for the class modules `libraries`, the files of their crates, the app's
+    /// sources, and the `dynamic` and `foreign` patterns.
     fn read(
         libraries: &[&ClassModule],
-        files: &[(Role, String)],
-        app: &[String],
+        files: &[(Role, Arc<Source>)],
+        app: &[Arc<Source>],
         allowed: Vec<String>,
     ) -> Self {
         let mut modules: Vec<Module> = files
             .iter()
-            .flat_map(|(role, code)| Module::read(*role, code))
+            .flat_map(|(role, source)| Module::read(*role, &source.code))
             .collect();
         export_impls(&mut modules);
-        let app = app.join("\n");
-        let app_idents = idents(&app);
-        let app_literals = literals(&app);
+        let all = |of: fn(&Source) -> &BTreeMap<String, usize>| {
+            app.iter()
+                .flat_map(|source| of(source).keys().cloned())
+                .collect::<BTreeSet<String>>()
+        };
+        let app_idents = all(|source| &source.idents);
+        let app_literals = all(|source| &source.words);
 
         let mut names = app_idents.clone();
         let mut reached = Vec::new();
@@ -239,13 +241,18 @@ impl Pruner {
             app_idents,
             app_literals,
             allowed,
-            inputs: Inputs::new(),
+            sources: Sources::default(),
         }
     }
 
     /// The Rust files read and the directories listed, for a step's inputs.
     pub(crate) fn inputs(&self) -> &Inputs {
-        &self.inputs
+        &self.sources.inputs
+    }
+
+    /// The Rust read, for `trug check` to read no file again.
+    pub(crate) fn into_sources(self) -> Sources {
+        self.sources
     }
 
     /// The library classes among `styled` that no reached code writes.
@@ -352,7 +359,7 @@ impl Module {
             }
             match item.kind {
                 "use" if apart => {
-                    let renamed = crate::check::imports(text)
+                    let renamed = imports(text)
                         .into_iter()
                         .filter(|(name, path)| path.last() != Some(name));
                     out.extend(renamed.map(|(name, path)| Self {
@@ -519,124 +526,19 @@ fn between(metadata: &Metadata, app: Option<&str>, libraries: &BTreeSet<&str>) -
         }
         found.extend(more);
     }
-    metadata
+    let between = metadata
         .packages
         .iter()
-        .filter(|package| found.contains(&package.id) && !app.contains(&&package.id))
-        .flat_map(|package| &package.targets)
-        .filter(|target| crate::check::is_lib(target))
-        .filter_map(|target| target.src_path.parent())
-        .map(|dir| dir.as_std_path().to_owned())
-        .collect()
+        .filter(|package| found.contains(&package.id) && !app.contains(&&package.id));
+    crate::check::lib_dirs(between)
 }
 
-/// The identifiers `code` (as [`crate::check::code`] gives it) names outside its literals: a
-/// literal, such as an attribute's `feature = "name"`, names no item.
 fn idents(code: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut word = String::new();
-    let mut inside = false;
-    for c in code.chars() {
-        match c {
-            OPEN => inside = true,
-            CLOSE => inside = false,
-            _ if inside => continue,
-            c if c.is_alphanumeric() || c == '_' => {
-                word.push(c);
-                continue;
-            }
-            _ => {}
-        }
-        if !word.is_empty() {
-            out.insert(std::mem::take(&mut word));
-        }
-    }
-    if !word.is_empty() {
-        out.insert(word);
-    }
-    out
+    identifiers(code).into_keys().collect()
 }
 
-/// The words inside `code`'s literals, punctuation but `-` and `_` splitting them, and those
-/// between spaces.
 fn literals(code: &str) -> BTreeSet<String> {
-    let odd = crate::check::odd_words(code);
-    let mut out: BTreeSet<String> = odd.into_iter().map(str::to_owned).collect();
-    let mut word = String::new();
-    let mut inside = false;
-    for c in code.chars() {
-        match c {
-            OPEN => inside = true,
-            CLOSE => inside = false,
-            c if inside && (c.is_alphanumeric() || c == '-' || c == '_') => {
-                word.push(c);
-                continue;
-            }
-            _ => {}
-        }
-        if !word.is_empty() {
-            out.insert(std::mem::take(&mut word));
-        }
-    }
-    out
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| crate::inputs::absolute(path))
-}
-
-fn read(file: &Path, inputs: &mut Inputs) -> Result<String, String> {
-    inputs.files.insert(file.to_owned());
-    std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
-}
-
-/// The code of each of `files`, but those which are only test code.
-fn codes(
-    files: BTreeSet<PathBuf>,
-    inputs: &mut Inputs,
-) -> Result<BTreeMap<PathBuf, String>, String> {
-    let mut texts = BTreeMap::new();
-    for file in files {
-        let text = read(&file, inputs)?;
-        texts.insert(file, text);
-    }
-    let tests = test_files(&texts);
-    Ok(texts
-        .into_iter()
-        .filter(|(file, _)| !tests.contains(file))
-        .map(|(file, text)| (file, crate::check::code(&text)))
-        .collect())
-}
-
-/// Adds the `.rs` files at or under `path`, canonical, and records the directories listed. A
-/// missing path is an error.
-fn rust_files(
-    path: &Path,
-    files: &mut BTreeSet<PathBuf>,
-    inputs: &mut Inputs,
-) -> Result<(), String> {
-    let error = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let meta = std::fs::metadata(path).map_err(|e| error(path, e))?;
-    if meta.is_file() {
-        files.insert(canonical(path));
-        return Ok(());
-    }
-    let mut stack = vec![path.to_owned()];
-    while let Some(dir) = stack.pop() {
-        inputs.dirs.insert(crate::inputs::absolute(&dir));
-        let entries = std::fs::read_dir(&dir).map_err(|e| error(&dir, e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| error(&dir, e))?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|e| error(&path, e))?;
-            if kind.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") && path.is_file() {
-                files.insert(canonical(&path));
-            }
-        }
-    }
-    Ok(())
+    words(code).into_keys().collect()
 }
 
 /// At-rules whose block holds rules.

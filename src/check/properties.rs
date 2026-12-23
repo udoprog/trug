@@ -229,7 +229,7 @@ pub(crate) fn undefined(
     css: &[(PathBuf, String)],
     sass: &[(PathBuf, String)],
     page: &[&str],
-    code: &[(PathBuf, String)],
+    code: &[&str],
     style: &Style,
 ) -> (Vec<Undefined>, Vec<String>) {
     let mut defined = BTreeSet::new();
@@ -254,7 +254,7 @@ pub(crate) fn undefined(
     let written = |name: &str| {
         let escaped = escape(name);
         code.iter()
-            .any(|(_, code)| writes(code, name) || writes(code, &escaped))
+            .any(|code| writes(code, name) || writes(code, &escaped))
     };
     let missing: Vec<(String, Vec<&Path>)> = bare
         .into_iter()
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(read.bare.keys().collect::<Vec<_>>(), ["--3x", "--gap-1.5"]);
 
         let css = paths(&[("a.css", "a { b: var(--a\\.1) var(--b\\.1) var(--c\\.1) }")]);
-        let code = paths(&[("lib.rs", "set_property(\"--a.1\", v); style=\"--b\\.1: 2\"")]);
+        let code = ["set_property(\"--a.1\", v); style=\"--b\\.1: 2\""];
         let (undefined, _) = super::undefined(&css, &[], &[], &code, &Style::default());
         let names: Vec<_> = undefined.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["--c.1"]);
@@ -383,11 +383,10 @@ mod tests {
                 "// var(--typo)\n.c {\n  color: var(--typo);\n}\n",
             ),
         ]);
-        let code = paths(&[(
-            "src/lib.rs",
+        let code = [
             "fn f() { html! { <b style=\"--inline: 2px\" /> }; el.set_property(\"--rust-x\", v); \
              \"--typos\"; }",
-        )]);
+        ];
         let style = Style {
             properties: vec!["--popover-*".into(), "--gone".into()],
             ..Style::default()

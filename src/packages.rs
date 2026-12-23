@@ -636,17 +636,10 @@ fn class_module(
     let path = root.join(file);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| error(format!("classes: {}: {e}", path.display())))?;
-    let lib = package.targets.iter().find(|target| {
-        target.kind.iter().any(|kind| {
-            matches!(
-                kind,
-                cargo_metadata::TargetKind::Lib
-                    | cargo_metadata::TargetKind::RLib
-                    | cargo_metadata::TargetKind::CDyLib
-                    | cargo_metadata::TargetKind::DyLib
-            )
-        })
-    });
+    let lib = package
+        .targets
+        .iter()
+        .find(|target| crate::check::is_lib(target));
     let (crate_name, module) = match lib {
         Some(lib) => {
             let root = lib.src_path.as_std_path();

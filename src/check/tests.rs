@@ -1,4 +1,22 @@
 use super::*;
+use crate::source::{CLOSE, OPEN, code, identifiers, rust_paths};
+
+/// The words inside [`code`]'s string literals, in order.
+fn literals(code: &str) -> Vec<&str> {
+    code.split([OPEN, CLOSE])
+        .skip(1)
+        .step_by(2)
+        .flat_map(|literal| literal.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn read(files: &[(PathBuf, String)]) -> Vec<(PathBuf, Arc<Source>)> {
+    files
+        .iter()
+        .map(|(path, text)| (path.clone(), Arc::new(Source::new(path, text))))
+        .collect()
+}
 
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
@@ -22,7 +40,7 @@ fn file(text: &str) -> Vec<(PathBuf, String)> {
 /// [`super::analyze`] without a library, and with a page writing nothing.
 fn analyze(classes: &BTreeSet<String>, files: &[(PathBuf, String)], style: &Style) -> Report {
     let page = (Path::new("index.html"), [].as_slice());
-    super::analyze(classes, &BTreeSet::new(), page, files, style)
+    super::analyze(classes, &BTreeSet::new(), page, &read(files), style)
 }
 
 #[test]
@@ -87,7 +105,7 @@ fn strips_comments_char_literals_and_raw_strings() {
                   let r = r#\"raw \"x\" y\"#; let b = b\"bytes\"; let s = \"a\\\"b\\nc\";";
     let code = code(source);
     assert_eq!(literals(&code), ["raw", "x", "y", "bytes", "a", "b", "c"]);
-    assert!(identifiers(&code).contains(&"a"), "{code:?}");
+    assert!(identifiers(&code).contains_key("a"), "{code:?}");
 }
 
 #[test]
@@ -347,7 +365,7 @@ fn a_librarys_classes_are_known() {
         &set(&["app-x"]),
         &set(&["lib-card", "other-x", "app-card"]),
         (Path::new("index.html"), &[]),
-        &file("let class = \"app-x app-card app-typo\";"),
+        &read(&file("let class = \"app-x app-card app-typo\";")),
         &style,
     );
     assert_eq!(report.stale, [("foreign", "gone-*".to_owned())]);
@@ -363,7 +381,7 @@ fn the_page_writes_its_classes() {
         &set(&["app-body", "app-button"]),
         &set(&["app-boot"]),
         (page, &words),
-        &file("style::BUTTON"),
+        &read(&file("style::BUTTON")),
         &prefixed(),
     );
     assert!(report.dead.is_empty(), "{:?}", report.dead);
@@ -501,6 +519,7 @@ fn omitted_classes_written_by_constant_or_literal() {
                 .to_owned(),
         ),
     ];
+    let files = read(&files);
     let found = omitted(&[&module], &styled, &files);
     assert_eq!(
         found,

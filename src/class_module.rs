@@ -73,13 +73,13 @@ pub fn module_path(lib_dir: &Path, lib_root: &Path, file: &Path) -> Vec<String> 
 
 /// The `pub const NAME: &str = "class";` items of `source`, in order.
 pub fn consts(source: &str) -> Vec<(String, String)> {
-    find_consts(&crate::check::code(source))
+    find_consts(&crate::source::code(source))
         .into_iter()
         .map(|(name, value, _)| (name.to_owned(), value.to_owned()))
         .collect()
 }
 
-/// `code`, a class module's as [`crate::check::code`] gives it, without the constants
+/// `code`, a class module's as [`crate::source::code`] gives it, without the constants
 /// [`consts`] reads: what is left of each is its `pub` and its `;`.
 pub(crate) fn without_consts(code: &str) -> String {
     let mut out = String::with_capacity(code.len());
@@ -94,7 +94,7 @@ pub(crate) fn without_consts(code: &str) -> String {
 
 /// Each constant's name and value, and where it is: from its `const` up to its `;`.
 fn find_consts(code: &str) -> Vec<(&str, &str, Range<usize>)> {
-    use crate::check::{CLOSE, OPEN};
+    use crate::source::{CLOSE, OPEN};
 
     let offset = |rest: &str| code.len().saturating_sub(rest.len());
     let mut out = Vec::new();
@@ -154,7 +154,7 @@ fn is_pub(head: &str) -> bool {
 
 /// The first `word` in `code` standing alone, outside literals.
 fn find_word(code: &str, word: &str) -> Option<usize> {
-    use crate::check::{CLOSE, OPEN};
+    use crate::source::{CLOSE, OPEN};
 
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut inside = false;

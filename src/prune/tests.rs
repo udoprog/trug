@@ -143,11 +143,12 @@ fn read_as(
     app: &[String],
     allowed: Vec<String>,
 ) -> Pruner {
-    let files: Vec<(Role, String)> = files
+    let source = |text: &str| Arc::new(Source::new(Path::new("lib.rs"), text));
+    let files: Vec<(Role, Arc<Source>)> = files
         .iter()
-        .map(|(role, text)| (*role, crate::check::code(text)))
+        .map(|(role, text)| (*role, source(text)))
         .collect();
-    let app: Vec<String> = app.iter().map(|text| crate::check::code(text)).collect();
+    let app: Vec<Arc<Source>> = app.iter().map(|text| source(text)).collect();
     Pruner::read(libraries, &files, &app, allowed)
 }
 
