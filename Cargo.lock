@@ -3329,6 +3329,7 @@ dependencies = [
  "toml",
  "tracing",
  "trug-icons",
+ "trug-module",
  "wasmtime",
  "wat",
  "webbrowser",

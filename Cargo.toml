@@ -57,6 +57,7 @@ webbrowser = "1.2.8"
 
 [dev-dependencies]
 trug-icons = { path = "crates/trug-icons" }
+trug-module = { path = "crates/trug-module" }
 wat = "1.264.0"
 
 [target."cfg(windows)".dependencies]

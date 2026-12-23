@@ -127,7 +127,7 @@ glob import is not followed.
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.1"
+abi = "1.2"
 wasm = "trug/module.wasm"
 capabilities = ["read"]
 ```
