@@ -165,6 +165,7 @@ outputs = ["style/_generated.scss"]
 | `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on. `--address` replaces the list. |
 | `port` | integer | `8080` | The port. `--port` overrides it. |
 | `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the single-page app fallback, 404s); not applied to proxied responses. A `Cache-Control` here replaces trug's own ([caching](serve.md#caching)). An invalid name or value is an error at startup. |
+| `allowed_hosts` | array of strings | `[]` | Host names trug answers to, beside `localhost`, names below it and IP addresses: `dev.example.com`, or `*.example.com` for every name below one, without scheme or port. See [Hosts](serve.md#hosts). |
 
 ## style
 
@@ -326,7 +327,7 @@ the first entry whose prefix matches a request wins. See
 | `path` | string | the backend's path | The prefix trug serves, starting with `/`. A request's path under it is appended to the backend's path. |
 | `paths` | array of strings | `[]` | Prefixes trug serves, each starting with `/`, forwarded as they are: a request's whole path is appended to the backend's path. Not with `path`. |
 | `no_redirect` | bool | `false` | Hand backend redirects to the client. By default trug follows up to 10 itself. |
-| `change_origin` | bool | `false` | Replace the request's `Origin` header, when it has one, with the backend's origin. |
+| `change_origin` | bool | `false` | Replace the `Origin` header of requests from the pages trug serves with the backend's origin. Requests from other sites keep theirs. |
 
 A prefix must not be empty: a backend without a path needs a `path` or
 `paths`. trug's earlier `rewrite` key is now `path`, and `ws` is gone; both

@@ -128,6 +128,10 @@ pub struct Serve {
     /// Headers added to every response.
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Host names trug answers to, beside `localhost`, `*.localhost` and IP addresses:
+    /// `example.com`, or `*.example.com` for any name below it.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -159,7 +163,7 @@ pub struct Proxy {
     pub paths: Vec<String>,
     /// Hand backend redirects to the client instead of following them.
     pub no_redirect: bool,
-    /// Rewrite a request's `Origin` header to the backend's origin.
+    /// Rewrite the `Origin` header of requests from pages trug serves to the backend's origin.
     pub change_origin: bool,
 }
 

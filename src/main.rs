@@ -916,6 +916,7 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     };
     let port = port.or(serve.port).unwrap_or(8080);
     let mut site = trug::serve::Site::new(dist, &serve.headers)?
+        .with_allowed_hosts(&serve.allowed_hosts)?
         .with_proxies(&proxies)?
         .with_public_url(&public_url)
         .with_reporter(out.reporter());

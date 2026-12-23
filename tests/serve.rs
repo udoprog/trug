@@ -19,7 +19,7 @@ fn request(addr: SocketAddr, method: &str, path: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut out = String::new();
@@ -35,6 +35,68 @@ fn dist(name: &str) -> std::path::PathBuf {
     std::fs::write(dir.join("app.js"), "let a;").unwrap();
     std::fs::write(dir.join("sub/index.html"), "<p>sub</p>").unwrap();
     dir
+}
+
+/// The response to a request written as it is.
+fn raw(addr: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn hosts_which_are_not_this_machine_are_refused() {
+    let dir = dist("hosts");
+    let (addr, _site) = start(&dir);
+    let get = |path: &str, host: &str| {
+        raw(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    for host in [
+        "evil.test",
+        "evil.test:8080",
+        "localhost.evil.test",
+        "127.0.0.1.evil.test",
+        "127.0.0.1@evil.test",
+        "evil.test@127.0.0.1",
+        "[::1].evil.test",
+        "notlocalhost",
+        ".localhost",
+        "<b>",
+        "",
+    ] {
+        for path in ["/", "/app.js", "/users/42", "/_trug/reload"] {
+            let res = get(path, host);
+            assert!(res.starts_with("HTTP/1.1 403"), "{host} {path}: {res}");
+            assert!(res.contains("allowed_hosts"), "{host} {path}: {res}");
+            assert!(res.contains("content-type: text/plain"), "{host}: {res}");
+        }
+    }
+    for host in [
+        "localhost",
+        "localhost.",
+        "LocalHost:8080",
+        "app.localhost:8080",
+        "127.0.0.1",
+        "192.168.1.2:3000",
+        "[::1]",
+        "[::1]:8080",
+    ] {
+        let res = get("/app.js", host);
+        assert!(res.starts_with("HTTP/1.1 200"), "{host}: {res}");
+    }
+    // A second name, in a second header or in the target, is checked too.
+    for request in [
+        "GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil.test\r\nConnection: close\r\n\r\n",
+        "GET http://evil.test/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ] {
+        let res = raw(addr, request);
+        assert!(res.starts_with("HTTP/1.1 403"), "{res}");
+    }
 }
 
 #[test]
@@ -229,7 +291,7 @@ mod proxy {
         let mut stream = TcpStream::connect(addr).unwrap();
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut out = String::new();
@@ -259,27 +321,73 @@ mod proxy {
     }
 
     #[test]
-    fn change_origin_rewrites_origin_only_when_set() {
+    fn change_origin_rewrites_only_the_page_s_own_origin() {
         let b = backend();
         let mut on = proxy(format!("http://{b}/on/"), None, false);
         on.change_origin = true;
         let off = proxy(format!("http://{b}/off/"), None, false);
         let addr = start(&[on, off]);
-        let send = |path: &str, origin: &str| {
+        let send = |path: &str, host: &str, origin: &str| {
+            super::raw(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host}\r\n{origin}Connection: close\r\n\r\n"
+                ),
+            )
+        };
+        let own = "Origin: http://localhost:8080\r\n";
+        let rewritten = format!("origin=http://{b}");
+        assert!(send("/on/x", "localhost:8080", own).ends_with(&rewritten));
+        assert!(send("/on/x", "LOCALHOST:8080", own).ends_with(&rewritten));
+        assert!(send("/off/x", "localhost:8080", own).ends_with("origin=http://localhost:8080"));
+        assert!(send("/on/x", "localhost:8080", "").ends_with("origin="));
+        // Behind a tunnel which adds TLS.
+        let secure = "Origin: https://localhost\r\n";
+        assert!(send("/on/x", "localhost", secure).ends_with(&rewritten));
+        for origin in [
+            "http://evil.test",
+            "http://localhost",
+            "http://localhost:3000",
+            "http://localhost:8080.evil.test",
+            "http://localhost:8080@evil.test",
+            "http://127.0.0.1:8080",
+            "chrome-extension://localhost:8080",
+            "null",
+        ] {
+            let out = send("/on/x", "localhost:8080", &format!("Origin: {origin}\r\n"));
+            assert!(
+                out.ends_with(&format!("origin={origin}")),
+                "{origin}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_hosts_reach_no_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let b = listener.local_addr().unwrap();
+        let addr = start(&[Proxy {
+            paths: vec!["/api".into(), "/ws".into()],
+            change_origin: true,
+            ..Proxy::new(format!("http://{b}"))
+        }]);
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://evil.test\r\n";
+        for (path, headers) in [("/api/x", "Connection: close\r\n"), ("/ws", upgrade)] {
             let mut stream = TcpStream::connect(addr).unwrap();
+            let patience = std::time::Duration::from_secs(10);
+            stream.set_read_timeout(Some(patience)).unwrap();
             write!(
                 stream,
-                "GET {path} HTTP/1.1\r\nHost: front\r\n{origin}Connection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: evil.test\r\n{headers}\r\n"
             )
             .unwrap();
-            let mut out = String::new();
-            stream.read_to_string(&mut out).unwrap();
-            out
-        };
-        let sent = "Origin: http://front\r\n";
-        assert!(send("/on/x", sent).contains(&format!("origin=http://{b}")));
-        assert!(send("/off/x", sent).contains("origin=http://front"));
-        assert!(send("/on/x", "").ends_with("origin="));
+            let mut status = [0; 12];
+            stream.read_exact(&mut status).unwrap();
+            assert_eq!(&status, b"HTTP/1.1 403", "{path}");
+        }
+        assert!(listener.accept().is_err(), "the backend was reached");
     }
 
     #[test]
@@ -368,16 +476,17 @@ mod proxy {
 
     #[test]
     fn websocket_round_trip() {
-        websocket_round_trip_with(false, "http://app.test");
+        websocket_round_trip_with(false, "http://FRONT", "http://FRONT");
     }
 
     #[test]
-    fn websocket_change_origin_rewrites_origin() {
-        websocket_round_trip_with(true, "http://BACKEND");
+    fn websocket_change_origin_rewrites_only_the_page_s_own_origin() {
+        websocket_round_trip_with(true, "http://FRONT", "http://BACKEND");
+        websocket_round_trip_with(true, "http://app.test", "http://app.test");
     }
 
     #[allow(clippy::result_large_err)]
-    fn websocket_round_trip_with(change_origin: bool, expected_origin: &str) {
+    fn websocket_round_trip_with(change_origin: bool, origin: &str, expected_origin: &str) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -388,7 +497,12 @@ mod proxy {
         let mut p = proxy(format!("ws://{b}/ws"), Some("/socket"), false);
         p.change_origin = change_origin;
         let addr = start(&[p]);
-        let expected_origin = expected_origin.replace("BACKEND", &b.to_string());
+        let named = |origin: &str| {
+            origin
+                .replace("FRONT", &addr.to_string())
+                .replace("BACKEND", &b.to_string())
+        };
+        let (origin, expected_origin) = (named(origin), named(expected_origin));
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
@@ -420,7 +534,7 @@ mod proxy {
                 .unwrap();
             let headers = request.headers_mut();
             headers.insert("cookie", "session=abc".parse().unwrap());
-            headers.insert("origin", "http://app.test".parse().unwrap());
+            headers.insert("origin", origin.parse().unwrap());
             let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
             ws.send(Message::text("hello")).await.unwrap();
             assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("hello"));
@@ -533,7 +647,11 @@ fn reload_events_follow_notify_and_inject_script() {
     assert!(request(addr, "GET", "/_trug/other").starts_with("HTTP/1.1 404"));
 
     let mut stream = TcpStream::connect(addr).unwrap();
-    write!(stream, "GET /_trug/reload HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    write!(
+        stream,
+        "GET /_trug/reload HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
@@ -595,7 +713,11 @@ fn build_errors_reach_connected_and_new_pages_until_a_reload() {
 
     let events = |until: &str| {
         let mut stream = TcpStream::connect(addr).unwrap();
-        write!(stream, "GET /_trug/reload HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        write!(
+            stream,
+            "GET /_trug/reload HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(300)))
             .unwrap();

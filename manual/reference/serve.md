@@ -47,6 +47,24 @@ public URL path; `0.0.0.0` and `::` are opened as `127.0.0.1` and `::1`.
 On Linux and the BSDs, the `BROWSER` environment variable picks another browser. If
 none can be opened, trug prints a warning and keeps serving.
 
+## Hosts
+
+trug answers requests whose `Host` is an IP address, `localhost` or a name
+below it (`app.localhost`), with any port. Any other gets 403, proxied paths
+and the reload stream included: a website can point a name of its own at
+`127.0.0.1`, and would then read what is served here and use the proxied
+backend as if it were the app.
+
+To reach trug by another name, such as this machine's name on the network or a
+tunnel's, list it:
+
+```toml
+[serve]
+allowed_hosts = ["my-laptop.local", "*.tunnel.example"]
+```
+
+`*.` stands for every name below the one after it, but not that name itself.
+
 ## Routing
 
 Each request is answered by the first of these that applies:
@@ -207,8 +225,12 @@ text, binary, ping, pong and close frames both ways. A backend that refuses
 the upgrade has its response passed to the client. Subprotocol negotiation
 (`Sec-WebSocket-Protocol`) is not forwarded.
 
-With `change_origin`, a request's `Origin` header is replaced by the backend's
-origin (`ws://` backends as `http://`, `wss://` as `https://`).
+With `change_origin`, the `Origin` header of a request from a page trug serves,
+one whose host and port are the request's `Host`, is replaced by the backend's
+origin (`ws://` backends as `http://`, `wss://` as `https://`). Any other
+`Origin` is passed on as it is, so a backend which checks it still refuses other
+sites. Browsers let any page open a WebSocket to this machine, so a backend
+which takes them should check it.
 
 A backend that cannot be reached gives `502 Bad Gateway`, and the error is
 printed as a warning.

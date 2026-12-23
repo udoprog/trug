@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -11,7 +11,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use tokio::net::TcpListener;
@@ -64,6 +67,7 @@ enum Message {
 #[derive(Debug)]
 pub enum Error {
     Header(String),
+    AllowedHost(String),
     Address(String),
     Proxy(crate::proxy::Error),
     Bind(SocketAddr, std::io::Error),
@@ -74,6 +78,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Header(name) => write!(f, "invalid header `{name}`"),
+            Error::AllowedHost(host) => write!(
+                f,
+                "invalid `allowed_hosts` entry `{host}`: expected a host name without scheme or \
+                 port, such as `example.com` or `*.example.com`"
+            ),
             Error::Address(address) => write!(f, "invalid address `{address}`"),
             Error::Proxy(error) => error.fmt(f),
             Error::Bind(addr, error) => write!(f, "cannot bind {addr}: {error}"),
@@ -97,6 +106,8 @@ pub struct Site {
 struct Inner {
     dist: Arc<RwLock<PathBuf>>,
     headers: HeaderMap,
+    /// In lower case.
+    allowed_hosts: Vec<String>,
     proxies: Vec<Proxy>,
     reload: Option<broadcast::Sender<Message>>,
     /// The failed build pages are told about when they connect, until the next good one.
@@ -119,6 +130,7 @@ impl Site {
             inner: Arc::new(Inner {
                 dist: Arc::new(RwLock::new(dist)),
                 headers: map,
+                allowed_hosts: Vec::new(),
                 proxies: Vec::new(),
                 reload: None,
                 error: Arc::new(RwLock::new(None)),
@@ -126,6 +138,27 @@ impl Site {
                 reporter: Reporter::default(),
             }),
         })
+    }
+
+    /// Answers requests for these hosts too, given as in [`config::Serve::allowed_hosts`].
+    /// Clones made before this call do not see it.
+    pub fn with_allowed_hosts(mut self, hosts: &[String]) -> Result<Self, Error> {
+        for host in hosts {
+            let name = host.strip_prefix("*.").unwrap_or(host);
+            let plain = !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            if !plain {
+                return Err(Error::AllowedHost(host.clone()));
+            }
+        }
+        Arc::make_mut(&mut self.inner).allowed_hosts = hosts
+            .iter()
+            .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+            .collect();
+        Ok(self)
     }
 
     /// Forwards requests under each proxy's mount. Clones made before this call do not see it.
@@ -389,7 +422,79 @@ fn inject_script(html: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Whether trug answers to `host`, as an address names it. A page of another site can have its
+/// own name resolve to this machine, and is then same-origin with what is served here, so only
+/// names such a site can't have are answered to, and those in `allowed`.
+fn is_allowed_host(host: &str, allowed: &[String]) -> bool {
+    let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    if address.is_some_and(|h| h.parse::<Ipv6Addr>().is_ok()) || host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let below = |name: &str| {
+        host.strip_suffix(name)
+            .and_then(|h| h.strip_suffix('.'))
+            .is_some_and(|h| !h.is_empty())
+    };
+    host == "localhost"
+        || below("localhost")
+        || allowed.iter().any(|name| match name.strip_prefix("*.") {
+            Some(name) => below(name),
+            None => host == *name,
+        })
+}
+
+/// The host in `authority`, if that and maybe a port is all there is to it: `Authority` also
+/// takes a user, and text between an IPv6 address and the port.
+fn host_name(authority: &Authority) -> Option<&str> {
+    let host = authority.host();
+    let port = authority.as_str().strip_prefix(host)?;
+    let plain = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+    plain.then_some(host)
+}
+
+/// The first host `request` names which trug does not answer to; an empty one if it is no
+/// valid host.
+fn refused_host(site: &Site, request: &Request) -> Option<String> {
+    let headers = request
+        .headers()
+        .get_all(HOST)
+        .iter()
+        .map(|value| Authority::try_from(value.as_bytes()).ok());
+    // A target with a host (`GET http://localhost/`) takes the place of the header.
+    let target = request.uri().authority().cloned().map(Some);
+    headers.chain(target).find_map(|authority| {
+        let host = authority.as_ref().and_then(host_name).unwrap_or_default();
+        let host = host.to_owned();
+        (!is_allowed_host(&host, &site.inner.allowed_hosts)).then_some(host)
+    })
+}
+
+fn forbidden_host(site: &Site, host: &str) -> Response {
+    let text = match host {
+        "" => "trug serve: the request's `Host` is no host name; it has to be `localhost`, an IP \
+               address or one of `allowed_hosts` in Trug.toml\n"
+            .to_owned(),
+        host => format!(
+            "trug serve does not answer to the host `{host}`. If it is yours, add it to \
+             `allowed_hosts` in Trug.toml:\n\n[serve]\nallowed_hosts = [\"{host}\"]\n"
+        ),
+    };
+    let mut response = response(StatusCode::FORBIDDEN, site, Body::from(text));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
 async fn handle(State(site): State<Site>, request: Request) -> Response {
+    if let Some(host) = refused_host(&site, &request) {
+        return forbidden_host(&site, &host);
+    }
     let path = request.uri().path();
     if path == RELOAD_PATH || path.starts_with("/_trug/") {
         return match (&site.inner.reload, path == RELOAD_PATH) {
@@ -615,6 +720,51 @@ mod tests {
             "a b.txt",
         ] {
             assert!(is_windows_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_are_names_or_everything_below_one() {
+        let site = |hosts: &[&str]| {
+            let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+            Site::new(PathBuf::new(), &BTreeMap::new())
+                .unwrap()
+                .with_allowed_hosts(&hosts)
+        };
+        let allowed = site(&["Dev.test", "*.tunnel.test"])
+            .unwrap()
+            .inner
+            .allowed_hosts
+            .clone();
+        for host in [
+            "dev.test",
+            "DEV.test",
+            "dev.test.",
+            "a.tunnel.test",
+            "a.b.tunnel.test",
+        ] {
+            assert!(is_allowed_host(host, &allowed), "{host}");
+            assert!(!is_allowed_host(host, &[]), "{host}");
+        }
+        for host in [
+            "a.dev.test",
+            "tunnel.test",
+            ".tunnel.test",
+            "eviltunnel.test",
+            "*.tunnel.test.x",
+        ] {
+            assert!(!is_allowed_host(host, &allowed), "{host}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.",
+            "https://dev.test",
+            "dev.test:8080",
+            ".dev.test",
+            "a.*.test",
+        ] {
+            assert!(matches!(site(&[bad]), Err(Error::AllowedHost(_))), "{bad}");
         }
     }
 

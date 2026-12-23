@@ -16,6 +16,15 @@ server, and waits for you to fix the files. Open pages show the error overlay
 succeeds. With `--no-watch`, a failed first build exits immediately with the
 error.
 
+trug answers to `localhost` and IP addresses only, so that other websites can't
+reach your app through a name of theirs. To open it by another name, such as a
+tunnel's, list that name in Trug.toml ([Hosts](reference/serve.md#hosts)):
+
+```toml
+[serve]
+allowed_hosts = ["my-laptop.local"]
+```
+
 ## Live reload
 
 Once serving, trug watches the directory of `Trug.toml` (or the current
@@ -123,9 +132,9 @@ Any proxy also forwards WebSocket upgrades, so `/ws` above needs no entry of
 its own. `https://` and `wss://` backends work too.
 
 The client's headers, cookies included, go to the backend. trug follows the
-backend's redirects itself unless `no_redirect = true`, and rewrites the
-`Origin` header to the backend's own with `change_origin = true`, for backends
-that check it. A backend that is down gives `502 Bad Gateway`.
+backend's redirects itself unless `no_redirect = true`, and rewrites your
+page's `Origin` header to the backend's own with `change_origin = true`, for
+backends that check it. A backend that is down gives `502 Bad Gateway`.
 
 Every `[[proxy]]` key is in [Trug.toml](reference/trug-toml.md#proxy), and
 how requests are routed is in [The dev server](reference/serve.md).

@@ -20,7 +20,8 @@ them.
 
 `Trug.toml` keeps trunk's shape for what trug supports: `[build]` with
 `target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
-`command_arguments` (and trug's `inputs` and `outputs`), `[serve]` with `addresses`, `port` and `headers`,
+`command_arguments` (and trug's `inputs` and `outputs`), `[serve]` with `addresses`, `port` and `headers`
+(and trug's `allowed_hosts`),
 `[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend` and
 `no_redirect`. trunk's `rewrite` is trug's `path`, and `ws` is not needed: any
 proxy forwards WebSocket upgrades. A `Trunk.toml` is translated for you; in a

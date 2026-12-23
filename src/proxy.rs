@@ -255,16 +255,36 @@ impl Proxy {
 }
 
 impl Proxy {
-    /// The client's headers for the backend, with `Origin` rewritten if configured.
+    /// The client's headers for the backend, with the page's own `Origin` rewritten if
+    /// configured. Any other is left for the backend to refuse: this is how it tells requests
+    /// from other sites apart.
     fn outbound(&self, headers: &HeaderMap) -> HeaderMap {
         let mut out = forwarded(headers);
         if let Some(origin) = &self.origin
-            && out.contains_key(ORIGIN)
+            && is_own_origin(headers)
         {
             out.insert(ORIGIN, origin.clone());
         }
         out
     }
+}
+
+/// Whether the request comes from a page trug served: its `Origin` has the host and port of its
+/// `Host`.
+fn is_own_origin(headers: &HeaderMap) -> bool {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+    };
+    let (Some(origin), Some(host)) = (text(ORIGIN), text(HOST)) else {
+        return false;
+    };
+    // `https` when something in front of trug adds TLS.
+    let origin = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    origin.is_some_and(|origin| origin.eq_ignore_ascii_case(host))
 }
 
 /// Whether `headers` ask to upgrade to a WebSocket.
