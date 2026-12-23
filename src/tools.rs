@@ -14,7 +14,7 @@ use crate::build::cache_dir;
 use crate::report::{Event, Reporter, command_line};
 
 /// The binaryen release wasm-opt is downloaded from.
-pub const BINARYEN_VERSION: &str = "version_133";
+pub const BINARYEN_VERSION: &str = "version_134.a";
 
 fn binaryen_platform(os: &str, arch: &str) -> Option<&'static str> {
     Some(match (os, arch) {
@@ -429,8 +429,8 @@ mod tests {
         );
         assert_eq!(binaryen_platform("freebsd", "x86_64"), None);
         assert_eq!(
-            binaryen_url("version_133", "x86_64-linux"),
-            "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz"
+            binaryen_url("version_134.a", "x86_64-linux"),
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
         );
         assert_eq!(
             bindgen_target("linux", "x86_64"),

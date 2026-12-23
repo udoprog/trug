@@ -32,8 +32,8 @@ float-to-int, reference types, sign extension, mutable globals, multivalue).
 Dev builds and `[build] wasm_opt = false` skip it. trug uses the first of:
 
 1. `wasm-opt` on `PATH`, whatever its version;
-2. the cached one, `<cache>/binaryen/version_133/bin/wasm-opt`;
-3. binaryen `version_133` from
+2. the cached one, `<cache>/binaryen/version_134.a/bin/wasm-opt`;
+3. binaryen `version_134.a` from
    [binaryen's releases](https://github.com/WebAssembly/binaryen/releases),
    which must match its `.sha256`, extracted into the cache with the
    libraries it needs.
@@ -53,7 +53,7 @@ warning and stages the unoptimized `.wasm`; the build still succeeds.
 | Path | Holds |
 | --- | --- |
 | `wasm-bindgen/<version>/` | wasm-bindgen CLIs, one per version |
-| `binaryen/version_133/` | wasm-opt and its libraries |
+| `binaryen/version_134.a/` | wasm-opt and its libraries |
 | `modules/compiled/` | compiled module code, by wasm sha256 |
 | `modules/out/` | cached module outputs and their traces |
 

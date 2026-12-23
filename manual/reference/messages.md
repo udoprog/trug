@@ -103,7 +103,7 @@ is a tool found and about to be used.
 `total` is `null` when the server does not say. `download_progress` comes at
 most every 100 ms, and once more when the last byte has arrived unless that
 count was already sent. `version` is the release's number, so binaryen's
-`version_133` is `"133"`. A failed download is followed
+`version_134.a` is `"134.a"`. A failed download is followed
 by a `warning` or the `build_failed` that names its error. `installing` means
 the tool is being built with `cargo install`, whose output goes to stderr.
 
