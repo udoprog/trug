@@ -301,6 +301,10 @@ mod proxy {
     }
 
     fn start(proxies: &[Proxy]) -> SocketAddr {
+        start_reporting(proxies, Default::default())
+    }
+
+    fn start_reporting(proxies: &[Proxy], reporter: trug::Reporter) -> SocketAddr {
         let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -310,7 +314,8 @@ mod proxy {
         let site = Site::new(dir, &Default::default())
             .unwrap()
             .with_proxies(proxies)
-            .unwrap();
+            .unwrap()
+            .with_reporter(reporter);
         let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
         let addr = listeners[0].local_addr().unwrap();
         rt.spawn(async move { site.serve(listeners).await });
@@ -545,8 +550,162 @@ mod proxy {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let b = free.local_addr().unwrap();
         drop(free);
-        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let (tx, errors) = std::sync::mpsc::channel();
+        let reporter = trug::Reporter::new(move |event| {
+            if let trug::Event::ProxyError(error) = event {
+                tx.send(error.to_string()).unwrap();
+            }
+        });
+        let backend = format!("http://me:secret@{b}/api/");
+        let addr = start_reporting(&[proxy(backend, None, false)], reporter);
         assert!(get(addr, "/api/x").starts_with("HTTP/1.1 502"));
+        let error = errors.recv().unwrap();
+        assert!(error.starts_with("/api/x: "), "{error}");
+        // The system's own words for it.
+        assert!(error.contains("refused"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn backend_credentials_go_into_authorization_only() {
+        let b = backend_with(ok);
+        let addr = start(&[proxy(format!("http://me:secret@{b}/api/"), None, false)]);
+        let out = get(addr, "/api/x");
+        assert!(out.contains(&format!("\r\nhost: {b}\r\n")), "{out}");
+        // `me:secret`, lowercased with the rest of the head.
+        assert!(
+            out.contains("\r\nauthorization: basic bwu6c2vjcmv0\r\n"),
+            "{out}"
+        );
+        assert!(!out.contains("secret"), "{out}");
+    }
+
+    #[test]
+    fn paths_stay_below_the_mount() {
+        let b = backend_with(ok);
+        let addr = start(&[
+            proxy(format!("http://{b}/api/"), None, false),
+            proxy(format!("ws://{b}/ws/"), None, false),
+        ]);
+        for path in [
+            "/api/../admin",
+            "/api/%2e%2e/admin",
+            "/api/.%2E/admin",
+            "/api/..%2fadmin",
+            "/api/x/..\\..\\admin",
+            "/api/..",
+        ] {
+            let out = get(addr, path);
+            assert!(out.starts_with("HTTP/1.1 400"), "{path}: {out}");
+        }
+        let upgrade = super::raw(
+            addr,
+            "GET /ws/../admin HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        assert!(upgrade.starts_with("HTTP/1.1 400"), "{upgrade}");
+        let out = get(addr, "/api//x//y");
+        assert!(out.contains("get /api//x//y http/1.1\r\n"), "{out}");
+    }
+
+    #[test]
+    fn headers_named_by_connection_are_not_forwarded() {
+        let b = backend_with(|head| {
+            let body = head.replace("\r\n", "|");
+            format!(
+                "HTTP/1.1 200 OK\r\nX-Hop: 1\r\nX-End: 2\r\nConnection: close, x-hop\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let out = super::raw(
+            addr,
+            "GET /api/x HTTP/1.1\r\nHost: localhost\r\nX-Mine: 1\r\nX-Other: 2\r\n\
+             Connection: close, X-Mine\r\n\r\n",
+        );
+        assert!(!out.contains("x-mine"), "{out}");
+        assert!(out.contains("|x-other: 2|"), "{out}");
+        assert!(!out.contains("x-hop"), "{out}");
+        assert!(out.contains("x-end: 2"), "{out}");
+    }
+
+    /// The backend gets the start of a body before its end was sent, with its length if known.
+    #[test]
+    fn request_bodies_are_streamed() {
+        for (length, first, last, wire) in [
+            ("Content-Length: 10", "first", " last", "first"),
+            (
+                "Transfer-Encoding: chunked",
+                "5\r\nfirst\r\n",
+                "5\r\n last\r\n0\r\n\r\n",
+                "5\r\nfirst\r\n",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = listener.local_addr().unwrap();
+            let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+            let patience = Some(std::time::Duration::from_secs(30));
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(patience).unwrap();
+            write!(
+                client,
+                "PUT /api/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{length}\r\n\r\n{first}"
+            )
+            .unwrap();
+
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(patience).unwrap();
+            let mut backend = BufReader::new(stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(backend.read_line(&mut head).unwrap(), 0, "{head}");
+            }
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&length.to_ascii_lowercase()),
+                "{head}"
+            );
+            let mut body = vec![0; wire.len()];
+            backend.read_exact(&mut body).unwrap();
+            assert_eq!(body, wire.as_bytes());
+
+            client.write_all(last.as_bytes()).unwrap();
+            let mut body = vec![0; last.len()];
+            backend.read_exact(&mut body).unwrap();
+            assert_eq!(body, last.as_bytes());
+            backend.get_mut().write_all(ok("done").as_bytes()).unwrap();
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            assert!(out.ends_with("done"), "{out}");
+        }
+    }
+
+    #[test]
+    fn redirects_which_repeat_a_body_go_to_the_browser() {
+        let b = backend_with(|head| {
+            if head.contains("/redir ") {
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /landed\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                ok(head)
+            }
+        });
+        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let post = |length: &str| {
+            super::raw(
+                addr,
+                &format!(
+                    "POST /api/redir HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{length}"
+                ),
+            )
+        };
+        let out = post("Content-Length: 2\r\n\r\nhi");
+        assert!(out.starts_with("HTTP/1.1 307"), "{out}");
+        let out = post("Content-Length: 0\r\n\r\n");
+        assert!(out.contains("post /landed http/1.1\r\n"), "{out}");
     }
 
     #[test]

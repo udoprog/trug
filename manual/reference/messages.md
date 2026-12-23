@@ -218,7 +218,7 @@ Each finding is a `finding`; with any, the check ends with `build_failed`
 {"reason":"changed","paths":["style/app.scss"]}
 {"reason":"skipped","paths":["notes.md"]}
 {"reason":"reloaded","pages":1}
-{"reason":"proxy_error","message":"/api/users: connection refused"}
+{"reason":"proxy_error","message":"/api/users: error sending request for url (http://localhost:3000/api/users): client error (Connect): tcp connect error: Connection refused (os error 111)"}
 ```
 
 `serving` comes once the server listens, after the first build's
@@ -227,5 +227,6 @@ every watched path (relative to the project root when below it). `changed`
 names the files whose change starts a rebuild (relative to the project root
 when below it); `skipped` names changed files no build step reads, so nothing
 is built. `reloaded` follows a good rebuild with how many open pages were told
-to reload. `proxy_error` is a proxied request that failed and got a 502; unlike
+to reload. `proxy_error` is a proxied request that failed and got a 502: its
+path, then the error with its causes, whose text varies by system; unlike
 the human output, every one is reported.

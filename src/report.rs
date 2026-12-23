@@ -126,6 +126,21 @@ impl fmt::Debug for Reporter {
     }
 }
 
+/// `error` and its sources as one line, without a source the text before it already gives.
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 /// `command` as a shell line, for events and errors.
 pub(crate) fn command_line(command: &std::process::Command) -> String {
     let mut line = quote(&command.get_program().to_string_lossy());

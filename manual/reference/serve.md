@@ -211,9 +211,17 @@ A request with `Upgrade: websocket` is proxied as a WebSocket, any other as
 HTTP, whatever the backend's scheme: `http://` and `ws://` are plain, `https://`
 and `wss://` are TLS, checked against the system's root certificates.
 
+The rest of the path is forwarded as it is, empty segments (`/api//users`)
+included, but one with a `.` or `..` segment, percent-encoded or not, gets 400:
+it could lead to a path outside of the mount.
+
+A user and password in `backend` (`http://user:password@127.0.0.1:3000`) are
+sent as `Authorization`, unless the request has its own, and are not shown.
+
 **HTTP** proxies forward the method, body, and headers, minus hop-by-hop
-(connection-specific) headers such as `Connection`, `Keep-Alive`,
-`Transfer-Encoding`, and `Upgrade`. `Host` is set to the backend's host, and
+(connection-specific) headers such as `Connection` and those it names,
+`Keep-Alive`, `Transfer-Encoding`, and `Upgrade`. The body is passed on as it
+arrives. `Host` is set to the backend's host, and
 the client's original host goes in `X-Forwarded-Host` alongside
 `X-Forwarded-Proto: http`. The response is streamed back with its status and
 headers. System proxy settings are not used.
@@ -226,6 +234,9 @@ redirects:
   login which answers with a session cookie and a redirect does not work;
 - the address stays the one it asked for, so relative links in a page it lands
   on resolve against that.
+
+A 307 or 308 answering a request with a body asks for the body to be sent again,
+which trug has not kept, so it goes to the browser instead of being followed.
 
 With `no_redirect = true` each redirect goes to the browser as the backend sent
 it, cookies included. Its `Location` is not rewritten: the browser goes to the
@@ -245,5 +256,5 @@ origin (`ws://` backends as `http://`, `wss://` as `https://`). Any other
 sites. Browsers let any page open a WebSocket to this machine, so a backend
 which takes them should check it.
 
-A backend that cannot be reached gives `502 Bad Gateway`, and the error is
-printed as a warning.
+A backend that cannot be reached gives `502 Bad Gateway`, and the request's
+path and the error, with its causes, are printed as a warning.

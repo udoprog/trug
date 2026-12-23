@@ -1,12 +1,11 @@
 //! `trug update`: replaces the running binary with the latest GitHub release, through
 //! [`reinstallme::reinstall`].
 
-use std::error::Error as _;
 use std::fmt;
 
 use reinstallme::reinstall::{self, Check, Update};
 
-use crate::report::{Event, Reporter};
+use crate::report::{Event, Reporter, error_chain};
 
 /// The repository trug is released from.
 const REPO: &str = "udoprog/trug";
@@ -39,7 +38,7 @@ pub fn update(reporter: &Reporter) -> Result<Updated, String> {
     let update = Update::new("trug", REPO, env!("CARGO_PKG_VERSION"))
         .tag_prefix(TAG_PREFIX)
         .reporter(forward(reporter.clone()));
-    match update.check().map_err(message)? {
+    match update.check().map_err(|e| error_chain(&e))? {
         Check::UpToDate { current, .. } => Ok(Updated::UpToDate {
             current: current.to_string(),
         }),
@@ -47,7 +46,7 @@ pub fn update(reporter: &Reporter) -> Result<Updated, String> {
             let (from, to) = (pending.current().to_owned(), pending.latest().to_owned());
             pending.install().map_err(|e| {
                 reporter.emit(&Event::DownloadFailed { name: "trug" });
-                message(e)
+                error_chain(&e)
             })?;
             Ok(Updated::Updated { from, to })
         }
@@ -75,18 +74,6 @@ fn translate<'a>(event: &reinstall::Event<'a>) -> Option<Event<'a>> {
         reinstall::Event::Downloaded { name, version } => Some(Event::Downloaded { name, version }),
         _ => None,
     }
-}
-
-/// `error` with its sources, as one line.
-fn message(error: reinstall::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }
 
 #[cfg(test)]

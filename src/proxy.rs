@@ -2,10 +2,12 @@
 
 use std::fmt;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request};
-use axum::http::header::{HOST, HeaderName, HeaderValue, ORIGIN, UPGRADE};
+use axum::http::header::{
+    CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue, ORIGIN, TRANSFER_ENCODING, UPGRADE,
+};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 
@@ -14,7 +16,7 @@ use tokio_tungstenite::tungstenite as ts;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::config;
-use crate::report::{Event, Reporter};
+use crate::report::{Event, Reporter, error_chain};
 
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -55,12 +57,37 @@ struct Mount {
     base: String,
 }
 
+impl Mount {
+    /// The backend's path and query for a request, without the leading `/`, if it is under
+    /// this mount.
+    fn below(&self, path: &str, query: Option<&str>) -> Option<String> {
+        let rest = path.strip_prefix(self.prefix.as_str())?;
+        let rest = match rest.strip_prefix('/') {
+            Some(rest) => rest,
+            None if rest.is_empty() => rest,
+            None => return None,
+        };
+        let base = &self.base;
+        let separator = if !base.is_empty() && !rest.is_empty() && !base.ends_with('/') {
+            "/"
+        } else {
+            ""
+        };
+        let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+        Some(format!("{base}{separator}{rest}{query}"))
+    }
+}
+
 #[derive(Clone)]
 pub struct Proxy {
     mounts: Vec<Mount>,
     /// `http` or `https`.
     scheme: &'static str,
-    authority: String,
+    /// The backend's host and port.
+    host: String,
+    /// `user:password@` as `backend` has it, or empty. The client turns it into `Authorization`;
+    /// it is kept out of everything that is shown or sent otherwise.
+    user_info: String,
     origin: Option<HeaderValue>,
     client: reqwest::Client,
 }
@@ -74,7 +101,11 @@ impl Proxy {
             "https" | "wss" => "https",
             _ => return Err(bad("the scheme must be http, https, ws or wss")),
         };
-        let authority = uri.authority().ok_or_else(|| bad("missing host"))?;
+        let authority = uri.authority().ok_or_else(|| bad("missing host"))?.as_str();
+        let (user_info, host) = match authority.rsplit_once('@') {
+            Some((user_info, host)) => (format!("{user_info}@"), host),
+            None => (String::new(), authority),
+        };
         let path = uri.path();
         let base = path.trim_start_matches('/');
         let mut mounts = Vec::new();
@@ -125,7 +156,7 @@ impl Proxy {
             .map_err(Error::Client)?;
         let origin = if config.change_origin {
             Some(
-                HeaderValue::try_from(format!("{scheme}://{authority}"))
+                HeaderValue::try_from(format!("{scheme}://{host}"))
                     .map_err(|_| bad("not a valid origin"))?,
             )
         } else {
@@ -134,37 +165,41 @@ impl Proxy {
         Ok(Self {
             mounts,
             scheme,
-            authority: authority.to_string(),
+            host: host.to_owned(),
+            user_info,
             origin,
             client,
         })
     }
 
     /// The URL on the backend for a request path, if it is under a mount, with the HTTP
-    /// scheme; [`Proxy::forward`] uses the WebSocket one for an upgrade.
+    /// scheme and without the credentials in `backend`; [`Proxy::forward`] uses the WebSocket
+    /// scheme for an upgrade.
     pub fn target(&self, path: &str, query: Option<&str>) -> Option<String> {
-        self.mounts
-            .iter()
-            .find_map(|mount| self.target_in(mount, path, query))
+        Some(format!(
+            "{}://{}/{}",
+            self.scheme,
+            self.host,
+            self.below(path, query)?
+        ))
     }
 
-    fn target_in(&self, mount: &Mount, path: &str, query: Option<&str>) -> Option<String> {
-        let rest = path.strip_prefix(mount.prefix.as_str())?;
-        if !rest.is_empty() && !rest.starts_with('/') {
-            return None;
-        }
-        let rest = rest.trim_start_matches('/');
-        let base = &mount.base;
-        let separator = if !base.is_empty() && !rest.is_empty() && !base.ends_with('/') {
-            "/"
-        } else {
-            ""
-        };
-        let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    /// The URL to request, which has the credentials.
+    fn request_url(&self, uri: &Uri) -> Option<String> {
         Some(format!(
-            "{}://{}/{base}{separator}{rest}{query}",
-            self.scheme, self.authority
+            "{}://{}{}/{}",
+            self.scheme,
+            self.user_info,
+            self.host,
+            self.below(uri.path(), uri.query())?
         ))
+    }
+
+    /// The backend's path and query for a request, without the leading `/`.
+    fn below(&self, path: &str, query: Option<&str>) -> Option<String> {
+        self.mounts
+            .iter()
+            .find_map(|mount| mount.below(path, query))
     }
 
     /// Each path prefix it serves, with the backend URL it goes to.
@@ -172,20 +207,26 @@ impl Proxy {
         self.mounts
             .iter()
             .map(|mount| {
-                let target = self
-                    .target_in(mount, &mount.prefix, None)
-                    .unwrap_or_default();
+                let target = self.target(&mount.prefix, None).unwrap_or_default();
                 (mount.prefix.clone(), target)
             })
             .collect()
     }
 
     pub fn matches(&self, path: &str) -> bool {
-        self.target(path, None).is_some()
+        self.below(path, None).is_some()
     }
 
-    /// Forwards `request`; a failure goes to `reporter` and the client gets a 502.
+    /// Forwards `request`; a failure goes to `reporter` and the client gets a 502. A path with
+    /// dot segments gets a 400: resolved by the backend or on the way there, they lead out of
+    /// the mount.
     pub async fn forward(&self, request: Request, reporter: &Reporter) -> Response {
+        let path = request.uri().path().to_owned();
+        if has_dot_segments(&path) {
+            let mut response = Response::new(Body::from("bad request"));
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            return response;
+        }
         let result = if is_upgrade(request.headers()) {
             self.try_upgrade(request).await
         } else {
@@ -194,7 +235,8 @@ impl Proxy {
         match result {
             Ok(response) => response,
             Err(error) => {
-                reporter.emit(&Event::ProxyError(&error.to_string()));
+                let error = format!("{path}: {}", error_chain(error.as_ref()));
+                reporter.emit(&Event::ProxyError(&error));
                 let mut response = Response::new(Body::from("bad gateway"));
                 *response.status_mut() = StatusCode::BAD_GATEWAY;
                 response
@@ -204,7 +246,7 @@ impl Proxy {
 
     async fn try_upgrade(&self, request: Request) -> Result<Response, Box<dyn std::error::Error>> {
         let url = self
-            .target(request.uri().path(), request.uri().query())
+            .request_url(request.uri())
             .ok_or("path outside the proxy mount")?;
         // `http://` and `https://` become `ws://` and `wss://`.
         let url = format!("ws{}", url.strip_prefix("http").unwrap_or(&url));
@@ -229,14 +271,23 @@ impl Proxy {
     async fn try_forward(&self, request: Request) -> Result<Response, Box<dyn std::error::Error>> {
         let (parts, body) = request.into_parts();
         let url = self
-            .target(parts.uri.path(), parts.uri.query())
+            .request_url(&parts.uri)
             .ok_or("path outside the proxy mount")?;
-        let body = axum::body::to_bytes(body, usize::MAX).await?;
+        let mut headers = self.outbound(&parts.headers);
+        let body = if body.is_end_stream() {
+            reqwest::Body::from(Bytes::new())
+        } else {
+            if !headers.contains_key(CONTENT_LENGTH) {
+                // The client leaves a body of unknown length out of a GET otherwise.
+                headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            }
+            reqwest::Body::wrap_stream(body.into_data_stream())
+        };
         // The client sets `Host` itself, to the server each redirect leads to.
         let upstream = self
             .client
             .request(parts.method, url)
-            .headers(self.outbound(&parts.headers))
+            .headers(headers)
             .body(body)
             .send()
             .await?;
@@ -244,10 +295,8 @@ impl Proxy {
         let upstream_headers = upstream.headers().clone();
         let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
         *response.status_mut() = status;
-        for (name, value) in &upstream_headers {
-            if !HOP_BY_HOP.contains(&name.as_str()) {
-                response.headers_mut().append(name.clone(), value.clone());
-            }
+        for (name, value) in end_to_end(&upstream_headers) {
+            response.headers_mut().append(name.clone(), value.clone());
         }
         Ok(response)
     }
@@ -301,18 +350,61 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 /// to `X-Forwarded-Host`.
 fn forwarded(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
-    for (name, value) in headers {
+    for (name, value) in end_to_end(headers) {
         if name == HOST {
             out.insert(HeaderName::from_static("x-forwarded-host"), value.clone());
             out.insert(
                 HeaderName::from_static("x-forwarded-proto"),
                 HeaderValue::from_static("http"),
             );
-        } else if !HOP_BY_HOP.contains(&name.as_str()) {
+        } else {
             out.append(name.clone(), value.clone());
         }
     }
     out
+}
+
+/// The headers which are not for the next hop only: neither one of [`HOP_BY_HOP`] nor named by
+/// `Connection`.
+fn end_to_end(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+    let named: Vec<&str> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    headers.iter().filter(move |(name, _)| {
+        !HOP_BY_HOP.contains(&name.as_str())
+            && !named.iter().any(|n| n.eq_ignore_ascii_case(name.as_str()))
+    })
+}
+
+/// Whether `path` has a `.` or `..` segment, percent-encoded or not. A `\` separates segments
+/// too, as it does in the URLs of browsers and of the client.
+fn has_dot_segments(path: &str) -> bool {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let hex = |b: &u8| {
+            char::from(*b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        rest = after;
+        if byte == b'%'
+            && let [high, low, after @ ..] = after
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            decoded.push((high << 4) | low);
+            rest = after;
+        } else {
+            decoded.push(byte);
+        }
+    }
+    decoded
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|segment| matches!(segment, b"." | b".."))
 }
 
 /// A backend's refusal of the upgrade, passed through to the client.
@@ -320,10 +412,8 @@ fn refused(refusal: ts::http::Response<Option<Vec<u8>>>) -> Response {
     let (parts, body) = refusal.into_parts();
     let mut response = Response::new(Body::from(body.unwrap_or_default()));
     *response.status_mut() = parts.status;
-    for (name, value) in &parts.headers {
-        if !HOP_BY_HOP.contains(&name.as_str()) {
-            response.headers_mut().append(name.clone(), value.clone());
-        }
+    for (name, value) in end_to_end(&parts.headers) {
+        response.headers_mut().append(name.clone(), value.clone());
     }
     response
 }
@@ -430,6 +520,63 @@ mod tests {
         let p = proxy("http://h:1/api", None);
         assert_eq!(p.target("/api/a/b", None).unwrap(), "http://h:1/api/a/b");
         assert_eq!(p.target("/api", None).unwrap(), "http://h:1/api");
+    }
+
+    #[test]
+    fn empty_segments_are_kept() {
+        let p = proxy("http://h:1/api/", None);
+        assert_eq!(
+            p.target("/api//x//y", None).unwrap(),
+            "http://h:1/api//x//y"
+        );
+        let p = proxy("http://h:1/v2", Some("/api"));
+        assert_eq!(p.target("/api//x", None).unwrap(), "http://h:1/v2//x");
+        let p = proxy("http://h:1", Some("/api"));
+        assert_eq!(p.target("/api//x", None).unwrap(), "http://h:1//x");
+    }
+
+    #[test]
+    fn dot_segments_are_recognised() {
+        for path in [
+            "/api/../admin",
+            "/api/..",
+            "/api/./x",
+            "/api/%2e%2e/admin",
+            "/api/%2E./admin",
+            "/api/.%2e",
+            "/api/..%2fadmin",
+            "/api/x%2f..%2f..%2fadmin",
+            "/api/..\\admin",
+            "/api/..%5cadmin",
+        ] {
+            assert!(has_dot_segments(path), "{path}");
+        }
+        for path in [
+            "/api/x..y/.z",
+            "/api/...",
+            "/api/.well-known/x",
+            "/api/%zz/%2",
+            "/api//x",
+        ] {
+            assert!(!has_dot_segments(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_only_in_the_url_requested() {
+        let p = Proxy::new(&config::Proxy {
+            path: Some("/api".into()),
+            change_origin: true,
+            ..config::Proxy::new("http://me:se%40cret@h:1/")
+        })
+        .unwrap();
+        assert_eq!(p.target("/api/x", None).unwrap(), "http://h:1/x");
+        assert_eq!(p.routes(), [("/api".to_owned(), "http://h:1/".to_owned())]);
+        assert_eq!(p.origin.as_ref().unwrap(), "http://h:1");
+        assert_eq!(
+            p.request_url(&"/api/x?q".parse().unwrap()).unwrap(),
+            "http://me:se%40cret@h:1/x?q"
+        );
     }
 
     #[test]
