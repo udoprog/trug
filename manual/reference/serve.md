@@ -153,7 +153,9 @@ also after a rebuild.
     `$CARGO_HOME`, plus every path package that has a build script, as cargo
     lists its files: its directory less its `target`, the cargo target
     directory, `.git`, what git ignores there and nested packages, so a path
-    dependency's build output and ignored worktrees never rebuild;
+    dependency's build output and ignored worktrees never rebuild; and the
+    `.cargo/config.toml` and `rust-toolchain.toml` of each directory above the
+    app, whether or not there is one;
   - the sources of `copy-file`, `copy-dir` and `icon` directives;
   - for each module, the files it read and the leading literal path of each
     `read` grant (`docs` for `docs/**/*.md`), under its `root`.

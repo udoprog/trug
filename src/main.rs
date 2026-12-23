@@ -1330,7 +1330,9 @@ fn start_watch(
         paths
     };
     watch.extend(handle.add(&fixed_paths(&request.config)));
-    watch.extend(handle.add_inputs(observed));
+    // Files a step would read if they were there are many, and rarely are.
+    let observed = handle.add_inputs(observed).into_iter();
+    watch.extend(observed.filter(|path| path.exists()));
     // Those the first build wrote itself, when they weren't there.
     let is_lock =
         |path: &PathBuf| path.ends_with("Cargo.lock") || path.ends_with(trug::modules::LOCK_FILE);

@@ -14,7 +14,7 @@
 | `TERM` | output | `dumb`: as `--plain`, and no colour without any of the above. |
 | `RUST_LOG` | output | Which logs to show, such as `debug`. |
 | `BROWSER` | `trug serve --open` | The browser to open, on Linux and the BSDs. |
-| `CARGO_HOME` | builds | Cargo's directory, `$HOME/.cargo` without it: trug doesn't watch the files in it. |
+| `CARGO_HOME` | builds | Cargo's directory, `$HOME/.cargo` without it: of the files in it, trug only watches `config.toml`. |
 | `PATH` | builds | Where `cargo`, hook commands, `wasm-bindgen` and `wasm-opt` are looked up. |
 
 cargo itself reads its own variables (`CARGO_TARGET_DIR`, `RUSTFLAGS`,

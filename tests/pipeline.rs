@@ -285,6 +285,44 @@ fn rustless_page_reruns_only_what_an_edit_reaches() {
     let _ = std::fs::remove_dir_all(&site);
 }
 
+// What only a removed step read no longer starts a build, but a build which fails before it
+// gets to know its steps goes on watching.
+#[test]
+fn removed_steps_are_forgotten() {
+    setup();
+    let trug = env!("CARGO_BIN_EXE_trug");
+    let tiny = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny");
+    let toml = format!(
+        "[[hooks]]\nstage = \"pre_build\"\ncommand = [{trug:?}, \"--version\"]\n\
+         inputs = [\"gen/*.txt\"]\noutputs = []\n\n\
+         [[module]]\npackage = \"tiny-module\"\npath = {tiny:?}\n"
+    );
+    let root = styled_page("removed-steps", &toml);
+    std::fs::create_dir(root.join("gen")).unwrap();
+    std::fs::write(root.join("gen/a.txt"), "").unwrap();
+    let path = root.join("Trug.toml");
+    let mut builder = Builder::new(&root, Config::load(&path).unwrap());
+    let file = ConfigFile {
+        path: path.clone(),
+        dist: None,
+        optional: false,
+    };
+    builder.pipeline = Pipeline::new(builder.request.clone()).with_config_file(file);
+    let read = [root.join("gen/a.txt"), root.join("Trug.lock")];
+    let reads = |builder: &Builder| read.each_ref().map(|path| builder.pipeline.reads(path));
+    builder.build();
+    assert_eq!(reads(&builder), [true, true]);
+
+    std::fs::write(&path, "[[hooks").unwrap();
+    assert!(builder.pipeline.build().is_err());
+    assert_eq!(reads(&builder), [true, true]);
+
+    std::fs::write(&path, "").unwrap();
+    builder.build();
+    assert_eq!(reads(&builder), [false, false]);
+    assert!(builder.pipeline.reads(&root.join("main.scss")));
+}
+
 #[cfg(unix)]
 #[test]
 fn declared_hooks_run_only_when_their_inputs_change_or_outputs_are_missing() {
@@ -575,6 +613,34 @@ fn class_constants_are_generated_before_cargo_and_only_when_they_change() {
         .unwrap();
     assert!(status.success());
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// Cargo reads its configuration and the toolchain's from any directory above the app.
+#[test]
+#[ignore]
+fn a_cargo_configuration_which_appears_reruns_cargo() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut builder) = full_app("pipeline-cargo-config", Some(""));
+    builder.build();
+    let quiet = builder.build();
+    assert!(quiet.reused.contains(&StepId::Cargo), "{:?}", quiet.reused);
+
+    let config = root.join(".cargo/config.toml");
+    assert!(builder.pipeline.reads(&config));
+    std::fs::create_dir(root.join(".cargo")).unwrap();
+    std::fs::write(&config, "[term]\nverbose = false\n").unwrap();
+    let edited = builder.build();
+    assert!(edited.ran.contains(&StepId::Metadata), "{:?}", edited.ran);
+    assert!(edited.ran.contains(&StepId::Cargo), "{:?}", edited.ran);
+    let again = builder.build();
+    assert!(again.reused.contains(&StepId::Cargo), "{:?}", again.reused);
+
+    // Without an app, nothing cargo read matters.
+    std::fs::write(root.join("app/index.html"), "<head></head>").unwrap();
+    std::fs::remove_file(root.join("app/Cargo.toml")).unwrap();
+    builder.build();
+    assert!(!builder.pipeline.reads(&config));
     let _ = std::fs::remove_dir_all(&root);
 }
 

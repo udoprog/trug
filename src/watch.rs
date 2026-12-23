@@ -747,7 +747,13 @@ impl Watched {
         }
     }
 
+    /// Warns that `dir` can't be watched, unless it is only watched for something to appear.
     fn warn(&mut self, dir: PathBuf, error: notify::Error) {
+        let is_limit = matches!(error.kind, notify::ErrorKind::MaxFilesWatch);
+        let holds = |path: &Path| dir.starts_with(path) || path.parent() == Some(&dir);
+        if !is_limit && !self.wanted.keys().any(|path| holds(path) && path.exists()) {
+            return;
+        }
         if self.warned.insert(dir.clone()) {
             let error = Error::Path(dir, error);
             self.reporter.emit(&Event::Warning(&format!(
@@ -791,6 +797,20 @@ impl Watched {
         if stale {
             self.place_or_warn();
         }
+    }
+
+    /// Whether a change to `path` is one to what is wanted. Others are told of too, for being
+    /// beside a file, or above something missing.
+    fn wants(&self, path: &Path) -> bool {
+        let entry_of = |dir| self.wanted.get(dir) == Some(&Depth::Entries);
+        self.wanted
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|(wanted, _)| wanted.starts_with(path))
+            || path.parent().is_some_and(entry_of)
+            || path
+                .ancestors()
+                .any(|dir| self.wanted.get(dir) == Some(&Depth::Tree))
     }
 
     /// What is wanted at or below `path`, which was made or removed, and how deep.
@@ -857,6 +877,7 @@ impl WatchHandle {
     /// stopped rather than at each event: the steps in between are not changes.
     fn settle(&self, changes: &Changes) -> Option<Vec<PathBuf>> {
         let mut wanted = Vec::new();
+        let paths: Vec<&PathBuf>;
         {
             let mut watched = lock(&self.watched);
             if changes.lost {
@@ -868,6 +889,8 @@ impl WatchHandle {
             for path in &changes.moved {
                 wanted.extend(watched.wanted_at(path));
             }
+            let told = changes.paths.iter();
+            paths = told.filter(|path| watched.wants(path)).collect();
         }
         let ignore = self.ignore.read().unwrap_or_else(PoisonError::into_inner);
         let read = self.read.read().unwrap_or_else(PoisonError::into_inner);
@@ -887,7 +910,7 @@ impl WatchHandle {
                 changed.insert(path);
             }
         }
-        for path in &changes.paths {
+        for path in paths {
             if contents.changed(path) && !hidden(path) {
                 changed.insert(path.clone());
             }
@@ -1768,6 +1791,29 @@ mod tests {
     }
 
     #[test]
+    fn a_change_beside_what_is_watched_is_none() {
+        let dir = temp("beside");
+        write(&dir.join("app/a.css"), "a");
+        write(&dir.join("dep/b.css"), "b");
+        let (watcher, handle, rx) = watch_dir(&dir.join("app"), 50);
+        let mut inputs = Inputs::new();
+        inputs.files.insert(dir.join("dep/b.css"));
+        inputs.files.insert(dir.join(".cargo/config.toml"));
+        handle.add_inputs(&inputs);
+        write(&dir.join("dep/notes.md"), "n");
+        write(&dir.join("history"), "h");
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        write(&dir.join(".cargo/config.toml"), "c");
+        let changed = rx.recv_timeout(SOON).unwrap();
+        assert!(
+            changed.contains(&dir.join(".cargo/config.toml")),
+            "{changed:?}"
+        );
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn changes_before_the_loop_runs_are_built() {
         let dir = temp("prepared");
         write(&dir.join("app/a.css"), "a");
@@ -1827,6 +1873,7 @@ mod tests {
         let handle = WatchHandle::default();
         lock(&handle.contents).scan(&dir, &ignore);
         handle.set_ignore(ignore);
+        handle.add(std::slice::from_ref(&dir));
         write(&dir.join("a.css"), "b");
         assert_eq!(handle.settle(&lost), Some(Vec::new()));
         // The edit is known now, so going back on it is a change.

@@ -681,6 +681,10 @@ impl Pipeline {
             }
             let outputs = in_staging(staging.path(), hook_outputs(staging.path()))?;
             steps.push((StepId::Hooks, outputs));
+        } else {
+            // What a step read which there no longer is changes nothing.
+            records.hooks.clear();
+            records.declared.clear();
         }
 
         let mut query = request.query.clone();
@@ -724,7 +728,10 @@ impl Pipeline {
                 records.walk = Some(walk.clone());
                 Some(found)
             }
-            None => None,
+            None => {
+                records.metadata = Slot::default();
+                None
+            }
         };
         let metadata_hash = metadata.as_ref().map_or([0; 32], |(_, hash)| *hash);
         let app_package = module_metadata_package(&query, metadata.as_ref().map(|(m, _)| &**m))
@@ -922,6 +929,8 @@ impl Pipeline {
                 }
                 steps.push((StepId::Module(n), outputs));
             }
+        } else {
+            records.modules = Slot::default();
         }
 
         // After the modules, whose style sections it holds, and before cargo, which reads it.
@@ -1093,6 +1102,9 @@ impl Pipeline {
             steps.push((StepId::WasmOpt, optimized.outputs));
             cargo_built = Some(wasm.0);
         } else {
+            records.cargo = Slot::default();
+            records.bindgen = Slot::default();
+            records.wasm_opt = Slot::default();
             timer.report.wasm_opt = WasmOpt::NoApp;
         }
 
@@ -1236,6 +1248,7 @@ fn manifest_at(mut path: PathBuf) -> PathBuf {
 /// configuration and toolchain files above the manifest.
 fn run_metadata(query: &Query, seen: &mut Seen) -> Result<Arc<Metadata>, crate::packages::Error> {
     let result = query.metadata();
+    // Whether or not they are there: one which appears counts too.
     if let Some(manifest) = &query.manifest_path {
         let manifest = absolute(manifest);
         seen.inputs.files.insert(manifest.clone());
@@ -1246,19 +1259,13 @@ fn run_metadata(query: &Query, seen: &mut Seen) -> Result<Arc<Metadata>, crate::
                 "rust-toolchain",
                 "rust-toolchain.toml",
             ] {
-                let path = dir.join(name);
-                if path.is_file() {
-                    seen.inputs.files.insert(path);
-                }
+                seen.inputs.files.insert(dir.join(name));
             }
         }
     }
     if let Some(home) = cargo_home() {
         for name in ["config.toml", "config"] {
-            let path = home.join(name);
-            if path.is_file() {
-                seen.inputs.files.insert(path);
-            }
+            seen.inputs.files.insert(home.join(name));
         }
     }
     let metadata = result?;
