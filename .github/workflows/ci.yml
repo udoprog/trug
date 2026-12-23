@@ -12,6 +12,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
@@ -36,6 +39,16 @@ jobs:
         targets: wasm32-unknown-unknown
     - run: cargo test --workspace --all-targets --all-features
 
+  macos:
+    if: github.event_name == 'schedule'
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - run: cargo test --workspace --all-targets --all-features
+
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -43,7 +56,16 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
-    - run: cargo clippy --workspace --all-targets
+        targets: wasm32-unknown-unknown
+    - run: cargo clippy --workspace --all-targets --all-features
+    - run: cargo clippy --target wasm32-unknown-unknown --all-features -p trug-module -p trug-icons -p trug-manual -p trug-site
+
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo doc --workspace --no-deps --all-features
 
   rustfmt:
     runs-on: ubuntu-latest

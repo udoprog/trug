@@ -3,7 +3,14 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", "manual/**", "crates/trug-manual/**"]
+    paths:
+      - "site/**"
+      - "manual/**"
+      - "crates/trug-include/**"
+      - "crates/trug-manual/**"
+      - "crates/trug-module/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions:
@@ -27,10 +34,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            site
       - uses: udoprog/actions@trug
       - run: trug check -c site/Trug.toml --locked
       - run: trug build -c site/Trug.toml --release --locked --public-url /trug/
