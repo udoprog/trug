@@ -182,6 +182,7 @@ pub mod prune;
 pub mod report;
 mod resolve;
 pub mod serve;
+mod source;
 mod stage;
 mod stamp;
 mod tools;

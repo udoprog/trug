@@ -437,6 +437,33 @@ fn prune_checks_the_pruned_css() {
 }
 
 #[test]
+fn prune_reads_the_crates_between_the_app_and_a_library() {
+    let (lib, app) = with_lib("prune-between", "prune-app");
+    let wrap = lib.parent().unwrap().join("wrap");
+    std::fs::create_dir_all(wrap.join("src")).unwrap();
+    std::fs::write(
+        wrap.join("Cargo.toml"),
+        "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nlib-classes = { path = \"../lib-classes\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wrap.join("src/lib.rs"),
+        "pub fn wrapped() -> lib_classes::Fancy { lib_classes::Fancy }\n",
+    )
+    .unwrap();
+    let manifest = app.join("Cargo.toml");
+    let mut toml = std::fs::read_to_string(&manifest).unwrap();
+    toml.push_str("wrap = { path = \"../wrap\" }\n");
+    std::fs::write(&manifest, toml).unwrap();
+
+    let mut request = request_at(&app);
+    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    let report = check(&request).unwrap();
+    assert!(report.pruned.is_empty(), "{:?}", report.pruned);
+}
+
+#[test]
 fn build_prunes_unreached_library_rules_only() {
     let (_, app) = with_lib("prune-build", "prune-app");
     // A page without a Rust app, styled with the app's packages: no cargo build or wasm.

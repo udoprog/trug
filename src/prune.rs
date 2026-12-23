@@ -1,22 +1,25 @@
 //! `[style] prune`: drops a library's rules for the classes no reached code writes.
 //!
 //! Only libraries declaring a class module (see [`crate::class_module`]) are pruned. Their
-//! Rust is read as modules: each file under the lib target's directory, but the crate root
-//! and the class module, is one. A module is *reached* when one of its top-level `pub` items
-//! is named by the app's sources (its own targets, `[style] sources` and `[style] crates`) or
-//! by a reached module. A library class is kept when a source or a reached module writes it,
-//! by one of its constants or as a literal (a literal ending in `-` that starts it counts, for
+//! Rust is read as modules: each file under the lib target's directory is one. A module is
+//! *reached* when one of its `pub` items (at the top of the file or in an inline module), or a
+//! type of the library an `impl` in it is for, is named by the app's sources (its own targets,
+//! `[style] sources` and `[style] crates`, and the crates between the app and a library) or by
+//! a reached module. The crate root, the class module's own code and a module which exports
+//! nothing readable are always reached; a re-export (`pub use`) or a `mod` item reaches
+//! nothing by itself. A library class is kept when a source or a reached module writes it, by
+//! one of its constants or as a literal (a literal ending in `-` that starts it counts, for
 //! classes built with `format!`), when no module writes it at all, when a `[style] dynamic` or
 //! `foreign` pattern matches it, or when the app's own Sass spells it out: the app's rules are
 //! never pruned.
 //!
-//! The reading is lexical, like `trug check`'s: an item named only through a macro or a glob
-//! re-export reaches nothing, so classes it writes need `[style] dynamic`.
+//! The reading is lexical, like `trug check`'s: an item whose name only a macro writes reaches
+//! nothing, so classes it writes need `[style] dynamic`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cargo_metadata::Metadata;
+use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
 use crate::check::{CLOSE, OPEN};
 use crate::class_module::ClassModule;
@@ -24,6 +27,7 @@ use crate::classes::matches;
 use crate::config::Style;
 use crate::inputs::Inputs;
 use crate::packages::Packages;
+use crate::source::{Item, attributes, impl_header, items, module_tree};
 
 /// What pruning dropped from one stylesheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,15 +50,40 @@ struct Library {
     stem: usize,
 }
 
-/// One file of a library's Rust.
-#[derive(Debug)]
+/// What a file of a library's Rust is to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    ClassModule,
+    Root,
+    /// A module the crate root leads to.
+    Module,
+    /// A file under the root's directory it does not lead to, such as another target's.
+    Loose,
+}
+
+/// One file of a library's Rust, or a part of one reached by a name of its own.
+#[derive(Debug, Default)]
 struct Module {
-    /// Its top-level `pub` items.
-    exports: Vec<String>,
+    /// Its `pub` items.
+    exports: BTreeSet<String>,
+    /// The header of each of its `impl`s.
+    impls: Vec<Impl>,
+    /// The types and the traits it declares.
+    types: BTreeSet<String>,
+    traits: BTreeSet<String>,
     /// The identifiers it names.
     idents: BTreeSet<String>,
     /// The words of its string literals.
     literals: BTreeSet<String>,
+    /// Whether it is reached when it exports nothing.
+    open: bool,
+}
+
+/// The names in an `impl`'s header.
+#[derive(Debug)]
+struct Impl {
+    of: BTreeSet<String>,
+    on: BTreeSet<String>,
 }
 
 /// What `[style] prune` reads once per build: the libraries' Rust and the app's.
@@ -84,6 +113,7 @@ impl Pruner {
         style: &Style,
     ) -> Result<Option<Self>, String> {
         let mut libraries = Vec::new();
+        let mut ids = BTreeSet::new();
         let mut inputs = Inputs::new();
         let mut lib_files = Vec::new();
         let mut module_files = BTreeSet::new();
@@ -106,6 +136,7 @@ impl Pruner {
                     lib_files.push((dir.to_owned(), canonical(root)));
                 }
             }
+            ids.insert(package.id.as_str());
             libraries.push(module);
         }
         if libraries.is_empty() {
@@ -113,15 +144,30 @@ impl Pruner {
         }
 
         let mut modules = Vec::new();
+        for path in &module_files {
+            modules.push((Role::ClassModule, code(path, &mut inputs)?));
+        }
         for (dir, root) in &lib_files {
             let mut files = BTreeSet::new();
             rust_files(dir, &mut files, &mut inputs)?;
+            let mut codes = BTreeMap::new();
             for file in files {
-                if file == *root || module_files.contains(&file) {
+                let code = code(&file, &mut inputs)?;
+                codes.insert(file, code);
+            }
+            let tree = module_tree(root, &codes);
+            for (file, code) in codes {
+                if module_files.contains(&file) {
                     continue;
                 }
-                let text = read(&file, &mut inputs)?;
-                modules.push(text);
+                let role = if file == *root {
+                    Role::Root
+                } else if tree.contains(&file) {
+                    Role::Module
+                } else {
+                    Role::Loose
+                };
+                modules.push((role, code));
             }
         }
 
@@ -130,12 +176,15 @@ impl Pruner {
         for root in roots {
             rust_files(root, &mut files, &mut inputs)?;
         }
+        for dir in between(metadata, app, &ids) {
+            rust_files(&dir, &mut files, &mut inputs)?;
+        }
         let mut app = Vec::new();
         for file in files {
             if skip.as_ref() == Some(&file) || module_files.contains(&file) {
                 continue;
             }
-            app.push(read(&file, &mut inputs)?);
+            app.push(code(&file, &mut inputs)?);
         }
         let allowed = style.dynamic.iter().chain(&style.foreign).cloned();
         let mut pruner = Self::read(&libraries, &modules, &app, allowed.collect());
@@ -143,27 +192,32 @@ impl Pruner {
         Ok(Some(pruner))
     }
 
-    /// The pruner for the class modules `libraries`, the sources of their modules, the app's
-    /// sources, and the `dynamic` and `foreign` patterns.
+    /// The pruner for the class modules `libraries`, the code of their crates' files, the
+    /// app's code, and the `dynamic` and `foreign` patterns.
     fn read(
         libraries: &[&ClassModule],
-        modules: &[String],
+        files: &[(Role, String)],
         app: &[String],
         allowed: Vec<String>,
     ) -> Self {
-        let modules: Vec<Module> = modules
+        let mut modules: Vec<Module> = files
             .iter()
-            .map(|text| Module::new(&crate::check::code(text)))
+            .flat_map(|(role, code)| Module::read(*role, code))
             .collect();
-        let app: String = app
-            .iter()
-            .map(|text| format!("{}\n", crate::check::code(text)))
-            .collect();
+        export_impls(&mut modules);
+        let app = app.join("\n");
         let app_idents = idents(&app);
         let app_literals = literals(&app);
 
         let mut names = app_idents.clone();
-        let mut reached = vec![false; modules.len()];
+        let mut reached = Vec::new();
+        for module in &modules {
+            let open = module.open && module.exports.is_empty();
+            if open {
+                names.extend(module.idents.iter().cloned());
+            }
+            reached.push(open);
+        }
         loop {
             let mut changed = false;
             for (module, reached) in modules.iter().zip(&mut reached) {
@@ -266,35 +320,216 @@ fn common_stem<'a>(mut classes: impl Iterator<Item = &'a str>) -> usize {
 }
 
 impl Module {
-    fn new(code: &str) -> Self {
-        let mut exports = Vec::new();
-        for line in code.lines() {
-            let Some(rest) = line
-                .strip_prefix("pub ")
-                .or_else(|| line.strip_prefix("pub(crate) "))
-            else {
-                continue;
+    /// What is in `code`, a file of a library: the file, and apart from it each name it
+    /// re-exports another item by and, in the class module, each constant naming no one class
+    /// (a list of them), all reached by their own names.
+    fn read(role: Role, code: &str) -> Vec<Self> {
+        let without;
+        let code = match role {
+            Role::ClassModule => {
+                without = crate::class_module::without_consts(code);
+                without.as_str()
+            }
+            _ => code,
+        };
+        let mut out = Vec::new();
+        let mut file = Self {
+            open: role != Role::Loose,
+            ..Self::default()
+        };
+        let mut own = String::with_capacity(code.len());
+        let mut at = 0usize;
+        for item in items(code) {
+            let text = code.get(item.range.clone()).unwrap_or_default();
+            let apart = match item.kind {
+                "mod" => true,
+                "use" => item.public,
+                "const" | "static" => role == Role::ClassModule,
+                _ => false,
             };
-            let words: Vec<&str> = rest
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .filter(|word| !word.is_empty())
-                .collect();
-            let kinds = ["fn", "struct", "enum", "trait", "type", "static", "union"];
-            let name = match words.as_slice() {
-                ["const", name, ..] if *name != "fn" => Some(*name),
-                _ => words
-                    .iter()
-                    .position(|word| kinds.contains(word))
-                    .and_then(|at| words.get(at.saturating_add(1)).copied()),
-            };
-            exports.extend(name.map(str::to_owned));
+            if apart {
+                own.push_str(code.get(at..item.range.start).unwrap_or_default());
+                own.push('\n');
+                at = item.range.end;
+            }
+            match item.kind {
+                "use" if apart => {
+                    let renamed = crate::check::imports(text)
+                        .into_iter()
+                        .filter(|(name, path)| path.last() != Some(name));
+                    out.extend(renamed.map(|(name, path)| Self {
+                        exports: [name.to_owned()].into(),
+                        idents: path.into_iter().map(str::to_owned).collect(),
+                        ..Self::default()
+                    }));
+                }
+                "const" | "static" if apart => {
+                    let mut idents = idents(text);
+                    idents.remove(item.name);
+                    // One class, which is private.
+                    if !is_string(text) {
+                        out.push(Self {
+                            exports: [item.name.to_owned()].into(),
+                            idents,
+                            literals: literals(text),
+                            ..Self::default()
+                        });
+                    }
+                }
+                _ => file.declare(&item),
+            }
         }
-        Self {
-            exports,
-            idents: idents(code),
-            literals: literals(code),
+        own.push_str(code.get(at..).unwrap_or_default());
+        file.idents = idents(&own);
+        file.literals = literals(&own);
+        // Whatever they export, these are always reached.
+        if matches!(role, Role::ClassModule | Role::Root) {
+            file.exports.clear();
+            file.impls.clear();
+        }
+        out.push(file);
+        out
+    }
+
+    fn declare(&mut self, item: &Item<'_>) {
+        match item.kind {
+            "mod" | "use" => return,
+            "impl" => {
+                let (of, on) = impl_header(item.head);
+                self.impls.push(Impl {
+                    of: of.map(idents).unwrap_or_default(),
+                    on: idents(on),
+                });
+                return;
+            }
+            "enum" | "struct" | "type" | "union" => {
+                self.types.insert(item.name.to_owned());
+            }
+            "trait" => {
+                self.traits.insert(item.name.to_owned());
+            }
+            _ => {}
+        }
+        if !item.public {
+            return;
+        }
+        if !item.name.is_empty() {
+            self.exports.insert(item.name.to_owned());
+        }
+        if item.kind != "fn" {
+            return;
+        }
+        // `#[function_component(Card)]` declares `Card`.
+        for attribute in attributes(item.head).0 {
+            if let Some((path, name)) = attribute.split_once('(')
+                && path.trim_end().ends_with("component")
+                && let Some(name) = name.strip_suffix(')')
+                && let name = name.trim()
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                self.exports.insert(name.to_owned());
+                self.types.insert(name.to_owned());
+            }
         }
     }
+}
+
+/// Whether the constant `item` is one string literal.
+fn is_string(item: &str) -> bool {
+    attributes(item)
+        .1
+        .split_once('=')
+        .and_then(|(_, value)| value.trim_start().strip_prefix(OPEN))
+        .and_then(|value| value.split_once(CLOSE))
+        .is_some_and(|(_, after)| after.trim_start().starts_with(';'))
+}
+
+/// Has each module export what its `impl`s are of: the types of the libraries they are for,
+/// else the ones their traits' arguments name, else the libraries' traits. Those the module
+/// declares itself say nothing new: it exports them already, or they are private.
+fn export_impls(modules: &mut [Module]) {
+    let types: BTreeSet<String> = modules.iter().flat_map(|m| m.types.clone()).collect();
+    let traits: BTreeSet<String> = modules.iter().flat_map(|m| m.traits.clone()).collect();
+    for module in modules {
+        for Impl { of, on } in &module.impls {
+            let names = [(on, &types), (of, &types), (of, &traits)]
+                .into_iter()
+                .map(|(names, known)| names.intersection(known).collect::<Vec<_>>())
+                .find(|names| !names.is_empty())
+                .unwrap_or_default();
+            for name in names {
+                if !module.types.contains(name) && !module.traits.contains(name) {
+                    module.exports.insert(name.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The library directories of the crates between the app and `libraries` (by package id): those
+/// it reaches through normal dependencies which depend on one, however deep. Without `app`, it
+/// is the resolve's root, or the workspace members.
+fn between(metadata: &Metadata, app: Option<&str>, libraries: &BTreeSet<&str>) -> Vec<PathBuf> {
+    let Some(resolve) = &metadata.resolve else {
+        return Vec::new();
+    };
+    let normal: BTreeMap<&PackageId, Vec<&PackageId>> = resolve
+        .nodes
+        .iter()
+        .map(|node| {
+            let deps = node.deps.iter().filter(|dep| {
+                dep.dep_kinds
+                    .iter()
+                    .any(|kind| kind.kind == DependencyKind::Normal)
+            });
+            (&node.id, deps.map(|dep| &dep.pkg).collect())
+        })
+        .collect();
+    let app: Vec<&PackageId> = match app {
+        Some(app) => normal.keys().copied().filter(|id| id.repr == app).collect(),
+        None => match &resolve.root {
+            Some(root) => vec![root],
+            None => metadata.workspace_members.iter().collect(),
+        },
+    };
+    let mut reached: BTreeSet<&PackageId> = app.iter().copied().collect();
+    let mut queue = app.clone();
+    while let Some(id) = queue.pop() {
+        for dep in normal.get(id).into_iter().flatten().copied() {
+            if reached.insert(dep) {
+                queue.push(dep);
+            }
+        }
+    }
+    let mut found: BTreeSet<&PackageId> = BTreeSet::new();
+    loop {
+        let more: Vec<&PackageId> = reached
+            .iter()
+            .copied()
+            .filter(|id| !found.contains(id) && !libraries.contains(id.repr.as_str()))
+            .filter(|id| {
+                normal
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .any(|dep| found.contains(dep) || libraries.contains(dep.repr.as_str()))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        found.extend(more);
+    }
+    metadata
+        .packages
+        .iter()
+        .filter(|package| found.contains(&package.id) && !app.contains(&&package.id))
+        .flat_map(|package| &package.targets)
+        .filter(|target| crate::check::is_lib(target))
+        .filter_map(|target| target.src_path.parent())
+        .map(|dir| dir.as_std_path().to_owned())
+        .collect()
 }
 
 /// The identifiers `code` (as [`crate::check::code`] gives it) names outside its literals: a
@@ -350,9 +585,13 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| crate::inputs::absolute(path))
 }
 
-fn read(file: &Path, inputs: &mut Inputs) -> Result<String, String> {
+/// The code of `file`, recorded as read.
+fn code(file: &Path, inputs: &mut Inputs) -> Result<String, String> {
     inputs.files.insert(file.to_owned());
-    std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(crate::check::code(&text)),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 /// Adds the `.rs` files at or under `path`, canonical, and records the directories listed. A

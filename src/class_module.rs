@@ -8,6 +8,7 @@
 //! item is left out.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 /// A library's class module.
@@ -72,13 +73,35 @@ pub fn module_path(lib_dir: &Path, lib_root: &Path, file: &Path) -> Vec<String> 
 
 /// The `pub const NAME: &str = "class";` items of `source`, in order.
 pub fn consts(source: &str) -> Vec<(String, String)> {
+    find_consts(&crate::check::code(source))
+        .into_iter()
+        .map(|(name, value, _)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// `code`, a class module's as [`crate::check::code`] gives it, without the constants
+/// [`consts`] reads: what is left of each is its `pub` and its `;`.
+pub(crate) fn without_consts(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut at = 0usize;
+    for (_, _, range) in find_consts(code) {
+        out.push_str(code.get(at..range.start).unwrap_or_default());
+        at = range.end;
+    }
+    out.push_str(code.get(at..).unwrap_or_default());
+    out
+}
+
+/// Each constant's name and value, and where it is: from its `const` up to its `;`.
+fn find_consts(code: &str) -> Vec<(&str, &str, Range<usize>)> {
     use crate::check::{CLOSE, OPEN};
 
-    let code = crate::check::code(source);
+    let offset = |rest: &str| code.len().saturating_sub(rest.len());
     let mut out = Vec::new();
-    let mut rest = code.as_str();
+    let mut rest = code;
     while let Some(at) = find_word(rest, "const") {
         let head = rest.get(..at).unwrap_or_default();
+        let start = offset(rest).saturating_add(at);
         rest = rest
             .get(at.saturating_add("const".len())..)
             .unwrap_or_default();
@@ -109,7 +132,7 @@ pub fn consts(source: &str) -> Vec<(String, String)> {
         if !tail.trim_start().starts_with(';') {
             continue;
         }
-        out.push((name.to_owned(), value.to_owned()));
+        out.push((name, value, start..offset(tail)));
         rest = tail;
     }
     out

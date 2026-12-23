@@ -775,6 +775,19 @@ fn rust_paths(code: &str) -> Vec<Vec<String>> {
     out
 }
 
+/// The names `item`, the [`code`] of a `use` item, brings in, each with its path.
+pub(crate) fn imports(item: &str) -> Vec<(&str, Vec<&str>)> {
+    let tokens = tokens(item);
+    let mut out = Vec::new();
+    if let Some(at) = tokens
+        .iter()
+        .position(|token| *token == Token::Ident("use"))
+    {
+        use_tree(&tokens, at.saturating_add(1), &[], 0, &mut out);
+    }
+    out
+}
+
 /// Reads the use tree at `i` under `prefix` into `out` as (the name it brings in, its path);
 /// returns the index after it. A glob brings in nothing.
 fn use_tree<'a>(

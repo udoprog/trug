@@ -230,12 +230,17 @@ declare a [class module](crate-metadata.md#classes) for the classes that no
 code the app reaches writes. It is meant for a component library whose
 stylesheet styles every component, of which an app renders a few.
 
-- **Reach.** Each `.rs` file under the crate's library directory, but its
-  root (`lib.rs`) and its class module, is one module. A module is reached
-  when one of its top-level `pub` items (`pub fn`, `pub struct`, `pub const`,
-  ...) is named by the app's sources (its package's library and binary
-  directories, `sources` and `crates`, as `trug check` reads them) or by a
-  reached module.
+- **Reach.** Each `.rs` file under the crate's library directory is one
+  module. A module is reached when one of its `pub` items (`pub fn`,
+  `pub(super) struct`, the `Card` of `#[function_component(Card)]`, ..., in
+  its inline modules too), or a type of the crate it has an `impl` for, is
+  named by the app or by a reached module. The app here is its sources (its
+  package's library and binary directories, `sources` and `crates`, as `trug
+  check` reads them) and every crate through which it depends on the
+  declaring one.
+- **Always reached.** The crate root (`lib.rs`), the functions of the class
+  module, and a module with no `pub` item to name. A `mod` item or a plain
+  `pub use` reaches nothing by itself.
 - **Kept.** A crate's class is kept when the app's sources or a reached
   module write it, by one of its constants or in a string (a string ending in
   `-` that starts the class counts, for `format!("lib-tone-{tone}")`, unless
@@ -259,10 +264,10 @@ an app source writing a pruned class gets the **omitted** finding, and
 `trug -v check` lists the pruned classes. A pruned stylesheet gets no source
 map, since the rules it would point at have moved.
 
-**The reading is lexical**, like `trug check`'s. An item reached only
-through a macro, a glob re-export (`pub use components::*`) or a renamed
-import is not seen, and neither are the classes its module writes. List
-those classes in `dynamic` (`["lib-dialog*"]`) to keep them.
+**The reading is lexical**, like `trug check`'s. Not seen are an item whose
+name only a macro writes, in a module with other `pub` items, and what a
+module's private items are to the modules below it (`super::helper()`). List
+the classes such code writes in `dynamic` (`["lib-dialog*"]`) to keep them.
 
 ## watch
 
