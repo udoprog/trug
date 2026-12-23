@@ -1409,6 +1409,32 @@ fn setup_errors_come_before_the_first_build() {
     }
 }
 
+/// Serving a refused dist would hand out the project, or files trug knows nothing of.
+#[test]
+fn a_refused_dist_is_not_served() {
+    for (name, dist, message) in [
+        ("dist-root", ".", "it is the project root"),
+        ("dist-foreign", "photos", "trug did not build it"),
+        ("dist-file", "secret.txt", "is not a directory"),
+    ] {
+        let (dir, mut command) = page(name, "");
+        std::fs::create_dir(dir.join("photos")).unwrap();
+        std::fs::write(dir.join("photos/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("secret.txt"), "secret").unwrap();
+        let output = command
+            .args(["--port", "0", "--dist", dist, "--message-format", "json"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{name}: {stdout}");
+        assert!(stdout.contains(message), "{name}: {stdout}");
+        assert!(!stdout.contains("step_started"), "{name}: {stdout}");
+        assert!(!stdout.contains("serving"), "{name}: {stdout}");
+        assert!(dir.join("photos/a.txt").is_file(), "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn the_url_shown_is_the_one_served_here() {
     for (name, public_url, path) in [

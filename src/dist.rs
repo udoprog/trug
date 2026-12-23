@@ -334,6 +334,11 @@ fn replaceable(dist: &Path, real: &Path) -> io::Result<()> {
     }))
 }
 
+/// Fails when `dist` holds something trug did not build, which a build would not replace.
+pub fn check_replaceable(dist: &Path) -> io::Result<()> {
+    replaceable(dist, &resolve(dist)?)
+}
+
 /// Removes `dist` and the staging and old directories beside it, but those of running builds;
 /// returns what was removed.
 ///

@@ -865,6 +865,8 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     let dist_flag = dist.is_some();
     // The first build reads the file again and gives its warnings.
     let (config, root) = load_config(config, dist, |_| {})?;
+    // Nothing in a refused dist is ever served: it may be the project itself.
+    trug::build::check_dist_to_build(&config, &root)?;
     let startup = config.clone();
     let serve = config.serve.clone();
     let proxies = config.proxy.clone();

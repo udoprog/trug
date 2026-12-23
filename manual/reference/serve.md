@@ -9,8 +9,10 @@ address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 `--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
 
 It listens before that first build starts, so a port in use, an invalid address
-or a bad `[serve]` or `[[proxy]]` entry is reported at once. A page opened
-during the build loads once it is done.
+or a bad `[serve]` or `[[proxy]]` entry is reported at once. So is
+[a `dist` trug won't replace](dist.md#which-directories-can-be-dist): trug exits
+with the error, and serves nothing of it. A page opened during the build loads
+once it is done.
 
 ## What it shows
 

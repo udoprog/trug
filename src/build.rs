@@ -1113,6 +1113,14 @@ pub fn check_dist(config: &Config, root: &Path) -> Result<(), Error> {
     crate::dist::check(&paths.dist, &keep).map_err(|e| Error::Io(paths.dist, e))
 }
 
+/// Fails when a build of `config` would refuse its `dist`: for what [`check_dist`] finds, or
+/// for holding something trug did not build.
+pub fn check_dist_to_build(config: &Config, root: &Path) -> Result<(), Error> {
+    check_dist(config, root)?;
+    let dist = config.paths(root).dist;
+    crate::dist::check_replaceable(&dist).map_err(|e| Error::Io(dist, e))
+}
+
 /// What a build of `config` needs, and what to call each in an error.
 fn dist_keep(
     config: &Config,
