@@ -908,7 +908,8 @@ fn read_grant(pattern: &str) -> ReadGrant {
         wild: literal.len() < parts.len(),
         prefix: literal.join("/"),
         depth: parts.len(),
-        recursive: parts.contains(&"**"),
+        // Splitting at `/` also splits `{**/*.md,*.txt}`, into `{**` and `*.md,*.txt}`.
+        recursive: parts.iter().any(|p| p.contains("**")),
     }
 }
 
@@ -1332,8 +1333,16 @@ fn kind(meta: &std::fs::Metadata) -> Kind {
 /// The bytes of a granted file, if no more than `left` bytes of read quota remain.
 fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, Refused> {
     let (_, path) = sandbox.resolve(raw, Want::File)?;
-    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if len > left {
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| Refused::new(NOT_FOUND, format!("reading {raw:?}: {e}")))?;
+    // Opening a named pipe waits for a writer, which may never come.
+    if !meta.is_file() {
+        return Err(Refused::new(
+            INVALID_PATH,
+            format!("{raw:?} is not a regular file"),
+        ));
+    }
+    if meta.len() > left {
         return Err(Refused::new(
             QUOTA,
             format!("reading {raw:?} exceeds the read quota"),

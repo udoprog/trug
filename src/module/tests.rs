@@ -430,6 +430,90 @@ fn a_linked_never_readable_directory_is_not_listed() {
     );
 }
 
+/// Runs `f` on another thread and fails when it takes too long, so a call which blocks
+/// forever is a failure and not a hang.
+#[cfg(unix)]
+fn returns<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(f()));
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the call panicked or blocked")
+}
+
+#[cfg(unix)]
+#[test]
+fn only_regular_files_are_read() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp("pipe");
+    file(&root, "docs/a/x.md", "x");
+    file(&root, "docs/b", "b");
+    let open = {
+        let root = root.clone();
+        move || sandbox(&root, &["docs/**"], &[])
+    };
+    let read = |path: &str| Wat::default().call("read", path);
+    let before = run(open(), read("docs/b")).unwrap();
+    assert_eq!(logs(&before), [info("b")]);
+
+    std::fs::remove_file(root.join("docs/b")).unwrap();
+    let pipe = std::ffi::CString::new(root.join("docs/b").as_os_str().as_bytes()).unwrap();
+    // SAFETY: `pipe` is a nul-terminated string which outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+
+    let wat = read("docs/b").call("read", "docs/a").call("list", "docs");
+    let run_open = open.clone();
+    let out = returns(move || run(run_open(), wat)).unwrap();
+    assert_eq!(
+        answers(&out)[..2],
+        [Answer::Error(INVALID_PATH), Answer::Error(INVALID_PATH)]
+    );
+    warn(&out, 0, "is not a regular file");
+    warn(&out, 1, "is not a regular file");
+    assert_eq!(
+        out.logs[2].1,
+        r#"[{"name":"a","kind":"dir"},{"name":"b","kind":"other"}]"#
+    );
+
+    let replays = move |trace: Vec<Observation>| {
+        let sandbox = open();
+        returns(move || sandbox.replay(&trace))
+    };
+    assert!(!replays(before.trace));
+    assert!(replays(out.trace));
+}
+
+#[test]
+fn a_recursive_glob_in_braces_leads_to_every_directory() {
+    let root = temp("braces");
+    file(&root, "docs/a/b/c/d/x.md", "x");
+    for pattern in [
+        "{**/*.md,**/*.txt}",
+        "docs/{**/*.md,**/*.txt}",
+        "docs/{**/*.md,*.txt}",
+        "docs/{*.txt,**/*.md}",
+        "docs/**/*.{md,txt}",
+    ] {
+        let wat = Wat::default()
+            .call("list", "docs")
+            .call("list", "docs/a/b")
+            .call("list", "docs/a/b/c")
+            .call("read", "docs/a/b/c/d/x.md");
+        let out = run(sandbox(&root, &[pattern], &[]), wat).unwrap();
+        assert_eq!(
+            logs(&out),
+            [
+                info(r#"[{"name":"a","kind":"dir"}]"#),
+                info(r#"[{"name":"c","kind":"dir"}]"#),
+                info(r#"[{"name":"d","kind":"dir"}]"#),
+                info("x"),
+            ],
+            "{pattern}"
+        );
+    }
+}
+
 #[test]
 fn lists_and_stats_what_grants_lead_to() {
     let root = temp("list");

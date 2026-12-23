@@ -227,8 +227,10 @@ datetimes become strings and non-finite floats `null`.
 Pointers and lengths refer to guest memory. If a call returns data, the
 host calls `trug_alloc` for a buffer, copies the data in and returns
 `ptr << 32 | len` as an `i64`. A negative value is an error code: `-1`
-denied, `-2` not found, `-3` invalid path, `-4` quota exceeded. Each
-error code has a matching `last_error` message.
+denied, `-2` not found, `-3` invalid path, `-4` quota exceeded. `-3` is also
+the answer to a `list` of what is not a directory and a `read` of what is not
+a regular file: opening a named pipe would block the build. Each error code
+has a matching `last_error` message.
 
 | import | signature | |
 |---|---|---|

@@ -130,7 +130,7 @@ negative result is an error code, and `last_error` returns its message.
 | --- | --- |
 | `-1` | Denied: no grant covers it, or it is never readable. |
 | `-2` | Not found. |
-| `-3` | Invalid path. |
+| `-3` | Invalid path, or not what the call takes: `read` of anything but a regular file, `list` of anything but a directory. |
 | `-4` | A quota is used up. |
 
 There is no clock, randomness, network or process spawning, and no way to read
