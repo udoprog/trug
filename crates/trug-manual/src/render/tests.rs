@@ -270,6 +270,17 @@ fn autolinks_stay() {
 }
 
 #[test]
+fn urls_without_a_scheme_stay() {
+    assert_eq!(
+        href("reference/x.md", "//example.com/a").unwrap(),
+        "//example.com/a"
+    );
+    let manual = render(&[("README.md", "# M\n\n![x](//example.com/x.png)\n")], None).unwrap();
+    let html = &page(&manual, "").html;
+    assert!(html.contains("src=\"//example.com/x.png\""), "{html}");
+}
+
+#[test]
 fn a_manual_needs_a_readme() {
     let error = render(&[("a.md", "# A\n")], None).unwrap_err();
     assert_eq!(error, "manual: there is no README.md");

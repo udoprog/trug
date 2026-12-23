@@ -261,8 +261,13 @@ fn encode(path: &str) -> String {
         .replace('#', "%23")
 }
 
-/// Whether `dest` starts with a URL scheme, such as `https:` or `mailto:`.
-fn has_scheme(dest: &str) -> bool {
+/// Whether `dest` is a URL rather than a path: it starts with a scheme, such as `https:` or
+/// `mailto:`, or with the `//` of a host.
+fn is_url(dest: &str) -> bool {
+    if dest.starts_with("//") {
+        return true;
+    }
+
     let Some((scheme, _)) = dest.split_once(':') else {
         return false;
     };
@@ -431,7 +436,7 @@ impl Site<'_> {
 
     /// The page a link from `page` names as a whole, without an anchor.
     fn whole_page(&self, page: &str, dest: &str) -> Option<&str> {
-        if has_scheme(dest) || dest.contains('#') || dest.is_empty() {
+        if is_url(dest) || dest.contains('#') || dest.is_empty() {
             return None;
         }
 
@@ -440,7 +445,7 @@ impl Site<'_> {
 
     /// The site address of the link `dest` on `page`.
     fn link(&self, page: &str, dest: &str) -> Result<String, String> {
-        if has_scheme(dest) {
+        if is_url(dest) {
             return Ok(dest.to_owned());
         }
 
@@ -497,7 +502,7 @@ impl Site<'_> {
     /// The file an image on `page` embeds, below the module root, and the
     /// fragment to keep on it; `None` for a URL with a scheme.
     fn image<'d>(&self, page: &str, dest: &'d str) -> Result<Option<(String, &'d str)>, String> {
-        if has_scheme(dest) {
+        if is_url(dest) {
             return Ok(None);
         }
 
