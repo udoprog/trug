@@ -245,9 +245,12 @@ it is a path outside of it.
 
 **WebSocket** upgrades connect to the backend with the client's headers
 (cookies, `Origin`, ...) and, once it accepts, upgrade the client and pipe
-text, binary, ping, pong and close frames both ways. A backend that refuses
-the upgrade has its response passed to the client. Subprotocol negotiation
-(`Sec-WebSocket-Protocol`) is not forwarded.
+text, binary, ping, pong and close frames both ways. The subprotocols the client
+asks for (`Sec-WebSocket-Protocol`) go to the backend, and the one it chooses to
+the client; if it chooses none, the client is connected without one, which
+browsers take as a failure. Extensions, such as compression, are not forwarded.
+A backend that refuses the upgrade has its response passed to the client, a
+redirect included.
 
 With `change_origin`, the `Origin` header of a request from a page trug serves,
 one whose host and port are the request's `Host`, is replaced by the backend's

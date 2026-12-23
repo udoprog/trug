@@ -786,6 +786,120 @@ mod proxy {
         });
     }
 
+    /// Has a WebSocket client ask for `graphql-ws` and `mqtt` through trug, and a backend which
+    /// checks that and chooses `chosen`. Returns trug's answer to the handshake, in lower case,
+    /// after a message went there and back.
+    #[allow(clippy::result_large_err)]
+    fn websocket_protocol(chosen: Option<&'static str>) -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let b = std_listener.local_addr().unwrap();
+        let addr = start(&[proxy(format!("ws://{b}/ws"), None, false)]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     mut res: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        assert_eq!(req.headers()["sec-websocket-protocol"], "graphql-ws, mqtt");
+                        assert!(!req.headers().contains_key("sec-websocket-extensions"));
+                        if let Some(chosen) = chosen {
+                            res.headers_mut()
+                                .insert("sec-websocket-protocol", chosen.parse().unwrap());
+                        }
+                        Ok(res)
+                    },
+                )
+                .await
+                .unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    if message.is_text() {
+                        ws.send(message).await.unwrap();
+                    }
+                }
+            });
+            // By hand, since tungstenite's client gives up without a protocol.
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                      Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                      Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                      Sec-WebSocket-Extensions: permessage-deflate\r\n\
+                      Sec-WebSocket-Protocol: graphql-ws, mqtt\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+            ws.send(Message::text("hi")).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("hi"));
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        })
+    }
+
+    #[test]
+    fn websocket_protocols_are_negotiated_with_the_backend() {
+        let head = websocket_protocol(Some("mqtt"));
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(
+            head.contains("\r\nsec-websocket-protocol: mqtt\r\n"),
+            "{head}"
+        );
+        // RFC 6455's own example.
+        assert!(
+            head.contains("\r\nsec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("extensions"), "{head}");
+    }
+
+    #[test]
+    fn a_websocket_whose_backend_chooses_no_protocol_is_connected_without_one() {
+        let head = websocket_protocol(None);
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(!head.contains("sec-websocket-protocol"), "{head}");
+    }
+
+    #[test]
+    fn a_websocket_handshake_is_not_redirected_nor_taken_unproven() {
+        let handshake = "HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let status = |b: SocketAddr| {
+            let addr = start(&[proxy(format!("ws://me:secret@{b}/ws"), None, false)]);
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET /ws {handshake}").unwrap();
+            let mut status = [0; 12];
+            stream.read_exact(&mut status).unwrap();
+            String::from_utf8(status.to_vec()).unwrap()
+        };
+        let redirects = backend_with(|head| {
+            assert!(head.starts_with("get /ws "), "{head}");
+            assert!(head.contains("\r\nauthorization: basic "), "{head}");
+            "HTTP/1.1 302 Found\r\nLocation: /landed\r\nContent-Length: 0\r\n\r\n".to_owned()
+        });
+        assert_eq!(status(redirects), "HTTP/1.1 302");
+        let unproven = backend_with(|_| {
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Accept: bm8=\r\n\r\n"
+                .to_owned()
+        });
+        assert_eq!(status(unproven), "HTTP/1.1 502");
+    }
+
     #[test]
     fn websocket_refusal_passes_through() {
         use std::io::{Read, Write};

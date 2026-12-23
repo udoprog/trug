@@ -6,14 +6,18 @@ use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request};
 use axum::http::header::{
-    CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue, ORIGIN, TRANSFER_ENCODING, UPGRADE,
+    CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING,
+    UPGRADE,
 };
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 
 use futures_util::{SinkExt, StreamExt};
+use reqwest::redirect::Policy;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite as ts;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::config;
 use crate::report::{Event, Reporter, error_chain};
@@ -90,6 +94,8 @@ pub struct Proxy {
     user_info: String,
     origin: Option<HeaderValue>,
     client: reqwest::Client,
+    /// Never follows redirects: browsers take one as a refusal of the WebSocket.
+    websocket_client: reqwest::Client,
 }
 
 impl Proxy {
@@ -144,16 +150,19 @@ impl Proxy {
                 base: format!("{base}{separator}{below}"),
             });
         }
-        let policy = if config.no_redirect {
-            reqwest::redirect::Policy::none()
-        } else {
-            reqwest::redirect::Policy::limited(10)
+        let client = |policy| {
+            reqwest::Client::builder()
+                .redirect(policy)
+                .no_proxy()
+                .build()
+                .map_err(Error::Client)
         };
-        let client = reqwest::Client::builder()
-            .redirect(policy)
-            .no_proxy()
-            .build()
-            .map_err(Error::Client)?;
+        let websocket_client = client(Policy::none())?;
+        let client = if config.no_redirect {
+            websocket_client.clone()
+        } else {
+            client(Policy::limited(10))?
+        };
         let origin = if config.change_origin {
             Some(
                 HeaderValue::try_from(format!("{scheme}://{host}"))
@@ -169,12 +178,12 @@ impl Proxy {
             user_info,
             origin,
             client,
+            websocket_client,
         })
     }
 
     /// The URL on the backend for a request path, if it is under a mount, with the HTTP
-    /// scheme and without the credentials in `backend`; [`Proxy::forward`] uses the WebSocket
-    /// scheme for an upgrade.
+    /// scheme and without the credentials in `backend`.
     pub fn target(&self, path: &str, query: Option<&str>) -> Option<String> {
         Some(format!(
             "{}://{}/{}",
@@ -248,24 +257,48 @@ impl Proxy {
         let url = self
             .request_url(request.uri())
             .ok_or("path outside the proxy mount")?;
-        // `http://` and `https://` become `ws://` and `wss://`.
-        let url = format!("ws{}", url.strip_prefix("http").unwrap_or(&url));
         let headers = request.headers().clone();
-        let upgrade = WebSocketUpgrade::from_request(request, &())
+        let mut upgrade = WebSocketUpgrade::from_request(request, &())
             .await
             .map_err(|e| e.to_string())?;
-        let mut handshake = url.into_client_request()?;
-        for (name, value) in &self.outbound(&headers) {
-            if !name.as_str().starts_with("sec-websocket-") {
-                handshake.headers_mut().append(name.clone(), value.clone());
-            }
+        // The client's own handshake, its key and protocols included. Not its extensions: trug
+        // reads and writes the messages, and supports none.
+        let mut handshake = self.outbound(&headers);
+        handshake.remove(SEC_WEBSOCKET_EXTENSIONS);
+        handshake.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        handshake.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        let answer = self
+            .websocket_client
+            .get(url)
+            .headers(handshake)
+            .send()
+            .await?;
+        if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Ok(passed_on(answer));
         }
-        let backend = match tokio_tungstenite::connect_async(handshake).await {
-            Ok((backend, _)) => backend,
-            Err(ts::Error::Http(refusal)) => return Ok(refused(*refusal)),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(upgrade.on_upgrade(|client| pipe(client, backend)))
+        let key = headers.get(SEC_WEBSOCKET_KEY).map(HeaderValue::as_bytes);
+        let accept = derive_accept_key(key.unwrap_or_default());
+        if answer
+            .headers()
+            .get(SEC_WEBSOCKET_ACCEPT)
+            .is_none_or(|value| value.as_bytes() != accept.as_bytes())
+        {
+            return Err(
+                "the backend's WebSocket handshake has a wrong Sec-WebSocket-Accept".into(),
+            );
+        }
+        // Without one, the client decides whether to go on without a protocol.
+        if let Some(protocol) = answer.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+            upgrade.set_selected_protocol(protocol.clone());
+        }
+        let backend = answer.upgrade().await?;
+        Ok(upgrade.on_upgrade(|client| async move {
+            pipe(
+                client,
+                WebSocketStream::from_raw_socket(backend, ts::protocol::Role::Client, None).await,
+            )
+            .await;
+        }))
     }
 
     async fn try_forward(&self, request: Request) -> Result<Response, Box<dyn std::error::Error>> {
@@ -291,14 +324,7 @@ impl Proxy {
             .body(body)
             .send()
             .await?;
-        let status = upstream.status();
-        let upstream_headers = upstream.headers().clone();
-        let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-        *response.status_mut() = status;
-        for (name, value) in end_to_end(&upstream_headers) {
-            response.headers_mut().append(name.clone(), value.clone());
-        }
-        Ok(response)
+        Ok(passed_on(upstream))
     }
 }
 
@@ -407,21 +433,18 @@ fn has_dot_segments(path: &str) -> bool {
         .any(|segment| matches!(segment, b"." | b".."))
 }
 
-/// A backend's refusal of the upgrade, passed through to the client.
-fn refused(refusal: ts::http::Response<Option<Vec<u8>>>) -> Response {
-    let (parts, body) = refusal.into_parts();
-    let mut response = Response::new(Body::from(body.unwrap_or_default()));
-    *response.status_mut() = parts.status;
-    for (name, value) in end_to_end(&parts.headers) {
+/// The backend's response as the client gets it.
+fn passed_on(upstream: reqwest::Response) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = upstream.status();
+    for (name, value) in end_to_end(upstream.headers()) {
         response.headers_mut().append(name.clone(), value.clone());
     }
+    *response.body_mut() = Body::from_stream(upstream.bytes_stream());
     response
 }
 
-type Backend =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn pipe(client: WebSocket, backend: Backend) {
+async fn pipe(client: WebSocket, backend: WebSocketStream<reqwest::Upgraded>) {
     let (mut client_tx, mut client_rx) = client.split();
     let (mut backend_tx, mut backend_rx) = backend.split();
     let up = async {
