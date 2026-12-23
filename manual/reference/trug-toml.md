@@ -172,7 +172,7 @@ outputs = ["style/_generated.scss"]
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `classes` | bool or path | `false` | Generate a Rust constant for each of the app's own CSS classes. `true` writes `src/style.rs`; a path, such as `"src/ui/style.rs"`, writes there. Relative to the app's package directory (the one holding the `Cargo.toml` the `rel="rust"` link names), not the project root. |
+| `classes` | bool or path | `false` | Generate a Rust constant for each of the app's own CSS classes. `true` writes `src/style.rs`; a path, such as `"src/ui/style.rs"`, writes there. Relative to the app's package directory (the one holding the `Cargo.toml` the `rel="rust"` link names), not the project root, and inside it. |
 | `prefix` | string | none | Stripped from each constant's name: with `"app-"`, `.app-side-bar` is `SIDE_BAR`. An app class without the prefix is an error. |
 | `budget` | integer (bytes) | none | The largest each compiled `rel="scss"` stylesheet may be: plain CSS, uncompressed, without the source map dev builds inline, after [`prune`](#pruning). One over it fails `trug build`, `trug serve`'s rebuild and `trug check`, naming the file, its size and the budget. `rel="css"` and `data-cargo-out` stylesheets are not checked. |
 | `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
@@ -209,13 +209,16 @@ pub const SIDE_BAR: &str = "app-side-bar";
   tests and rust-analyzer work without trug. `--locked` fails the build when it
   is stale, for CI. See [Class constants](../sass-from-crates.md#class-constants).
 
+- **Never over your code.** The build fails, and leaves the file as it is, when
+  it is not empty and does not start with trug's `@generated` line. An app with
+  its own `src/style.rs` sets `classes` to another path.
+
 `classes` needs a Rust app: a page without one fails the build.
 
 A [module](modules.md#style-sections) can add its own items to the same file,
 after the constants. With `classes` off, such a module still gets
-`src/style.rs`, holding only the module sections; trug refuses to overwrite a
-file there it did not generate, so an app with its own `src/style.rs` sets
-`classes` to another path.
+`src/style.rs`, holding only the module sections, unless the app has a file of
+its own there.
 
 `trug check` uses the same table: see [trug check](cli.md#trug-check) and
 [Checking classes in CI](../sass-from-crates.md#checking-classes-in-ci).

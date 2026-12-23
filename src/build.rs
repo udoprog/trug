@@ -520,6 +520,9 @@ impl Pipeline {
             .as_deref()
             .map(crate::manifest::not_found_path)
             .transpose()?;
+        if plan.rust_app {
+            classes_file(&request.config.style, &plan.manifest)?;
+        }
         crate::dist::check(
             &paths.dist,
             &dist_keep(&request.config, &paths, &directives),
@@ -1796,8 +1799,8 @@ fn compile_style(
 /// Writes the app's generated style module: `[style] classes` from the styles' classes in
 /// `steps`, then each module's style section (ABI 1.2), unless it already holds them; with
 /// `--locked` a stale file is an error instead. With classes off, it is written only when a
-/// module sent a section, at `[style] classes`' default path, and never over a file trug did
-/// not generate.
+/// module sent a section, at `[style] classes`' default path. Never over a file trug did not
+/// generate.
 fn write_classes(
     request: &BuildRequest,
     plan: &Plan,
@@ -1852,9 +1855,7 @@ fn write_classes(
                 .into(),
         ));
     }
-    let path = classes_on.unwrap_or(Path::new(crate::classes::DEFAULT_PATH));
-    let package = absolute(&plan.manifest);
-    let path = package.parent().unwrap_or(Path::new("")).join(path);
+    let path = classes_file(style, &plan.manifest)?;
     let mut contents = if classes_on.is_some() {
         let classes = steps.iter().flat_map(|(_, outputs)| match &outputs.value {
             Value::Style { classes, .. } => classes.iter().map(String::as_str).collect(),
@@ -1867,17 +1868,20 @@ fn write_classes(
         crate::classes::render(classes, &naming)
             .map_err(|e| Error::Classes(format!("[style] classes: {e}")))?
     } else {
-        if let Ok(existing) = std::fs::read_to_string(&path)
-            && !existing.starts_with(crate::classes::HEADER)
-        {
-            return Err(Error::Classes(format!(
-                "{} holds code trug did not generate, so module style sections cannot go \
-                 there; set [style] classes = \"<path>\" to write them elsewhere",
-                path.display()
-            )));
-        }
         crate::classes::HEADER.to_owned()
     };
+    if !generated_or_empty(&path)? {
+        return Err(Error::Classes(format!(
+            "{} holds code trug did not generate, so {} cannot go there; set [style] classes = \
+             \"<path>\" to write them elsewhere",
+            path.display(),
+            if classes_on.is_some() {
+                "the class constants"
+            } else {
+                "module style sections"
+            }
+        )));
+    }
     crate::classes::render_sections(&mut contents, &sections);
     if crate::classes::is_fresh(&path, &contents) {
         return Ok(());
@@ -1900,6 +1904,39 @@ fn write_classes(
     // count as changed while cargo ran and rerun it on the next build.
     std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
     Ok(())
+}
+
+/// The file [`write_classes`] writes for the app whose `Cargo.toml` is `manifest`: inside its
+/// package, so that building an app writes no other package's sources.
+fn classes_file(style: &crate::config::Style, manifest: &Path) -> Result<PathBuf, Error> {
+    let path = style
+        .classes_path()
+        .unwrap_or(Path::new(crate::classes::DEFAULT_PATH));
+    let manifest = absolute(manifest);
+    let package = manifest.parent().unwrap_or(Path::new(""));
+    let file = crate::inputs::normalize(&package.join(path));
+    if file == package || !file.starts_with(package) {
+        return Err(Error::Classes(format!(
+            "[style] classes = \"{}\" must name a file inside the app's package, {}",
+            path.display(),
+            package.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Whether trug may write its style module to `path`: it generated what is there, or there is
+/// nothing to lose.
+fn generated_or_empty(path: &Path) -> Result<bool, Error> {
+    match std::fs::read(path) {
+        // Without its line end, which git may have converted.
+        Ok(bytes) => Ok(
+            bytes.starts_with(crate::classes::HEADER.trim_end().as_bytes())
+                || bytes.trim_ascii().is_empty(),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(Error::Io(path.to_owned(), error)),
+    }
 }
 
 /// What `trug check` reads of a page, compiled as a build compiles it: no hooks, cargo or wasm.
@@ -3589,6 +3626,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(".other"), "{error}");
+
+        // A file trug did not generate is left alone, under --locked too; an empty one is taken.
+        for (text, locked) in [
+            ("mod mine;\n", false),
+            ("mod mine;\n", true),
+            ("\u{0}", false),
+        ] {
+            std::fs::write(&target, text).unwrap();
+            request.query.locked = locked;
+            let error = write(&request, &classes(&["app-a"]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("gen/classes.rs holds code trug did not generate")
+                    && error.contains("[style] classes = \"<path>\""),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        }
+        request.query.locked = false;
+        std::fs::write(&target, "\n").unwrap();
+        write(&request, &classes(&["app-a"])).unwrap();
+        // Checked out with other line ends, it is still trug's.
+        let text = std::fs::read_to_string(&target).unwrap();
+        std::fs::write(&target, text.replace('\n', "\r\n")).unwrap();
+        write(&request, &classes(&["app-a"])).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+
+        // Nor anything outside the package.
+        for path in [
+            "../outside.rs",
+            "gen/../../outside.rs",
+            "/outside.rs",
+            "gen/..",
+        ] {
+            request.config.style.classes = Some(crate::config::Classes::Path(path.into()));
+            let error = write(&request, &classes(&["app-a"]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("inside the app's package"), "{error}");
+        }
+        assert!(!root.join("../outside.rs").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3721,14 +3800,22 @@ mod tests {
         assert!(text.ends_with("pub(crate) const T2: u8 = 5;\n"), "{text}");
         assert_eq!(*writes.lock().unwrap(), 2);
 
-        // Classes off never overwrites a file trug did not generate.
-        request.config.style.classes = None;
+        // On or off, never over a file trug did not generate.
         std::fs::write(&target, "mod mine;\n").unwrap();
-        let error = write(&request, &steps("pub(crate) enum A {}"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("did not generate"), "{error}");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mod mine;\n");
+        for (classes, what) in [
+            (Some(crate::config::Classes::On(true)), "class constants"),
+            (None, "module style sections"),
+        ] {
+            request.config.style.classes = classes;
+            let error = write(&request, &steps("pub(crate) enum A {}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("did not generate") && error.contains(what),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "mod mine;\n");
+        }
 
         // No sections and classes off: nothing to do, whatever the file holds.
         let none = vec![module_step(0, "icons", None)];
