@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use axum::Router;
@@ -34,11 +34,20 @@ macro_rules! icon_base64 {
     };
 }
 
-/// Reloads on `reload`; on `build-error` shows the error over the page until the next reload
-/// or a click.
-const RELOAD_SCRIPT: &str = concat!(
-    "<script>(()=>{const s=new EventSource(\"/_trug/reload\");",
-    "s.onmessage=()=>location.reload();",
+/// The script in every page, which has the id of the page's build between this and
+/// [`RELOAD_SCRIPT_END`].
+const RELOAD_SCRIPT_START: &str = "<script>(()=>{const b=\"";
+
+/// Reloads on a `build` which is not the page's; on `build-error` shows the error over the page
+/// until the next reload or a click. A page which reloads to the same old build, such as from a
+/// service worker's cache, doesn't reload for that build again.
+const RELOAD_SCRIPT_END: &str = concat!(
+    "\",s=new EventSource(\"/_trug/reload\");",
+    "s.addEventListener(\"build\",e=>{",
+    "const own=e.data===b;let again=false;",
+    "try{again=sessionStorage.trugBuild===e.data;",
+    "if(own)delete sessionStorage.trugBuild;else sessionStorage.trugBuild=e.data}catch{}",
+    "if(!own&&!again)location.reload()});",
     "s.addEventListener(\"build-error\",e=>{",
     "let o=document.getElementById(\"trug-error\");",
     "if(!o){o=document.createElement(\"pre\");o.id=\"trug-error\";",
@@ -57,11 +66,39 @@ const RELOAD_SCRIPT: &str = concat!(
 /// script shows the error over it.
 const NO_BUILD_PAGE: &str = "<!doctype html><html data-trug-no-build><meta charset=\"utf-8\"><title>trug: build failed</title><body></body></html>";
 
-/// What the reload stream sends.
-#[derive(Clone, Debug)]
-enum Message {
-    Reload,
-    Error(Arc<str>),
+/// What pages are told about.
+struct Builds {
+    /// Random, so that builds of another `trug serve` have other ids.
+    process: u64,
+    /// How many good builds there were since the first one.
+    builds: u64,
+    /// The failed build since the last good one.
+    error: Option<Arc<str>>,
+}
+
+impl Builds {
+    fn new() -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        Self {
+            process: RandomState::new().hash_one(std::process::id()),
+            builds: 0,
+            error: None,
+        }
+    }
+
+    /// The id of the last good build.
+    fn build(&self) -> String {
+        format!("{:016x}-{}", self.process, self.builds)
+    }
+
+    /// The events which tell a page all of it.
+    fn events(&self) -> Bytes {
+        let mut events = event("build", &self.build());
+        if let Some(error) = &self.error {
+            events.push_str(&event("build-error", error));
+        }
+        events.into()
+    }
 }
 
 #[derive(Debug)]
@@ -104,7 +141,7 @@ pub struct Site {
 }
 
 /// Cloned only by the `with_*` builders when the site is already shared; the clone keeps the
-/// same dist, error and reload channel.
+/// same dist, state and reload channel.
 #[derive(Clone)]
 struct Inner {
     dist: Arc<RwLock<PathBuf>>,
@@ -112,9 +149,10 @@ struct Inner {
     /// In lower case.
     allowed_hosts: Vec<String>,
     proxies: Vec<Proxy>,
-    reload: Option<broadcast::Sender<Message>>,
-    /// The failed build pages are told about when they connect, until the next good one.
-    error: Arc<RwLock<Option<Arc<str>>>>,
+    /// The events sent to every connected page. Sent, and subscribed to, with `state` locked, so
+    /// a page which connects gets each change either in the state it starts with or as an event.
+    reload: Option<broadcast::Sender<Bytes>>,
+    state: Arc<RwLock<Builds>>,
     public_prefix: Option<String>,
     reporter: Reporter,
 }
@@ -136,7 +174,7 @@ impl Site {
                 allowed_hosts: Vec::new(),
                 proxies: Vec::new(),
                 reload: None,
-                error: Arc::new(RwLock::new(None)),
+                state: Arc::new(RwLock::new(Builds::new())),
                 public_prefix: None,
                 reporter: Reporter::default(),
             }),
@@ -197,35 +235,45 @@ impl Site {
         self
     }
 
-    /// Tells connected pages to reload, which clears an error overlay; call after a successful
-    /// swap. Returns how many pages were told.
+    /// Tells connected pages, and pages of an older build that connect later, to reload, which
+    /// clears an error overlay; call after a successful swap. Returns how many pages were told.
     pub fn notify_reload(&self) -> usize {
-        *self
-            .inner
-            .error
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.send(Message::Reload)
+        self.notify(|state| {
+            state.builds = state.builds.wrapping_add(1);
+            state.error = None;
+            event("build", &state.build())
+        })
     }
 
     /// Shows `error` over connected pages, and pages that connect later, until the next
     /// [`Site::notify_reload`]. Returns how many pages were told.
     pub fn notify_error(&self, error: &str) -> usize {
-        let error: Arc<str> = error.into();
-        *self
-            .inner
-            .error
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(error.clone());
-        self.send(Message::Error(error))
+        self.notify(|state| {
+            state.error = Some(error.into());
+            event("build-error", error)
+        })
     }
 
-    fn send(&self, message: Message) -> usize {
+    /// Makes a change to the state and sends the event it returns.
+    fn notify(&self, change: impl FnOnce(&mut Builds) -> String) -> usize {
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let event = change(&mut state);
         self.inner
             .reload
             .as_ref()
-            .and_then(|tx| tx.send(message).ok())
+            .and_then(|tx| tx.send(event.into()).ok())
             .unwrap_or(0)
+    }
+
+    fn state(&self) -> RwLockReadGuard<'_, Builds> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn set_dist(&self, dist: PathBuf) {
@@ -378,45 +426,49 @@ async fn read_file(path: &Path) -> Option<Vec<u8>> {
     tokio::fs::read(path).await.ok()
 }
 
-fn reload_events(tx: &broadcast::Sender<Message>, error: Option<Arc<str>>) -> Body {
-    let rx = tx.subscribe();
-    let mut first = String::from(": connected\n\n");
-    if let Some(error) = error {
-        first.push_str(&error_event(&error));
-    }
-    let first =
-        futures_util::stream::once(async { Ok::<_, std::convert::Infallible>(Bytes::from(first)) });
-    let events = futures_util::stream::unfold(rx, |mut rx| async move {
-        let message = match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+fn reload_events(site: &Site, tx: &broadcast::Sender<Bytes>) -> Body {
+    let (rx, now) = {
+        let state = site.state();
+        (tx.subscribe(), state.events())
+    };
+    let first = [Bytes::from_static(b": connected\n\n"), now];
+    let first = futures_util::stream::iter(first.map(Ok::<_, std::convert::Infallible>));
+    let events = futures_util::stream::unfold((rx, site.clone()), |(mut rx, site)| async move {
+        let received = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
+        let events = match received {
             Err(_) => Bytes::from_static(b": keep-alive\n\n"),
-            Ok(Ok(Message::Reload)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                Bytes::from_static(b"data: reload\n\n")
+            Ok(Ok(event)) => event,
+            // Missed some: start over.
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                let state = site.state();
+                rx = rx.resubscribe();
+                state.events()
             }
-            Ok(Ok(Message::Error(error))) => Bytes::from(error_event(&error)),
             Ok(Err(broadcast::error::RecvError::Closed)) => return None,
         };
-        Some((Ok(message), rx))
+        Some((Ok(events), (rx, site)))
     });
     Body::from_stream(futures_util::StreamExt::chain(first, events))
 }
 
-/// A `build-error` event, one `data:` line per line of `error`.
-fn error_event(error: &str) -> String {
-    let mut event = String::from("event: build-error\n");
-    for line in error.lines() {
+/// An event called `name`, one `data:` line per line of `data`.
+fn event(name: &str, data: &str) -> String {
+    let mut event = format!("event: {name}\n");
+    for line in data.lines() {
         event.push_str("data: ");
         event.push_str(line.trim_end_matches('\r'));
         event.push('\n');
     }
-    if error.is_empty() {
+    if data.is_empty() {
         event.push_str("data: \n");
     }
     event.push('\n');
     event
 }
 
-fn inject_script(html: Vec<u8>) -> Vec<u8> {
-    let script = RELOAD_SCRIPT.as_bytes();
+/// Puts the reload script into a page of the build with the id `build`.
+fn inject_script(html: Vec<u8>, build: &str) -> Vec<u8> {
+    let script = format!("{RELOAD_SCRIPT_START}{build}{RELOAD_SCRIPT_END}");
     let at = html
         .windows(7)
         .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))
@@ -424,7 +476,7 @@ fn inject_script(html: Vec<u8>) -> Vec<u8> {
     let (before, after) = html.split_at_checked(at).unwrap_or((&html, &[]));
     let mut out = Vec::with_capacity(html.len().saturating_add(script.len()));
     out.extend_from_slice(before);
-    out.extend_from_slice(script);
+    out.extend_from_slice(script.as_bytes());
     out.extend_from_slice(after);
     out
 }
@@ -506,13 +558,7 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     if path == RELOAD_PATH || path.starts_with("/_trug/") {
         return match (&site.inner.reload, path == RELOAD_PATH) {
             (Some(tx), true) => {
-                let error = site
-                    .inner
-                    .error
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let mut response = response(StatusCode::OK, &site, reload_events(tx, error));
+                let mut response = response(StatusCode::OK, &site, reload_events(&site, tx));
                 let headers = response.headers_mut();
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
                 headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -558,6 +604,9 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    // Before any file is read: a page read just before a build replaced it must not have the
+    // new build's id.
+    let build = site.state().build();
     let mut path = dist.join(&rel);
     if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
         path.push("index.html");
@@ -568,18 +617,13 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
         found = read_file(&index).await.map(|data| (index, data));
     }
     let Some((path, data)) = found else {
-        let failed = site
-            .inner
-            .error
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
+        let failed = site.state().error.is_some();
         if site.inner.reload.is_some() && failed && rel.extension().is_none() {
             // The first build failed: a page that shows its error and reloads once one works.
             let mut response = response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &site,
-                Body::from(inject_script(NO_BUILD_PAGE.as_bytes().to_vec())),
+                Body::from(inject_script(NO_BUILD_PAGE.as_bytes().to_vec(), &build)),
             );
             response.headers_mut().insert(
                 CONTENT_TYPE,
@@ -590,7 +634,7 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
         return response(StatusCode::NOT_FOUND, &site, Body::from("not found"));
     };
     let data = if site.inner.reload.is_some() && content_type(&path).starts_with("text/html") {
-        inject_script(data)
+        inject_script(data, &build)
     } else {
         data
     };
@@ -776,19 +820,20 @@ mod tests {
     }
 
     #[test]
-    fn error_events_carry_each_line() {
+    fn events_carry_each_line() {
         assert_eq!(
-            error_event("a\r\n  b"),
+            event("build-error", "a\r\n  b"),
             "event: build-error\ndata: a\ndata:   b\n\n"
         );
-        assert_eq!(error_event(""), "event: build-error\ndata: \n\n");
+        assert_eq!(event("build", ""), "event: build\ndata: \n\n");
     }
 
     #[test]
     fn injects_before_body_end() {
-        let out = inject_script(b"<body>x</BODY>".to_vec());
-        assert_eq!(out, format!("<body>x{RELOAD_SCRIPT}</BODY>").into_bytes());
-        assert!(inject_script(b"<p>".to_vec()).ends_with(RELOAD_SCRIPT.as_bytes()));
+        let script = format!("{RELOAD_SCRIPT_START}id-1{RELOAD_SCRIPT_END}");
+        let out = inject_script(b"<body>x</BODY>".to_vec(), "id-1");
+        assert_eq!(out, format!("<body>x{script}</BODY>").into_bytes());
+        assert!(inject_script(b"<p>".to_vec(), "id-1").ends_with(script.as_bytes()));
     }
 
     #[test]

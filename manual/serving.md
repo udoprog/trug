@@ -35,6 +35,8 @@ during a build queue one follow-up rebuild. Only the build steps whose inputs
 changed run again; the rest reuse their previous output.
 
 - After a build succeeds and its `dist` is swapped in, every open page reloads.
+  A page that was not connected then, such as while you restarted `trug serve`,
+  reloads as soon as it is again.
 - After a build fails, open pages stay on the last working build and show the
   error (including Cargo diagnostics) in an overlay. Click the overlay to
   dismiss it; the next successful build clears it automatically.

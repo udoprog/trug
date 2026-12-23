@@ -186,8 +186,11 @@ Every HTML response gets a small script inserted before the last `</body>` (or
 at the end) that opens an `EventSource` (Server-Sent Events) connection on
 `/_trug/reload`:
 
-- after a build succeeds and is swapped in, the server sends a reload and the
-  page reloads;
+- each good build has an id, which the script knows for its own page and the
+  server sends when the page connects and after each build is swapped in. When
+  they differ, the page reloads. So a page also reloads if it missed a build:
+  while the connection was down, the computer slept or `trug serve` was
+  restarted;
 - after a build fails, it sends a `build-error` event with the error, cargo's
   diagnostics included, and the page shows it in a full-page overlay. A click
   dismisses it. Pages that connect while the last build is failed get the

@@ -48,6 +48,27 @@ fn raw(addr: SocketAddr, request: &str) -> String {
     out
 }
 
+/// The id of the build a page says it is of.
+fn page_build(page: &str) -> String {
+    let (_, rest) = page.split_once("const b=\"").unwrap();
+    rest.split_once('"').unwrap().0.to_owned()
+}
+
+/// The first event a page which connects now gets, which is the id of the last good build.
+fn first_event(addr: SocketAddr) -> String {
+    use std::io::BufRead;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET /_trug/reload HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
+    let mut lines = std::io::BufReader::new(stream).lines().map(Result::unwrap);
+    lines.find(|line| line == "event: build").unwrap();
+    let data = lines.next().unwrap();
+    data.strip_prefix("data: ").unwrap().to_owned()
+}
+
 #[test]
 fn hosts_which_are_not_this_machine_are_refused() {
     let dir = dist("hosts");
@@ -1016,12 +1037,48 @@ fn reload_events_follow_notify_and_inject_script() {
         read(&mut seen);
     }
     assert!(seen.contains("text/event-stream"), "{seen}");
-    read(&mut seen);
-    assert!(!seen.contains("data: reload"), "{seen}");
-    site.notify_reload();
-    while !seen.contains("data: reload") {
+    let build = |page: &str| format!("event: build\ndata: {}\n\n", page_build(page));
+    while !seen.contains(&build(&page)) {
         read(&mut seen);
     }
+    read(&mut seen);
+    assert_eq!(seen.matches("event: ").count(), 1, "{seen}");
+    site.notify_reload();
+    let new = build(&request(addr, "GET", "/"));
+    assert_ne!(new, build(&page));
+    while !seen.contains(&new) {
+        read(&mut seen);
+    }
+}
+
+#[test]
+fn pages_which_connect_after_their_build_was_replaced_are_told() {
+    let site = |dir: &std::path::Path| {
+        let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+        let site = Site::new(dir.to_owned(), &BTreeMap::new())
+            .unwrap()
+            .with_reload();
+        let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
+        let addr = listeners[0].local_addr().unwrap();
+        let serving = site.clone();
+        rt.spawn(async move { serving.serve(listeners).await });
+        (addr, site)
+    };
+    let dir = dist("outdated");
+    let (addr, running) = site(&dir);
+    let page = page_build(&request(addr, "GET", "/"));
+    assert_eq!(first_event(addr), page);
+    // A failed build leaves the page the newest there is.
+    running.notify_error("styles failed");
+    assert_eq!(first_event(addr), page);
+    running.notify_reload();
+    let rebuilt = page_build(&request(addr, "GET", "/users/42"));
+    assert_ne!(rebuilt, page);
+    assert_eq!(first_event(addr), rebuilt);
+    // `trug serve` was restarted, though nothing changed.
+    let (addr, _restarted) = site(&dir);
+    let restarted = first_event(addr);
+    assert!(restarted != page && restarted != rebuilt, "{restarted}");
 }
 
 #[test]
@@ -1098,10 +1155,14 @@ fn build_errors_reach_connected_and_new_pages_until_a_reload() {
     assert!(late.contains("event: build-error"), "{late}");
 
     assert_eq!(site.notify_reload(), 2);
-    while !seen.contains("data: reload") {
+    let build = format!(
+        "event: build\ndata: {}\n\n",
+        page_build(&request(addr, "GET", "/"))
+    );
+    while !seen.contains(&build) {
         read(&mut seen);
     }
-    let (fresh, mut read) = events(": connected");
+    let (fresh, mut read) = events(&build);
     let mut fresh = fresh;
     read(&mut fresh);
     assert!(!fresh.contains("build-error"), "{fresh}");
