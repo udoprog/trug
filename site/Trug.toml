@@ -9,7 +9,7 @@ prefix = "site-"
 # install.sh is rendered by the reinstallme-trug module.
 [[module]]
 package = "reinstallme-trug"
-version = "0.1"
+version = "0.1.4"
 config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "aarch64-macos"], version = "semver", windows = "zip" }
 
 # GitHub's logo, which sockel ships, for the links to the repository.
