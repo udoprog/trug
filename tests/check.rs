@@ -224,6 +224,42 @@ fn a_dependency_shipping_styles_defines_properties_in_its_rust() {
 }
 
 #[test]
+fn a_file_of_tests_writes_no_class() {
+    let app = app("test-file", None);
+    let lib = app.join("src/lib.rs");
+    let rust = std::fs::read_to_string(&lib).unwrap();
+    let (rust, _) = rust.split_once("#[cfg(test)]").unwrap();
+    std::fs::write(&lib, format!("{rust}#[cfg(test)]\nmod tests;\n")).unwrap();
+    std::fs::write(
+        app.join("src/tests.rs"),
+        "const CLASS: &str = \"app-dead\";\nconst OTHER_CLASS: &str = \"app-made-up\";\n",
+    )
+    .unwrap();
+    let report = check(&request(&app)).unwrap();
+    assert_eq!(report.dead, ["app-button", "app-dead"]);
+    assert_eq!(report.unknown, [written("app-typo")].into());
+    assert_eq!(report.files, [PathBuf::from("src/lib.rs")]);
+}
+
+#[test]
+fn prune_reads_no_file_of_tests() {
+    let (lib, app) = with_lib("prune-test-file", "prune-app");
+    let root = lib.join("src/lib.rs");
+    let mut rust = std::fs::read_to_string(&root).unwrap();
+    rust.push_str("#[cfg(test)]\nmod tests;\n");
+    std::fs::write(&root, rust).unwrap();
+    std::fs::write(
+        lib.join("src/tests.rs"),
+        "fn all() { let _ = (crate::Button, crate::Fancy); }\n",
+    )
+    .unwrap();
+    let mut request = request_at(&app);
+    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    let report = check(&request).unwrap();
+    assert_eq!(report.pruned, ["lc-fancy"]);
+}
+
+#[test]
 fn a_class_nested_in_a_dependencys_sass_is_its_own() {
     let app = app("nested", None);
     let base = app.parent().unwrap().join("dep-a/style/_base.scss");

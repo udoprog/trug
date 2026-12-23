@@ -1,7 +1,8 @@
 //! Rust sources read lexically, no further than `[style] prune` and `trug check` need: the
 //! items of a file, and the files its `mod name;` items lead to.
 //!
-//! Every `code` here is what [`crate::check::code`] gives.
+//! Every `code` here is what [`crate::check::code`] gives, or what
+//! [`strip`](crate::check::strip) does, with the test code left in.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -164,6 +165,109 @@ pub(crate) fn attributes(head: &str) -> (Vec<&str>, &str) {
     (out, rest)
 }
 
+/// An attribute of a source.
+#[derive(Debug)]
+pub(crate) struct Attribute<'a> {
+    /// What its brackets hold.
+    pub contents: &'a str,
+    /// `#![..]`.
+    pub inner: bool,
+    /// The index after it.
+    pub end: usize,
+}
+
+/// The first attribute from `from`, and where it starts.
+pub(crate) fn next_attribute(code: &str, from: usize) -> Option<(usize, Attribute<'_>)> {
+    for (i, c) in plain(code.get(from..)?) {
+        if c != '#' {
+            continue;
+        }
+        let at = from.saturating_add(i);
+        let after = code.get(at.saturating_add(1)..)?.trim_start();
+        let inner = after.starts_with('!');
+        let after = after.strip_prefix('!').unwrap_or(after).trim_start();
+        if !after.starts_with('[') {
+            continue;
+        }
+        let open = code.len().saturating_sub(after.len());
+        let end = closing(code, open);
+        let contents = open.saturating_add(1)..end.saturating_sub(1);
+        let attribute = Attribute {
+            contents: code.get(contents).unwrap_or_default().trim(),
+            inner,
+            end,
+        };
+        return Some((at, attribute));
+    }
+    None
+}
+
+/// `text` split at its commas outside brackets and literals.
+pub(crate) fn arguments(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in plain(text) {
+        match c {
+            '(' | '[' | '{' => depth = depth.saturating_add(1),
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.extend(text.get(start..i));
+                start = i.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    out.extend(text.get(start..));
+    out
+}
+
+/// The end of the block, or the file, `at` is in: the index of its `}`.
+pub(crate) fn block_end(code: &str, at: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in plain(code.get(at..).unwrap_or_default()) {
+        match c {
+            '{' => depth = depth.saturating_add(1),
+            '}' if depth == 0 => return at.saturating_add(i),
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// The end of what the attribute before `from` marks: an item or statement, through its `;` or
+/// block, or a field, variant, argument or arm, through its `,` or up to the bracket closing
+/// the group it is in.
+pub(crate) fn item_end(code: &str, from: usize) -> usize {
+    let marked = code.get(from..).unwrap_or_default();
+    let item = attributes(marked).1;
+    let (_, kind, _) = declaration(item);
+    let statement = matches!(kind, "const" | "static" | "type" | "use") || leading(item) == "let";
+    let mut at = code.len().saturating_sub(item.len());
+    while let Some((i, c)) = plain(code.get(at..).unwrap_or_default()).next() {
+        let i = at.saturating_add(i);
+        at = i.saturating_add(c.len_utf8());
+        match c {
+            ')' | ']' | '}' => return i,
+            ';' => return at,
+            ',' if kind.is_empty() && !statement => return at,
+            '(' | '[' => at = closing(code, i),
+            '{' if statement => return statement_end(code, i),
+            '{' => {
+                at = closing(code, i);
+                // An arm's struct pattern.
+                let after = code.get(at..).unwrap_or_default().trim_start();
+                if !kind.is_empty() || !after.starts_with("=>") {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
 /// Whether the item starting with `head` is public, its keyword and its name; an empty keyword
 /// for what is no item.
 fn declaration(head: &str) -> (bool, &str, &str) {
@@ -307,6 +411,50 @@ fn modules(file: &Path, code: &str) -> Vec<Vec<PathBuf>> {
     out
 }
 
+/// Those of `texts` (each file's source) that are test code only: the ones a `mod name;` for
+/// tests names, and the ones they lead to in turn.
+pub(crate) fn test_files(texts: &BTreeMap<PathBuf, String>) -> BTreeSet<PathBuf> {
+    let found = |file: &Path, code: &str| -> BTreeSet<PathBuf> {
+        modules(file, code)
+            .into_iter()
+            .filter_map(|files| files.into_iter().find(|file| texts.contains_key(file)))
+            .collect()
+    };
+    // The files each file leads to, for tests and without them.
+    let mut leads = BTreeMap::new();
+    let mut tests = BTreeSet::new();
+    for (file, text) in texts {
+        let all = found(file, &crate::check::strip(text));
+        let live = found(file, &crate::check::code(text));
+        tests.extend(all.difference(&live).cloned());
+        leads.insert(file, (all, live));
+    }
+    let mut queue: Vec<PathBuf> = tests.iter().cloned().collect();
+    while let Some(file) = queue.pop() {
+        for file in leads.get(&file).into_iter().flat_map(|(all, _)| all) {
+            if tests.insert(file.clone()) {
+                queue.push(file.clone());
+            }
+        }
+    }
+    // One other code leads to as well is not for tests only.
+    loop {
+        let live: Vec<PathBuf> = leads
+            .iter()
+            .filter(|(file, _)| !tests.contains(**file))
+            .flat_map(|(_, (_, live))| live)
+            .filter(|file| tests.contains(*file))
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            return tests;
+        }
+        for file in live {
+            tests.remove(&file);
+        }
+    }
+}
+
 /// Those of `codes` (each file's code) that `root` leads to through `mod name;`, itself
 /// included.
 pub(crate) fn module_tree(root: &Path, codes: &BTreeMap<PathBuf, String>) -> BTreeSet<PathBuf> {
@@ -421,6 +569,47 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_files_of_tests() {
+        let texts: BTreeMap<PathBuf, String> = [
+            (
+                "/c/lib.rs",
+                "mod a; #[cfg(test)] mod tests; #[cfg(all(test, unix))] #[path = \"t.rs\"] mod t;\n\
+                 #[cfg(test)] mod both; #[cfg(not(test))] mod both; mod inner;",
+            ),
+            ("/c/a.rs", "#[cfg(test)]\nmod tests;"),
+            ("/c/a/tests.rs", "mod util;"),
+            ("/c/a/tests/util.rs", ""),
+            (
+                "/c/tests/mod.rs",
+                "mod util; #[path = \"../a.rs\"] mod again;",
+            ),
+            ("/c/tests/util.rs", ""),
+            ("/c/t.rs", ""),
+            ("/c/both.rs", ""),
+            ("/c/inner.rs", "#![cfg(test)]\nmod deep;"),
+            ("/c/inner/deep.rs", ""),
+        ]
+        .iter()
+        .map(|(path, text)| (PathBuf::from(path), (*text).to_owned()))
+        .collect();
+        let found: Vec<String> = test_files(&texts)
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "/c/a/tests/util.rs",
+                "/c/a/tests.rs",
+                "/c/inner/deep.rs",
+                "/c/t.rs",
+                "/c/tests/mod.rs",
+                "/c/tests/util.rs",
+            ]
+        );
+    }
+
+    #[test]
     fn odd_sources_do_not_panic() {
         for source in [
             "",
@@ -454,6 +643,9 @@ mod tests {
                 let _ = impl_header(item.head);
             }
             let _ = modules(Path::new("a.rs"), &code);
+            let _ = next_attribute(&code, 0);
+            let _ = item_end(&code, 0);
+            let _ = block_end(&code, 1);
         }
     }
 }

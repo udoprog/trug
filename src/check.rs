@@ -3,8 +3,8 @@
 //! The page's stylesheets are compiled as a build compiles them (no cargo, no wasm), and the
 //! app's own classes (see [`crate::classes`]) are looked for in its Rust sources. A source
 //! writes a class by its constant's name (`style::SIDE_BAR`) or by the class in a string
-//! literal. Comments, and each item marked `#[cfg(test)]` (a test module, function or `use`),
-//! are not read.
+//! literal. Comments and test code are not read: each item under a `#[cfg(..)]` which requires
+//! `test` (a module, with its file, a function or a `use`).
 //!
 //! The reading is lexical, not a parse: see `code` and `class_position` for its limits.
 
@@ -18,7 +18,9 @@ use crate::build::BuildRequest;
 use crate::class_module::ClassModule;
 use crate::classes::{const_name, matches};
 use crate::config::Style;
-use crate::source::{closing, leading, plain};
+use crate::source::{
+    arguments, block_end, closing, item_end, leading, next_attribute, plain, test_files,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -244,12 +246,11 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     let read = found.clone();
     let mut files = Vec::new();
     let mut module_files = BTreeSet::new();
-    for file in found {
+    for (file, text) in read_live(found)? {
         if skip.as_ref() == Some(&file) {
             continue;
         }
         let module = modules.contains(&file);
-        let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
         let shown = file
             .strip_prefix(canonical(&request.root))
             .map(Path::to_owned)
@@ -293,11 +294,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         for dir in style_package_dirs(metadata, packages) {
             rust_files(&dir, &mut shipped)?;
         }
-        for file in shipped {
-            if read.contains(&file) {
-                continue;
-            }
-            let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
+        shipped.retain(|file| !read.contains(file));
+        for (file, text) in read_live(shipped)? {
             codes.push((file, code(&text)));
         }
     }
@@ -478,6 +476,18 @@ fn rust_files(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The text of each of `files`, but those which are only test code.
+fn read_live(files: BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, String>, Error> {
+    let mut texts = BTreeMap::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
+        texts.insert(file, text);
+    }
+    let tests = test_files(&texts);
+    texts.retain(|file, _| !tests.contains(file));
+    Ok(texts)
 }
 
 /// Checks `classes`, the app's, against `files` (path as shown, and contents) under `style`.
@@ -911,75 +921,74 @@ pub(crate) fn code(source: &str) -> String {
     without_tests(&strip(source))
 }
 
-/// `code` without each `#[cfg(test)]` and the item it marks: up to the item's `;`, or through
-/// its first `{ ... }` block. Its lines stay, empty.
+/// `code` without its test code: each item under a `#[cfg(..)]` which requires `test`, and
+/// what follows a `#![cfg(..)]` which does in its block or file. Its lines stay, empty.
 fn without_tests(code: &str) -> String {
-    const MARK: &str = "#[cfg(test)]";
-    let mut out = String::new();
-    let mut rest = code;
-    while let Some(at) = find_outside_literals(rest, MARK) {
-        out.push_str(rest.get(..at).unwrap_or_default());
-        let item = rest
-            .get(at.saturating_add(MARK.len())..)
-            .unwrap_or_default();
-        let mut depth = 0usize;
-        let mut inside = false;
-        let mut end = item.len();
-        for (i, c) in item.char_indices() {
-            match c {
-                OPEN => inside = true,
-                CLOSE => inside = false,
-                _ if inside => {}
-                ';' if depth == 0 => {
-                    end = i.saturating_add(1);
-                    break;
-                }
-                '{' => depth = depth.saturating_add(1),
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end = i.saturating_add(1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
+    let mut out = String::with_capacity(code.len());
+    let mut copied = 0usize;
+    let mut from = 0usize;
+    while let Some((at, attribute)) = next_attribute(code, from) {
+        from = attribute.end;
+        let predicate = attribute
+            .contents
+            .strip_prefix("cfg")
+            .and_then(|rest| rest.trim_start().strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'));
+        if !predicate.is_some_and(|predicate| requires_test(predicate, 0)) {
+            continue;
         }
-        out.extend(
-            item.get(..end)
-                .unwrap_or_default()
-                .chars()
-                .filter(|&c| c == '\n'),
-        );
-        rest = item.get(end..).unwrap_or_default();
+        let end = if attribute.inner {
+            block_end(code, attribute.end)
+        } else {
+            item_end(code, attribute.end)
+        };
+        out.push_str(code.get(copied..at).unwrap_or_default());
+        let gone = code.get(at..end).unwrap_or_default();
+        out.extend(gone.chars().filter(|&c| c == '\n'));
+        copied = end;
+        from = end;
     }
-    out.push_str(rest);
+    out.push_str(code.get(copied..).unwrap_or_default());
     out
 }
 
-fn find_outside_literals(code: &str, needle: &str) -> Option<usize> {
-    let mut inside = false;
-    for (i, c) in code.char_indices() {
-        match c {
-            OPEN => inside = true,
-            CLOSE => inside = false,
-            _ if !inside && code.get(i..).is_some_and(|rest| rest.starts_with(needle)) => {
-                return Some(i);
-            }
-            _ => {}
-        }
+/// Whether the `cfg` predicate holds only with `test` on.
+fn requires_test(predicate: &str, depth: usize) -> bool {
+    let predicate = predicate.trim();
+    if predicate == "test" {
+        return true;
     }
-    None
+    let name = leading(predicate);
+    let Some(inner) = predicate
+        .get(name.len()..)
+        .and_then(|rest| rest.trim_start().strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    if depth > 16 {
+        return false;
+    }
+    let mut parts = arguments(inner)
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .peekable();
+    let requires = |part: &str| requires_test(part, depth.saturating_add(1));
+    match name {
+        "all" => parts.any(requires),
+        "any" => parts.peek().is_some() && parts.all(requires),
+        _ => false,
+    }
 }
 
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// The source without comments, string literals (raw and byte ones too) kept as
+/// The source without comments, string literals (raw, byte and C ones too) kept as
 /// `\u{1}contents\u{2}`, and character literals dropped. An escape in a string is kept as the
 /// character for `\"`, `\'` and `\\`, else as a space.
-fn strip(source: &str) -> String {
+pub(crate) fn strip(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let mut out = String::with_capacity(source.len());
@@ -1032,13 +1041,13 @@ fn strip(source: &str) -> String {
                 prev = '"';
                 continue;
             }
-            'b' if next == Some('"') && !is_ident(prev) => {
+            'b' | 'c' if next == Some('"') && !is_ident(prev) => {
                 i = string(&chars, i.saturating_add(2), &mut out);
                 prev = '"';
                 continue;
             }
-            'r' | 'b' if !is_ident(prev) => {
-                let r = if c == 'b' { i.saturating_add(1) } else { i };
+            'r' | 'b' | 'c' if !is_ident(prev) => {
+                let r = if c == 'r' { i } else { i.saturating_add(1) };
                 if at(r) == Some('r') {
                     let mut hashes = 0usize;
                     while at(r.saturating_add(1).saturating_add(hashes)) == Some('#') {

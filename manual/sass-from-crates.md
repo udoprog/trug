@@ -195,7 +195,9 @@ crates = ["app-widgets"]   # read this crate's Rust too
 ```
 
 The app's sources are its package's library and binary directories. Comments
-and items under `#[cfg(test)]` do not count. The generated `src/style.rs` does
+and items under `#[cfg(test)]` (or another `cfg` which requires `test`, such
+as `all(test, ..)`) do not count, and neither does the file of a
+`#[cfg(test)] mod tests;`. The generated `src/style.rs` does
 not count either. A string counts as written as a class when it is assigned
 to, or passed as, something named for a class (`class=`, `let class`,
 `classes!(..)`, a parameter `class: &str` of the app's own `fn`), so

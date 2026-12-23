@@ -28,6 +28,53 @@ fn skips_only_the_items_marked_for_tests() {
 }
 
 #[test]
+fn skips_what_only_tests_compile() {
+    let kept = |source: &str| {
+        literals(&code(&format!("{source}\nconst Z: &str = \"after\";")))
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for source in [
+        "#[cfg(all(test, feature = \"x\"))]\nmod tests { const A: &str = \"no\"; }",
+        "#[cfg(all(unix, all(test)))]\nfn f() { \"no\" }",
+        "#[cfg(any(all(test, unix), all(windows, test)))]\nfn f() { \"no\" }",
+        "#[ cfg ( test ) ]\n#[allow(dead_code)]\nmod tests { const A: &str = \"no\"; }",
+        "#[cfg(test)]\nconst X: [&str; 1] = [\"no\"];",
+        "#[cfg(test)]\nconst X: S = S { a: \"no\" };",
+        "#[cfg(test)]\nfn f(x: [u8; 2]) -> [u8; 2] { \"no\" }",
+        "#[cfg(test)]\nfn f<A, B>() where A: X, B: Y { \"no\" }",
+        "mod a { #![cfg(test)]\nfn f() { \"no\" } fn g() { \"no\" } }",
+    ] {
+        assert_eq!(kept(source), ["after"], "{source}");
+    }
+    // A field, an argument and an arm end with their `,` or group.
+    for source in [
+        "struct A { #[cfg(test)] a: [B; 1], b: C } fn f() { \"yes\" }",
+        "fn f(#[cfg(test)] a: B) { \"yes\" }",
+        "match x { #[cfg(test)] A { b } => \"no\", B => \"yes\" }",
+        "#[cfg(any(test, unix))]\nfn f() { \"yes\" }",
+        "#[cfg(not(test))]\nfn f() { \"yes\" }",
+        "#[cfg_attr(test, x)]\nfn f() { \"yes\" }",
+    ] {
+        assert_eq!(kept(source), ["yes", "after"], "{source}");
+    }
+    assert_eq!(
+        literals(&code("#![cfg(test)]\nfn f() { \"no\" } fn g() { \"no\" }")),
+        [""; 0]
+    );
+}
+
+#[test]
+fn reads_c_strings() {
+    let source = "let a = c\"one\"; let b = cr#\"two \" three\"#; let c = cr\"four\"; f(\"five\")";
+    assert_eq!(
+        literals(&code(source)),
+        ["one", "two", "three", "four", "five"]
+    );
+}
+
+#[test]
 fn strips_comments_char_literals_and_raw_strings() {
     let source = "/* a /* nested */ \"no\" */ let q = '\"'; let e = '\\''; \
                   fn f<'a>(x: &'a str) {} // \"no\"\n\
@@ -283,6 +330,11 @@ fn odd_sources_do_not_panic() {
         "fn x(",
         "#[cfg(test)]",
         "#[cfg(test)] {",
+        "#[cfg(test)",
+        "#[cfg(all(test",
+        "#![cfg(test)]}",
+        "#[cfg(test)] é",
+        "cr#\"",
         "/*",
         "x = \"a\"",
         "(\"a\"",

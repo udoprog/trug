@@ -27,7 +27,7 @@ use crate::classes::{matches, selector_list};
 use crate::config::Style;
 use crate::inputs::Inputs;
 use crate::packages::Packages;
-use crate::source::{Item, attributes, impl_header, items, module_tree};
+use crate::source::{Item, attributes, impl_header, items, module_tree, test_files};
 
 /// What pruning dropped from one stylesheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -145,16 +145,13 @@ impl Pruner {
 
         let mut modules = Vec::new();
         for path in &module_files {
-            modules.push((Role::ClassModule, code(path, &mut inputs)?));
+            let code = crate::check::code(&read(path, &mut inputs)?);
+            modules.push((Role::ClassModule, code));
         }
         for (dir, root) in &lib_files {
             let mut files = BTreeSet::new();
             rust_files(dir, &mut files, &mut inputs)?;
-            let mut codes = BTreeMap::new();
-            for file in files {
-                let code = code(&file, &mut inputs)?;
-                codes.insert(file, code);
-            }
+            let codes = codes(files, &mut inputs)?;
             let tree = module_tree(root, &codes);
             for (file, code) in codes {
                 if module_files.contains(&file) {
@@ -179,13 +176,9 @@ impl Pruner {
         for dir in between(metadata, app, &ids) {
             rust_files(&dir, &mut files, &mut inputs)?;
         }
-        let mut app = Vec::new();
-        for file in files {
-            if skip.as_ref() == Some(&file) || module_files.contains(&file) {
-                continue;
-            }
-            app.push(code(&file, &mut inputs)?);
-        }
+        let mut app = codes(files, &mut inputs)?;
+        app.retain(|file, _| skip.as_ref() != Some(file) && !module_files.contains(file));
+        let app: Vec<String> = app.into_values().collect();
         let allowed = style.dynamic.iter().chain(&style.foreign).cloned();
         let mut pruner = Self::read(&libraries, &modules, &app, allowed.collect());
         pruner.inputs = inputs;
@@ -585,13 +578,27 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| crate::inputs::absolute(path))
 }
 
-/// The code of `file`, recorded as read.
-fn code(file: &Path, inputs: &mut Inputs) -> Result<String, String> {
+fn read(file: &Path, inputs: &mut Inputs) -> Result<String, String> {
     inputs.files.insert(file.to_owned());
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(crate::check::code(&text)),
-        Err(e) => Err(format!("{}: {e}", file.display())),
+    std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The code of each of `files`, but those which are only test code.
+fn codes(
+    files: BTreeSet<PathBuf>,
+    inputs: &mut Inputs,
+) -> Result<BTreeMap<PathBuf, String>, String> {
+    let mut texts = BTreeMap::new();
+    for file in files {
+        let text = read(&file, inputs)?;
+        texts.insert(file, text);
     }
+    let tests = test_files(&texts);
+    Ok(texts
+        .into_iter()
+        .filter(|(file, _)| !tests.contains(file))
+        .map(|(file, text)| (file, crate::check::code(&text)))
+        .collect())
 }
 
 /// Adds the `.rs` files at or under `path`, canonical, and records the directories listed. A
