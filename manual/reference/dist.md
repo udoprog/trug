@@ -125,9 +125,13 @@ around the app, so they need not parse `index.html` or guess at file names:
 ## Build caches
 
 - wasm-bindgen's output is cached under `<target>/trug/bindgen/`, keyed by the
-  wasm and the wasm-bindgen version, and so is wasm-opt's. A rebuild whose wasm
-  did not change runs neither.
+  app, the wasm and the wasm-bindgen version, and so is wasm-opt's, keyed by its
+  arguments and the version trug downloads as well. A rebuild whose wasm did not change runs
+  neither. Each app keeps the three outputs it used last.
 - The modules' workspace lives under `<target>/trug/modules/`.
+
+`trug clean` removes both, but for the output of an app which another trug is
+building.
 
 `<target>` is the app's cargo target directory, or `target` beside
 `Trug.toml` without an app. The tools themselves are cached elsewhere; see

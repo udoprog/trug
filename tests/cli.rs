@@ -206,6 +206,26 @@ fn clean_prefers_trug_toml_and_warns_trunk_toml_is_ignored() {
 }
 
 #[test]
+fn clean_removes_kept_wasm_bindgen_output() {
+    let dir = project("bindgen", &[]);
+    let output = "target/trug/bindgen/00000000000000aa/00000000000000bb";
+    std::fs::create_dir_all(dir.join(output)).unwrap();
+    std::fs::write(dir.join("target/trug/bindgen/00000000000000aa/lock"), "").unwrap();
+    std::fs::write(dir.join("target/kept"), "").unwrap();
+    let output = trug()
+        .current_dir(&dir)
+        .args(["--color", "never", "clean"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = format!("{output:?}");
+    assert!(shown.contains("bindgen"), "{shown}");
+    assert!(!dir.join("target/trug/bindgen").exists());
+    assert!(dir.join("target/kept").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn trug_toml_still_rejects_unknown_keys() {
     let dir = project(
         "strict",

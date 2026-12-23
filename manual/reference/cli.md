@@ -146,7 +146,9 @@ count and the classes used once. Findings go to stderr.
 ## trug clean
 
 Removes `dist` (found as `trug build` finds it), the staging directories
-killed builds left beside it, and the modules' workspace (`<target>/trug/modules`).
+killed builds left beside it, the modules' workspace (`<target>/trug/modules`)
+and the kept output of wasm-bindgen and wasm-opt (`<target>/trug/bindgen`), but
+not what a running build uses of it.
 A missing `dist` is not an error. A `dist` trug did not build is removed too,
 but not one that is or contains
 [something the build needs](dist.md#which-directories-can-be-dist). When `dist`
@@ -158,7 +160,7 @@ if trug built what is in it. Nothing else is removed unless asked.
 | `-c`, `--config FILE` | `Trug.toml` | As for `build`. |
 | `-d`, `--dist DIR` | `[build] dist` | As for `build`. |
 | `--cargo` | off | Also run `cargo clean`. |
-| `--manifest-path FILE` | `Cargo.toml` | Requires `--cargo`. The app's `Cargo.toml`, used for `cargo clean` and to locate the target directory holding the modules' workspace. |
+| `--manifest-path FILE` | `Cargo.toml` | Requires `--cargo`. The app's `Cargo.toml`, used for `cargo clean` and to locate the target directory holding `trug/modules` and `trug/bindgen`. |
 | `--tools` | off | Also remove trug's cache: downloaded tools and the module caches. See [Build tools and the cache](tools.md). |
 
 ## trug css

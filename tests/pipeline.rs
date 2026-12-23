@@ -672,6 +672,49 @@ fn a_cargo_configuration_which_appears_reruns_cargo() {
 
 #[test]
 #[ignore]
+fn old_wasm_bindgen_output_is_removed() {
+    use sha2::{Digest, Sha256};
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut builder) = full_app("pipeline-old-output", Some(""));
+    let manifest = builder.request.root.join("Cargo.toml");
+    let hash = Sha256::digest(
+        manifest
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    let app: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let app = trug::bindgen::dir(&work_dir().join("target")).join(app);
+    let _ = std::fs::remove_dir_all(&app);
+    let lib = builder.request.root.join("src/lib.rs");
+    let source = std::fs::read_to_string(&lib).unwrap();
+    for n in 0..5 {
+        std::fs::write(
+            &lib,
+            source.replace("wasm ran 42", &format!("wasm ran {n}")),
+        )
+        .unwrap();
+        let built = builder.build();
+        assert!(built.ran.contains(&StepId::Bindgen), "{:?}", built.ran);
+    }
+    let kept = std::fs::read_dir(&app).unwrap();
+    let kept = kept.filter(|entry| entry.as_ref().unwrap().path().is_dir());
+    assert_eq!(kept.count(), 3);
+    // What the last build used is among them.
+    let again = builder.build();
+    assert!(
+        again.reused.contains(&StepId::Bindgen),
+        "{:?}",
+        again.reused
+    );
+    builder.assert_fresh();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&app);
+}
+
+#[test]
+#[ignore]
 fn hooks_always_run_and_so_does_cargo() {
     let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
     let (root, mut builder) = full_app("pipeline-hooks", None);

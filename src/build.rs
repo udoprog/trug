@@ -15,6 +15,7 @@ use cargo_metadata::diagnostic::{Diagnostic, DiagnosticLevel};
 use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
+use crate::bindgen::Cache;
 use crate::config::{Config, Hook, Paths, Stage};
 use crate::dist::{Place, Staging};
 use crate::hooks::Declared;
@@ -973,6 +974,8 @@ impl Pipeline {
         }
 
         let mut cargo_built = None;
+        // Held until dist has what is used of it.
+        let mut cache = None;
         if let Some((metadata, metadata_hash)) = &metadata {
             // A hook that does not declare what it reads may write anywhere, so cargo's own
             // fingerprints are the check. A declared hook's outputs that the crate reads are
@@ -1022,6 +1025,9 @@ impl Pipeline {
                     })?
                 }
             };
+            let target = metadata.target_directory.as_std_path();
+            let outputs = Cache::open(target, &app_key(metadata, &query))
+                .map_err(|e| Error::Io(crate::bindgen::dir(target), e))?;
             let key = Key::new("bindgen")
                 .bytes(&wasm.1)
                 .bytes(metadata_hash)
@@ -1038,7 +1044,8 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let built = run_bindgen(metadata, &wasm.0.wasm, reporter, stop)?;
+                                let built =
+                                    run_bindgen(metadata, &wasm.0.wasm, &outputs, reporter, stop)?;
                                 seen.guards.push(built.dir.join(&built.wasm));
                                 seen.guards
                                     .push(built.dir.join(format!("{}.js", built.name)));
@@ -1070,11 +1077,7 @@ impl Pipeline {
                             let before =
                                 std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
                             let ran = timer.step("wasm-opt", false, || {
-                                built.optimize(
-                                    || crate::tools::wasm_opt(reporter, stop),
-                                    reporter,
-                                    stop,
-                                )
+                                built.optimize(|from, to| run_wasm_opt(from, to, reporter, stop))
                             })?;
                             let unoptimized = matches!(ran, WasmOpt::Ran | WasmOpt::Cached)
                                 .then(|| before.ok())
@@ -1103,6 +1106,7 @@ impl Pipeline {
             timer.report.wasm_unoptimized = optimized.unoptimized;
             steps.push((StepId::WasmOpt, optimized.outputs));
             cargo_built = Some(wasm.0);
+            cache = Some((outputs, built.0.dir));
         } else {
             records.cargo = Slot::default();
             records.bindgen = Slot::default();
@@ -1174,6 +1178,11 @@ impl Pipeline {
         timer.step("swap", false, || {
             staging.swap().map_err(|e| Error::Io(paths.dist.clone(), e))
         })?;
+        if let Some((cache, current)) = cache
+            && timer.report.ran.contains(&StepId::Bindgen)
+        {
+            cache.prune(&current);
+        }
         report.files = files;
         report.metadata = metadata.map(|(metadata, _)| metadata);
         Ok(report)
@@ -2252,6 +2261,17 @@ fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
 /// workspace, `CARGO_TARGET_DIR`) each get their own; the path stays the same between one
 /// app's builds, so cargo's `rerun-if-env-changed` does not fire.
 fn include_dir(metadata: &Metadata, query: &Query) -> PathBuf {
+    metadata
+        .target_directory
+        .as_std_path()
+        .join("trug")
+        .join("include")
+        .join(app_key(metadata, query))
+}
+
+/// A name for the app's own directories under the cargo target directory: a hash of its
+/// manifest path.
+fn app_key(metadata: &Metadata, query: &Query) -> String {
     let app = query
         .manifest_path
         .as_ref()
@@ -2259,12 +2279,7 @@ fn include_dir(metadata: &Metadata, query: &Query) -> PathBuf {
         .unwrap_or_else(|| metadata.workspace_root.as_std_path().to_owned());
     let digest = Sha256::digest(app.as_os_str().as_encoded_bytes());
     let short: Vec<u8> = digest.iter().take(8).copied().collect();
-    metadata
-        .target_directory
-        .as_std_path()
-        .join("trug")
-        .join("include")
-        .join(hex(&short))
+    hex(&short)
 }
 
 /// The environment variable that names the include dir to the app's build scripts.
@@ -2820,8 +2835,9 @@ struct Bindgen {
     wasm: String,
 }
 
-/// Features current wasm-bindgen output uses, which wasm-opt rejects unless enabled.
-const WASM_OPT_FEATURES: &[&str] = &[
+/// With the features current wasm-bindgen output uses, which wasm-opt rejects unless enabled.
+const WASM_OPT_ARGS: &[&str] = &[
+    "-Oz",
     "--enable-bulk-memory",
     "--enable-nontrapping-float-to-int",
     "--enable-reference-types",
@@ -2836,38 +2852,30 @@ impl Bindgen {
         Bindgen { dir, name, wasm }
     }
 
-    /// Runs `wasm-opt -Oz` from `find` into a file cached beside the bindgen output; stages the
-    /// unoptimized wasm when `find` has none.
+    /// Has `run`, which is [`run_wasm_opt`], optimize the wasm into a file cached beside it,
+    /// unless it is there; stages the unoptimized wasm when there is no wasm-opt.
     fn optimize(
         &mut self,
-        find: impl FnOnce() -> Option<PathBuf>,
-        reporter: &Reporter,
-        stop: &Stop,
+        run: impl FnOnce(&Path, &Path) -> Result<bool, Error>,
     ) -> Result<WasmOpt, Error> {
-        let optimized = format!("{}_bg.opt.wasm", self.name);
+        let how = Key::new("wasm-opt")
+            .str(crate::tools::BINARYEN_VERSION)
+            .debug(&WASM_OPT_ARGS)
+            .finish();
+        let how = hex(how.get(..4).unwrap_or(&how));
+        let optimized = format!("{}_bg.opt-{how}.wasm", self.name);
         let out = self.dir.join(&optimized);
         let ran = if out.exists() {
             WasmOpt::Cached
         } else {
-            let Some(wasm_opt) = find() else {
-                return Ok(WasmOpt::Missing);
-            };
             let tmp = out.with_extension(format!("tmp{}", std::process::id()));
-            let mut command = Command::new(&wasm_opt);
-            command
-                .arg("-Oz")
-                .args(WASM_OPT_FEATURES)
-                .arg(self.dir.join(&self.wasm))
-                .arg("-o")
-                .arg(&tmp);
-            let line = command_line(&command);
-            reporter.emit(&Event::Command(&line));
-            let status = stop
-                .status(command.stdin(Stdio::null()))
-                .map_err(|e| Error::Bindgen(format!("`{line}`: {e}")))?;
-            if !status.success() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Error::Bindgen(format!("`{line}` failed: {status}")));
+            match run(&self.dir.join(&self.wasm), &tmp) {
+                Ok(true) => {}
+                Ok(false) => return Ok(WasmOpt::Missing),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error);
+                }
             }
             std::fs::rename(&tmp, &out).map_err(|e| Error::Io(out.clone(), e))?;
             WasmOpt::Ran
@@ -2897,9 +2905,28 @@ impl Bindgen {
     }
 }
 
+/// Optimizes the wasm `from` into `to`; false when no wasm-opt can be had.
+fn run_wasm_opt(from: &Path, to: &Path, reporter: &Reporter, stop: &Stop) -> Result<bool, Error> {
+    let Some(wasm_opt) = crate::tools::wasm_opt(reporter, stop) else {
+        return Ok(false);
+    };
+    let mut command = Command::new(wasm_opt);
+    command.args(WASM_OPT_ARGS).arg(from).arg("-o").arg(to);
+    let line = command_line(&command);
+    reporter.emit(&Event::Command(&line));
+    let status = stop
+        .status(command.stdin(Stdio::null()))
+        .map_err(|e| Error::Bindgen(format!("`{line}`: {e}")))?;
+    if !status.success() {
+        return Err(Error::Bindgen(format!("`{line}` failed: {status}")));
+    }
+    Ok(true)
+}
+
 fn run_bindgen(
     metadata: &Metadata,
     wasm: &Path,
+    cache: &Cache,
     reporter: &Reporter,
     stop: &Stop,
 ) -> Result<Bindgen, Error> {
@@ -2918,16 +2945,13 @@ fn run_bindgen(
         .chain_update(&bytes)
         .chain_update(&version)
         .finalize());
-    let dir = metadata
-        .target_directory
-        .as_std_path()
-        .join("trug/bindgen")
-        .join(key.get(..16).unwrap_or(&key));
+    let dir = cache.output(key.get(..16).unwrap_or(&key));
     if dir.join(format!("{name}.js")).exists() && dir.join(format!("{name}_bg.wasm")).exists() {
+        Cache::used(&dir);
         return Ok(Bindgen::new(dir, name));
     }
     let binary = crate::tools::wasm_bindgen(&version, reporter, stop).map_err(Error::Bindgen)?;
-    let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+    let tmp = crate::bindgen::temporary(&dir);
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| Error::Io(tmp.clone(), e))?;
     let mut command = Command::new(&binary);
@@ -2953,6 +2977,7 @@ fn run_bindgen(
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir).map_err(|e| Error::Io(dir.clone(), e))?;
+    Cache::used(&dir);
     Ok(Bindgen::new(dir, name))
 }
 
@@ -3282,33 +3307,34 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("app_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let mut bindgen = Bindgen::new(tmp.clone(), "app".into());
-        let silent = Reporter::default();
         assert_eq!(
-            bindgen
-                .optimize(|| None, &silent, &Stop::default())
-                .unwrap(),
+            bindgen.optimize(|_, _| Ok(false)).unwrap(),
             WasmOpt::Missing
         );
         assert_eq!(bindgen.wasm, "app_bg.wasm");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let tool = tmp.join("wasm-opt");
-            std::fs::write(
-                &tool,
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in -o) out=$2; shift;; -*) ;; *) in=$1;; esac; shift; done\ncp \"$in\" \"$out\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(
-                bindgen
-                    .optimize(|| Some(tool), &silent, &Stop::default())
-                    .unwrap(),
-                WasmOpt::Ran
-            );
-            assert_eq!(bindgen.wasm, "app_bg.opt.wasm");
-            assert!(tmp.join("app_bg.opt.wasm").exists());
-        }
+        let failed = bindgen.optimize(|_, to| {
+            std::fs::write(to, "half").unwrap();
+            Err(Error::Bindgen("failed".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+
+        let unoptimized = bindgen.clone();
+        let copy = |from: &Path, to: &Path| {
+            std::fs::copy(from, to).unwrap();
+            Ok(true)
+        };
+        assert_eq!(bindgen.optimize(copy).unwrap(), WasmOpt::Ran);
+        // Named for how it was made: another wasm-opt's is not taken for it.
+        let name = bindgen.wasm.strip_prefix("app_bg.opt-").unwrap();
+        assert_eq!(name.strip_suffix(".wasm").unwrap().len(), 8);
+        assert!(tmp.join(&bindgen.wasm).exists());
+        let mut again = unoptimized;
+        assert_eq!(
+            again.optimize(|_, _| panic!("it is there")).unwrap(),
+            WasmOpt::Cached
+        );
+        assert_eq!(again.wasm, bindgen.wasm);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

@@ -134,8 +134,8 @@ enum Command {
         #[command(flatten)]
         cargo: CargoArgs,
     },
-    /// Remove dist, trug's leftover staging directories and the modules' hidden workspace; optionally
-    /// also cargo's target and trug's tool cache.
+    /// Remove dist, trug's leftover staging directories, the modules' hidden workspace and the kept
+    /// wasm-bindgen output; optionally also cargo's target and trug's tool cache.
     Clean {
         /// The Trug.toml to find dist with, as for `build`.
         #[arg(short, long)]
@@ -397,10 +397,15 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 manifest_path: manifest_path.clone(),
                 ..Query::default()
             };
-            let modules =
-                trug::modules::Workspace::new(&root, &trug::modules::target_dir(&root, &query));
+            let target = trug::modules::target_dir(&root, &query);
+            let modules = trug::modules::Workspace::new(&root, &target);
             if trug::dist::remove(&modules.dir)? {
                 removed.push(shown_path(&root, &modules.dir));
+            }
+            let bindgen = trug::bindgen::dir(&target);
+            let cleaned = trug::bindgen::clean(&target);
+            if cleaned.map_err(|e| format!("{}: {e}", bindgen.display()))? {
+                removed.push(shown_path(&root, &bindgen));
             }
             if cargo {
                 scope.step("cargo clean").run(|scope| {

@@ -162,6 +162,7 @@
 #![doc(html_logo_url = "https://udoprog.github.io/trug/icon.svg")]
 #![doc(html_favicon_url = "https://udoprog.github.io/trug/icon.svg")]
 
+pub mod bindgen;
 pub mod build;
 pub mod check;
 pub mod class_module;

@@ -140,7 +140,7 @@ Then publish `dist`.
 ## Cleaning up
 
 ```sh
-trug clean            # dist, leftover staging directories, the modules' workspace
+trug clean            # dist, leftover staging directories, what trug keeps in target
 trug clean --cargo    # also cargo clean
 trug clean --tools    # also trug's cache of downloaded tools
 ```
