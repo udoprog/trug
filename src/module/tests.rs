@@ -410,6 +410,26 @@ fn forbidden_paths_stay_unreadable() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_never_readable_directory_is_not_listed() {
+    let base = temp("forbid-link");
+    let root = base.join("root");
+    file(&root, "a.txt", "a");
+    file(&base, "build/x.txt", "x");
+    file(&base, "other/y.txt", "y");
+    std::os::unix::fs::symlink(base.join("build"), root.join("target")).unwrap();
+    std::os::unix::fs::symlink(base.join("other"), root.join("other")).unwrap();
+    let mut sandbox = sandbox(&root, &["**"], &[]);
+    sandbox.forbid(&root.join("target"));
+    let out = run(sandbox, Wat::default().call("list", "")).unwrap();
+    // A link which only leads outside the root is still listed.
+    assert_eq!(
+        out.logs[0].1,
+        r#"[{"name":"a.txt","kind":"file"},{"name":"other","kind":"dir"}]"#
+    );
+}
+
 #[test]
 fn lists_and_stats_what_grants_lead_to() {
     let root = temp("list");

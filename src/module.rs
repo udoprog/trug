@@ -1405,7 +1405,11 @@ fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, Refused> {
             format!("{rel}/{name}")
         };
         let full = path.join(&name);
-        if sandbox.forbidden(&full) {
+        // Compared where a link leads, as opening it would be.
+        let linked = entry.file_type().is_ok_and(|t| t.is_symlink());
+        if sandbox.forbidden(&full)
+            || linked && full.canonicalize().is_ok_and(|to| sandbox.forbidden(&to))
+        {
             continue;
         }
         let kind = std::fs::metadata(&full)
