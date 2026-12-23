@@ -224,6 +224,22 @@ fn a_dependency_shipping_styles_defines_properties_in_its_rust() {
 }
 
 #[test]
+fn a_class_nested_in_a_dependencys_sass_is_its_own() {
+    let app = app("nested", None);
+    let base = app.parent().unwrap().join("dep-a/style/_base.scss");
+    let mut sass = std::fs::read_to_string(&base).unwrap();
+    sass.push_str(".a-card { &-header { color: red; } }\n");
+    std::fs::write(&base, sass).unwrap();
+    let report = check(&request(&app)).unwrap();
+    assert!(
+        report.without_prefix.is_empty(),
+        "{:?}",
+        report.without_prefix
+    );
+    assert!(!report.uses.contains_key("a-card-header"));
+}
+
+#[test]
 fn a_stylesheet_over_budget_is_a_finding() {
     let app = app("budget", None);
     let mut request = request(&app);
@@ -434,6 +450,22 @@ fn prune_checks_the_pruned_css() {
     let report = check(&loaded(&app)).unwrap();
     assert!(report.pruned.is_empty(), "{:?}", report.pruned);
     assert!(report.is_clean(), "{:?}", report.findings());
+}
+
+#[test]
+fn prune_keeps_a_class_the_apps_sass_nests() {
+    let (_, app) = with_lib("prune-nested", "prune-app");
+    std::fs::write(
+        app.join("style/app.scss"),
+        "@use \"pkg:lib-classes\" as lc;\n\n.app-main { color: black; }\n\
+         .lc { &-fancy { color: red; } }\n",
+    )
+    .unwrap();
+    let mut request = request_at(&app);
+    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    let report = check(&request).unwrap();
+    // Nothing the app reaches writes `.lc-built` either, and its Sass no longer spells it out.
+    assert_eq!(report.pruned, ["lc-built"]);
 }
 
 #[test]

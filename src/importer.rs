@@ -85,15 +85,15 @@ impl PackageImporter {
 
     /// The library classes of the stylesheets loaded so far from a package's style directory,
     /// the app's own package excepted: a package's class module when it declares one (see
-    /// [`crate::class_module`]), else the classes its loaded stylesheets spell out as `.name`
-    /// (see [`crate::classes::sass_classes`]).
+    /// [`crate::class_module`]), else the classes its loaded stylesheets spell out (see
+    /// [`crate::classes::sass_classes`]).
     pub fn library_classes(&self) -> BTreeSet<String> {
         self.library_classes.borrow().clone()
     }
 
-    /// The classes the stylesheets loaded so far that are no library's spell out as `.name`
-    /// (see [`crate::classes::sass_classes`]); the entry file, which the compiler reads
-    /// itself, is not among them.
+    /// The classes the stylesheets loaded so far that are no library's spell out (see
+    /// [`crate::classes::sass_classes`]); the entry file, which the compiler reads itself, is
+    /// not among them.
     pub fn app_classes(&self) -> BTreeSet<String> {
         self.app_classes.borrow().clone()
     }

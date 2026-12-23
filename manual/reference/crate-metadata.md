@@ -111,7 +111,8 @@ Classes of other crates' stylesheets it loads are theirs, not checked here.
 **In an app,** the class module is the set of the crate's classes: they are
 never the app's own (for [`[style] classes`](trug-toml.md#style) and `trug
 check`), even ones its Sass builds by interpolation. A crate without a class
-module counts the classes its stylesheets spell out as `.name` instead.
+module counts the classes its stylesheets spell out, as `.name` or by
+nesting (`&-suffix`), instead.
 `trug check` reports **omitted** when an app source writes a crate's constant
 (`lib::class::NAME`, also through `use lib::class;` or `use lib::class::{..}`)
 or its class in a string, and that class is not in the build's CSS and not

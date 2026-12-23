@@ -194,11 +194,13 @@ pub const SIDE_BAR: &str = "app-side-bar";
 ```
 
 - **The app's own classes only.** A class that a crate's stylesheet the build
-  loads (through `pkg:`) writes out as `.name` is that crate's, even when the
-  app's Sass also styles it (`.app-bar .lib-button`) or the crate's feature
-  gate leaves the file out. Its constant belongs in the crate. A class the
-  crate builds by interpolation (`.#{$p}-button`) is not recognized as the
-  crate's; leave it out with `foreign`.
+  loads (through `pkg:`) writes out, as `.name` or by nesting (`.lib-card {
+  &-header { .. } }`), is that crate's, even when the app's Sass also styles
+  it (`.app-bar .lib-button`) or the crate's feature gate leaves the file out.
+  Its constant belongs in the crate. A class the crate builds by
+  interpolation (`.#{$p}-button`), or as `&-suffix` in a mixin or in the
+  indented syntax (`.sass`), is not recognized as the crate's; leave it out
+  with `foreign`.
 - **Names.** `kebab-case` becomes `SCREAMING_SNAKE_CASE`, sorted by name. A
   class that gives no Rust identifier (such as `.sm\:p-4`), or two classes
   with the same name (`.a-b` and `.a_b`), fail the build, naming the class.
@@ -246,7 +248,10 @@ stylesheet styles every component, of which an app renders a few.
   `-` that starts the class counts, for `format!("lib-tone-{tone}")`, unless
   it is just the crate's common prefix); when no module writes it at all;
   when it matches `dynamic` or `foreign`; or when the app's own Sass spells
-  it out as `.name`, so the app's own rules are never pruned.
+  it out as `.name` or by nesting (`&-suffix`), so the app's own rules are
+  never pruned. A class the app's Sass builds by interpolation, or as
+  `&-suffix` in a mixin or in the indented syntax, is not seen as spelled
+  out.
 - **Dropped.** A selector naming only dropped classes, at least one outside
   parentheses (`:not(.x)` alone is kept), leaves its rule's list; a rule left
   without selectors goes, and so does a group at-rule (`@media`, `@supports`,

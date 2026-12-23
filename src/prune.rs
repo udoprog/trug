@@ -23,7 +23,7 @@ use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
 use crate::check::{CLOSE, OPEN};
 use crate::class_module::ClassModule;
-use crate::classes::matches;
+use crate::classes::{matches, selector_list};
 use crate::config::Style;
 use crate::inputs::Inputs;
 use crate::packages::Packages;
@@ -743,7 +743,7 @@ fn block(
             out.push_str(part(s, close, end));
             continue;
         }
-        let selectors = split(prelude.trim_end());
+        let selectors = selector_list(prelude.trim_end());
         let kept: Vec<&str> = selectors
             .iter()
             .map(|selector| selector.trim())
@@ -816,33 +816,6 @@ fn dead(selector: &str, unused: &BTreeSet<String>) -> bool {
     }
     let required = crate::classes::selector_class_set(&outside);
     !required.is_empty() && all.iter().all(|class| unused.contains(class))
-}
-
-/// `prelude` split at its top-level commas.
-fn split(prelude: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    let mut start = 0usize;
-    for (i, c) in prelude.char_indices() {
-        match (quote, c) {
-            _ if std::mem::take(&mut escaped) => {}
-            (_, '\\') => escaped = true,
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(' | '[') => depth = depth.saturating_add(1),
-            (None, ')' | ']') => depth = depth.saturating_sub(1),
-            (None, ',') if depth == 0 => {
-                parts.push(part(prelude, start, i));
-                start = i.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-    parts.push(part(prelude, start, prelude.len()));
-    parts
 }
 
 /// The first `{`, `;` or `}` from `from` outside strings, comments and parentheses.

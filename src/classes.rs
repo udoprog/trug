@@ -2,8 +2,8 @@
 //! trug compiles and committed with the app.
 //!
 //! A class is the app's when the compiled CSS names it in a selector and no package's
-//! stylesheet the importer loaded spells it as `.name` (see [`sass_classes`]); the packages'
-//! classes stay with their constants in the packages.
+//! stylesheet the importer loaded spells it as `.name` or by `&-suffix` (see
+//! [`sass_classes`]); the packages' classes stay with their constants in the packages.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -233,35 +233,209 @@ pub fn css_classes(css: &str) -> BTreeSet<String> {
     classes
 }
 
-/// Adds the classes `text`, a Sass or CSS source, spells out as `.name` where the `.` does
-/// not follow an identifier (`math.div` and `1.5` are no classes). Comments and strings are
-/// skipped; a class built by interpolation (`.#{$p}-x`) is not seen.
+/// Adds the classes `text`, a Sass or CSS source, spells out: as `.name` where the `.` does
+/// not follow an identifier (`math.div` and `1.5` are no classes), or as `&-suffix` in a rule
+/// whose selector ends in a class. Comments and strings are skipped; a class built by
+/// interpolation (`.#{$p}-x`) is not seen, nor a `&-suffix` in a mixin or in the indented
+/// syntax.
 pub fn sass_classes(text: &str, classes: &mut BTreeSet<String>) {
-    let mut plain = String::with_capacity(text.len());
+    let plain = plain_sass(text);
+    selector_classes(&plain, true, classes);
+    suffixed_classes(&plain, classes);
+}
+
+/// What an interpolation is in [`plain_sass`].
+const UNKNOWN: char = '\u{1}';
+
+/// `text`, Sass, with each comment and string turned to a space and each interpolation to
+/// [`UNKNOWN`], but `#{&}`, which is `&`.
+fn plain_sass(text: &str) -> String {
+    /// What the character read sits in.
+    enum Inside {
+        String(char),
+        /// With what it has held so far.
+        Interpolation(String),
+    }
+
+    fn push(stack: &mut [Inside], out: &mut String, c: char) {
+        match stack.last_mut() {
+            Some(Inside::Interpolation(inner)) => inner.push(c),
+            Some(Inside::String(_)) => {}
+            None => out.push(c),
+        }
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut stack: Vec<Inside> = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        if c == '#' && next == Some('{') {
+            chars.next();
+            stack.push(Inside::Interpolation(String::new()));
+            continue;
+        }
+        if let Some(Inside::String(quote)) = stack.last() {
+            if c == '\\' {
+                chars.next();
+            } else if c == *quote || c == '\n' {
+                stack.pop();
+            }
+            continue;
+        }
         match c {
-            '/' if chars.peek() == Some(&'*') => {
+            '/' if next == Some('*') => {
                 chars.next();
                 skip_block_comment(&mut chars);
-                plain.push(' ');
+                push(&mut stack, &mut out, ' ');
             }
-            '/' if chars.peek() == Some(&'/') => {
+            '/' if next == Some('/') => {
                 for c in chars.by_ref() {
                     if c == '\n' {
                         break;
                     }
                 }
-                plain.push('\n');
+                push(&mut stack, &mut out, '\n');
             }
             '"' | '\'' => {
-                skip_string(&mut chars, c);
-                plain.push(' ');
+                push(&mut stack, &mut out, ' ');
+                stack.push(Inside::String(c));
             }
-            c => plain.push(c),
+            '}' if !stack.is_empty() => {
+                if let Some(Inside::Interpolation(inner)) = stack.pop() {
+                    let parent = inner.trim() == "&";
+                    push(&mut stack, &mut out, if parent { '&' } else { UNKNOWN });
+                }
+            }
+            '\\' => {
+                push(&mut stack, &mut out, c);
+                if let Some(escaped) = chars.next() {
+                    push(&mut stack, &mut out, escaped);
+                }
+            }
+            c => push(&mut stack, &mut out, c),
         }
     }
-    selector_classes(&plain, true, classes);
+    out
+}
+
+/// Adds the class of each `&-suffix` in the selectors of `plain`, as [`plain_sass`] gives it:
+/// the suffix after each class a selector of the rule around it ends in.
+fn suffixed_classes(plain: &str, classes: &mut BTreeSet<String>) {
+    // For each open block, the classes `&` ends in there.
+    let mut open: Vec<BTreeSet<String>> = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut chars = plain.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+                continue;
+            }
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            '{' => {
+                let prelude = plain.get(start..i).unwrap_or_default().trim();
+                let parents = open.last().cloned().unwrap_or_default();
+                let ends = match nested_selectors(prelude) {
+                    Some(selectors) => resolve(selectors, &parents, classes),
+                    None => parents,
+                };
+                open.push(ends);
+            }
+            '}' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        if matches!(c, '{' | '}') || (c == ';' && depth == 0) {
+            depth = 0;
+            start = i.saturating_add(1);
+        }
+    }
+}
+
+/// The selectors of the rule `prelude` starts, none for a mixin; `None` for an at-rule whose
+/// `&` is the one around it.
+fn nested_selectors(prelude: &str) -> Option<&str> {
+    if !prelude.starts_with('@') {
+        return Some(prelude);
+    }
+    if prelude.starts_with("@mixin") {
+        return Some("");
+    }
+    let selectors = prelude.strip_prefix("@at-root")?.trim_start();
+    // `@at-root (without: media)` takes a query, not a selector.
+    (!selectors.is_empty() && !selectors.starts_with('(')).then_some(selectors)
+}
+
+/// Adds the class of each `&suffix` in `selectors` for `parents`, the classes `&` ends in, and
+/// returns the classes `selectors` themselves end in.
+fn resolve(
+    selectors: &str,
+    parents: &BTreeSet<String>,
+    classes: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut ends = BTreeSet::new();
+    for selector in selector_list(selectors) {
+        let mut end = BTreeSet::new();
+        let mut chars = selector.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            end.clear();
+            match c {
+                '&' => {
+                    let suffix = read_name(&mut chars);
+                    if chars.peek() == Some(&UNKNOWN) {
+                        continue;
+                    }
+                    end.extend(parents.iter().map(|parent| format!("{parent}{suffix}")));
+                    if !suffix.is_empty() {
+                        classes.extend(end.iter().cloned());
+                    }
+                }
+                '.' => {
+                    let name = read_name(&mut chars);
+                    if !name.is_empty() && chars.peek() != Some(&UNKNOWN) {
+                        end.insert(name);
+                    }
+                }
+                '\\' => {
+                    chars.next();
+                }
+                _ => {}
+            }
+        }
+        ends.extend(end);
+    }
+    ends
+}
+
+/// `prelude` split at its top-level commas.
+pub(crate) fn selector_list(prelude: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, c) in prelude.char_indices() {
+        match (quote, c) {
+            _ if std::mem::take(&mut escaped) => {}
+            (_, '\\') => escaped = true,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth = depth.saturating_add(1),
+            (None, ')' | ']') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                parts.extend(prelude.get(start..i));
+                start = i.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    parts.extend(prelude.get(start..));
+    parts
 }
 
 fn skip_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -302,8 +476,28 @@ pub(crate) fn selector_class_set(selector: &str) -> BTreeSet<String> {
     classes
 }
 
-/// Adds each `.name` in `text`. With `after_space`, a `.` right after a name or `$` is not a
-/// class: a module member (`map.get`) or a number.
+/// The name `chars` go on with, its escapes as written.
+fn read_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut name = String::new();
+    while let Some(&next) = chars.peek() {
+        if next == '\\' {
+            chars.next();
+            name.push(next);
+            if let Some(escaped) = chars.next() {
+                name.push(escaped);
+            }
+        } else if is_name_char(next) {
+            chars.next();
+            name.push(next);
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+/// Adds each `.name` in `text`. With `after_space`, a `.` right after a name (but a class's:
+/// `.a.b`) or `$` is not a class: a module member (`map.get`) or a number.
 fn selector_classes(text: &str, after_space: bool, classes: &mut BTreeSet<String>) {
     let mut chars = text.chars().peekable();
     let mut last = ' ';
@@ -312,33 +506,23 @@ fn selector_classes(text: &str, after_space: bool, classes: &mut BTreeSet<String
             && chars.peek().copied().is_some_and(is_name_start)
             && !(after_space && (is_name_char(last) || last == '$' || last == '.'))
         {
-            let mut name = String::new();
-            while let Some(&next) = chars.peek() {
-                if next == '\\' {
-                    chars.next();
-                    name.push(next);
-                    if let Some(escaped) = chars.next() {
-                        name.push(escaped);
-                    }
-                } else if is_name_char(next) {
-                    chars.next();
-                    name.push(next);
-                } else {
-                    break;
-                }
-            }
+            let name = read_name(&mut chars);
             // `.-5` and the like are numbers, not classes.
             let digit = name
                 .strip_prefix('-')
                 .and_then(|rest| rest.chars().next())
                 .is_some_and(|c| c.is_ascii_digit());
-            last = name.chars().last().unwrap_or(' ');
-            if !digit && name != "-" {
+            last = ' ';
+            // One going on with an interpolation is no whole name.
+            if !digit && name != "-" && chars.peek() != Some(&UNKNOWN) {
                 classes.insert(name);
             }
             continue;
         }
         last = c;
+        if c == '\\' {
+            chars.next();
+        }
     }
 }
 
@@ -457,5 +641,88 @@ $m: map.get($x, "a.b");
             &mut found,
         );
         assert_eq!(found, set(&["active", "lib-x", "lib-y", "lib-z", "off"]));
+    }
+
+    fn sass(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        sass_classes(text, &mut found);
+        found
+    }
+
+    #[test]
+    fn suffixes_continue_the_class_around_them() {
+        assert_eq!(
+            sass(".lib-card { a: b; &-header { &_x { c: d } } &:hover &-body { c: d } }"),
+            set(&[
+                "lib-card",
+                "lib-card-body",
+                "lib-card-header",
+                "lib-card-header_x"
+            ])
+        );
+        // Through lists, compounds and at-rules.
+        assert_eq!(
+            sass(
+                ".x .a, .b.c:not(.d, .e), .f { @media (a: b) { @include m { &-1, & + &-2 { x: y } } } }"
+            ),
+            set(&[
+                "a", "b", "c", "d", "e", "f", "x", "a-1", "a-2", "f-1", "f-2"
+            ])
+        );
+        // `&` alone and `#{&}` are the selector around them.
+        assert_eq!(
+            sass(".a { .t & { &-1 { x: y } } @at-root #{&}-2 { x: y } @at-root { &-3 { x: y } } }"),
+            set(&["a", "t", "a-1", "a-2", "a-3"])
+        );
+        // A string's interpolation ends neither the string nor the block.
+        assert_eq!(
+            sass(".a { b: \"#{map.get($m, \"k\")}}\"; c: url(a;b); &-1 { x: y } }"),
+            set(&["a", "a-1"])
+        );
+    }
+
+    #[test]
+    fn suffixes_without_a_known_class_are_no_classes() {
+        for text in [
+            "&-x { a: b }",
+            "#id { &-x { a: b } }",
+            "a:hover { &-x { a: b } }",
+            "%p { &-x { a: b } }",
+            "@mixin m { &-x { a: b } }",
+            "\\.a { &-x { a: b } }",
+            ".#{$p}-a { &-x { a: b } }",
+        ] {
+            assert_eq!(sass(text), set(&[]), "{text}");
+        }
+        assert_eq!(sass(".a { &-#{$x} { &-y { a: b } } }"), set(&["a"]));
+        assert_eq!(sass(".a-#{$x} { &-y { a: b } }"), set(&[]));
+    }
+
+    #[test]
+    fn odd_sass_does_not_panic() {
+        for text in [
+            "",
+            "{",
+            "}",
+            "&",
+            "&-",
+            ".",
+            ".\\",
+            "&\\",
+            "#{",
+            "#{\"",
+            "\"#{",
+            "}}.a{&-é{",
+            "(",
+            ")",
+            "/*",
+            "//",
+            "@at-root",
+            "@at-root{",
+            ",{,",
+            "\u{1}",
+        ] {
+            let _ = sass(text);
+        }
     }
 }
