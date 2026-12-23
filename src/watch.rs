@@ -296,10 +296,30 @@ fn sample_path(pattern: &str) -> Option<PathBuf> {
     Some(PathBuf::from(sample))
 }
 
-/// Content hashes of watched files, so a write that leaves a file as it was
-/// (a hook regenerating identical output) is not a change.
+/// What was last seen at each watched path, so that a write which leaves a file as it was (a
+/// hook regenerating identical output) is not a change.
 #[derive(Debug, Default)]
-struct Contents(HashMap<PathBuf, Option<u64>>);
+struct Contents(HashMap<PathBuf, Seen>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Dir,
+    /// The hash of its content.
+    File(u64),
+    /// It is there; its content was not looked at, or can't be.
+    Unread,
+}
+
+impl Seen {
+    /// What is at `path` now, `None` when nothing is.
+    fn at(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.is_dir() {
+            return Some(Seen::Dir);
+        }
+        Some(std::fs::read(path).map_or(Seen::Unread, |bytes| Seen::File(hash_bytes(&bytes))))
+    }
+}
 
 impl Contents {
     fn scan(&mut self, dir: &Path, ignore: &Ignore) {
@@ -311,29 +331,59 @@ impl Contents {
             if ignore.is_ignored(&path) || ignore.is_gitignored(&path) {
                 continue;
             }
-            match entry.file_type() {
-                Ok(t) if t.is_dir() => self.scan(&path, ignore),
-                Ok(t) if t.is_file() => {
-                    self.0.insert(path.clone(), hash_file(&path));
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let seen = match () {
+                () if kind.is_dir() => {
+                    self.scan(&path, ignore);
+                    Some(Seen::Dir)
                 }
-                _ => {}
+                () if kind.is_file() => Seen::at(&path),
+                () => Some(Seen::Unread),
+            };
+            if let Some(seen) = seen {
+                self.0.insert(path, seen);
             }
         }
     }
 
-    /// Records the path's current content; true when it differs from the last
-    /// recorded one. Directories and unreadable paths count as changed.
-    fn changed(&mut self, path: &Path) -> bool {
-        if path.is_dir() {
-            return true;
+    /// Records that `path`, and with `deep` everything below it, is there if it is, so that its
+    /// removal is a change.
+    fn note(&mut self, path: &Path, deep: bool) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let seen = if meta.is_dir() {
+            Seen::Dir
+        } else {
+            Seen::Unread
+        };
+        self.0.entry(path.to_owned()).or_insert(seen);
+        if !meta.is_dir() {
+            return;
         }
-        let hash = hash_file(path);
-        self.0.insert(path.to_owned(), hash) != Some(hash)
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if deep && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                self.note(&path, deep);
+            } else {
+                self.0.entry(path).or_insert(Seen::Unread);
+            }
+        }
     }
-}
 
-fn hash_file(path: &Path) -> Option<u64> {
-    Some(hash_bytes(&std::fs::read(path).ok()?))
+    /// Records what is at `path` now; true when that differs from the last time. Directories
+    /// always count as changed. A path which came and went in between, such as the temporary
+    /// file an editor renames, does not.
+    fn changed(&mut self, path: &Path) -> bool {
+        let now = Seen::at(path);
+        let last = match now {
+            Some(now) => self.0.insert(path.to_owned(), now),
+            None => self.0.remove(path),
+        };
+        now == Some(Seen::Dir) || now != last
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -398,7 +448,7 @@ pub struct WatchHandle {
     /// What the build reads or is granted, which git's ignore files never hide. Kept apart
     /// from `watched` for the same reason as `ignore`.
     read: Arc<RwLock<Read>>,
-    /// The watched files' contents, which the event thread compares changes with.
+    /// The watched files' contents, which changes are compared with once they have settled.
     contents: Arc<Mutex<Contents>>,
 }
 
@@ -440,7 +490,9 @@ impl WatchHandle {
     /// change.
     pub fn expect_write(&self, path: &Path, bytes: &[u8]) {
         let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
-        contents.0.insert(path.to_owned(), Some(hash_bytes(bytes)));
+        contents
+            .0
+            .insert(path.to_owned(), Seen::File(hash_bytes(bytes)));
     }
 
     /// Watches each path not already covered; a file is watched through its directory so
@@ -448,22 +500,50 @@ impl WatchHandle {
     /// ancestor so its creation is seen. Returns the paths that were added.
     /// The paths count as read, so git's ignore files do not hide them.
     pub fn add(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        {
-            let mut read = self.read.write().unwrap_or_else(PoisonError::into_inner);
-            read.trees.extend(paths.iter().cloned());
-        }
+        self.read(&Inputs {
+            trees: paths.iter().cloned().collect(),
+            ..Inputs::new()
+        });
         self.add_all(paths.iter().map(|path| (path, true)))
+    }
+
+    /// Counts what `inputs` names as read.
+    fn read(&self, inputs: &Inputs) {
+        let new = |set: &mut HashSet<PathBuf>, paths: &BTreeSet<PathBuf>| {
+            let new = paths.iter().filter(|path| !set.contains(*path));
+            let new: Vec<_> = new.cloned().collect();
+            set.extend(new.iter().cloned());
+            new
+        };
+        let (shallow, trees) = {
+            let mut read = self.read.write().unwrap_or_else(PoisonError::into_inner);
+            let mut shallow = new(&mut read.files, &inputs.files);
+            shallow.extend(new(&mut read.dirs, &inputs.dirs));
+            (shallow, new(&mut read.trees, &inputs.trees))
+        };
+        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        for path in &shallow {
+            contents.note(path, false);
+        }
+        for path in &trees {
+            contents.note(path, true);
+        }
+    }
+
+    /// Those of `paths` whose content differs from what was last seen of them, relative to the
+    /// root. A file is written in steps, emptied first, so this is asked once writes have
+    /// stopped rather than at each event: the steps in between are not changes.
+    fn settle(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let ignore = self.ignore.read().unwrap_or_else(PoisonError::into_inner);
+        let mut contents = self.contents.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = paths.iter().filter(|path| contents.changed(path));
+        changed.map(|path| ignore.relative(path)).collect()
     }
 
     /// Watches what `inputs` names as [`WatchHandle::add`] does, except that a listed
     /// directory is watched for its own entries only.
     pub fn add_inputs(&self, inputs: &Inputs) -> Vec<PathBuf> {
-        {
-            let mut read = self.read.write().unwrap_or_else(PoisonError::into_inner);
-            read.files.extend(inputs.files.iter().cloned());
-            read.dirs.extend(inputs.dirs.iter().cloned());
-            read.trees.extend(inputs.trees.iter().cloned());
-        }
+        self.read(inputs);
         let deep = inputs.files.iter().chain(&inputs.trees).map(|p| (p, true));
         self.add_all(deep.chain(inputs.dirs.iter().map(|p| (p, false))))
     }
@@ -572,16 +652,15 @@ impl WatchHandle {
 impl Watcher {
     pub fn start<E: fmt::Display>(
         request: WatchRequest,
-        build: impl FnMut(&[PathBuf]) -> Result<bool, E> + Send + 'static,
+        mut build: impl FnMut(&[PathBuf]) -> Result<bool, E> + Send + 'static,
         on_built: impl FnMut() + Send + 'static,
     ) -> Result<Self, Error> {
         let (tx, rx): (Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>) = mpsc::channel();
         let handle = request.handle;
         let reporter = request.reporter;
         let watch_reporter = reporter.clone();
-        let contents = handle.contents.clone();
         {
-            let mut contents = contents.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut contents = handle.contents.lock().unwrap_or_else(PoisonError::into_inner);
             for path in &request.paths {
                 contents.scan(path, &request.ignore);
             }
@@ -607,16 +686,10 @@ impl Watcher {
                         ignore.is_ignored(path)
                             || (!read.covers(path) && ignore.is_gitignored(path))
                     };
-                    // Every path is checked, so each content is recorded.
-                    let mut contents = contents.lock().unwrap_or_else(PoisonError::into_inner);
-                    let changed: Vec<_> = event
-                        .paths
-                        .iter()
-                        .filter(|path| !hidden(path) && contents.changed(path))
-                        .map(|path| ignore.relative(path))
-                        .collect();
-                    if !changed.is_empty() {
-                        let _ = tx.send(changed);
+                    let paths = event.paths.iter().filter(|path| !hidden(path));
+                    let paths: Vec<_> = paths.cloned().collect();
+                    if !paths.is_empty() {
+                        let _ = tx.send(paths);
                     }
                 }
                 Err(error) => {
@@ -635,6 +708,13 @@ impl Watcher {
             }
             watched.watcher = Some(watcher);
         }
+        let build = {
+            let handle = handle.clone();
+            move |paths: &[PathBuf]| match handle.settle(paths) {
+                changed if changed.is_empty() => Ok(false),
+                changed => build(&changed),
+            }
+        };
         let debounce = request.debounce;
         let thread =
             std::thread::spawn(move || rebuild_loop(rx, debounce, &reporter, build, on_built));
@@ -1066,6 +1146,75 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
         assert_eq!(*counter.lock().unwrap(), 1);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Watches `dir` and sends what each build gets.
+    fn watch_dir(dir: &Path, debounce: u64) -> (Watcher, WatchHandle, Receiver<Vec<PathBuf>>) {
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.to_owned()],
+                ignore: Ignore::new(dir, &[], vec![], None).unwrap(),
+                debounce: Duration::from_millis(debounce),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            move |changed: &[PathBuf]| {
+                let _ = tx.send(changed.to_vec());
+                Ok::<_, String>(true)
+            },
+            || {},
+        )
+        .unwrap();
+        (watcher, handle, rx)
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+    const PAUSE: Duration = Duration::from_millis(60);
+
+    #[test]
+    fn a_write_seen_half_done_is_judged_by_its_end() {
+        let dir = temp("half");
+        write(&dir.join("gen.scss"), "same");
+        let (watcher, handle, rx) = watch_dir(&dir, 400);
+        // Emptied, as `std::fs::write` does first, for long enough that the watcher sees it.
+        write(&dir.join("gen.scss"), "");
+        std::thread::sleep(PAUSE);
+        write(&dir.join("gen.scss"), "same");
+        assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+
+        // The temporary file of a write trug makes itself is no change either.
+        handle.expect_write(&dir.join("gen.scss"), b"new");
+        write(&dir.join("gen.scss.trug-1"), "new");
+        std::thread::sleep(PAUSE);
+        std::fs::rename(dir.join("gen.scss.trug-1"), dir.join("gen.scss")).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+
+        write(&dir.join("gen.scss"), "newer");
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), [PathBuf::from("gen.scss")]);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_file_never_seen_changing_is_a_change() {
+        let dir = temp("removed");
+        for path in ["app/a.css", "read/file.css", "tree/sub/b.css", "list/c.css"] {
+            write(&dir.join(path), "");
+        }
+        let (watcher, handle, rx) = watch_dir(&dir.join("app"), 50);
+        let mut inputs = Inputs::new();
+        inputs.files.insert(dir.join("read/file.css"));
+        inputs.trees.insert(dir.join("tree"));
+        inputs.dirs.insert(dir.join("list"));
+        handle.add_inputs(&inputs);
+        for path in ["read/file.css", "tree/sub/b.css", "list/c.css"] {
+            std::fs::remove_file(dir.join(path)).unwrap();
+            assert_eq!(rx.recv_timeout(SOON).unwrap(), [dir.join(path)]);
+        }
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -170,8 +170,9 @@ also after a rebuild.
   ignores (`.gitignore`, `.ignore`, `.git/info/exclude` and git's global
   excludes file) are ignored too, unless a build step reads them;
   `[watch] gitignore = false` turns that off.
-- **What counts as a change:** a file whose content differs from what was last
-  seen. Rewriting a file with the same bytes is not a change.
+- **What counts as a change:** a file whose content, once writes to it have
+  stopped, differs from what was last seen. Rewriting a file with the same bytes
+  is not a change, and neither is a temporary file which is gone by then.
 - **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.
   One build runs at a time; changes during a build queue one more build,
   however many there were.
