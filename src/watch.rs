@@ -25,6 +25,10 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 /// A build waits for writes to stop, but for no more than this many times the debounce.
 const LONGEST_WAIT: u32 = 10;
 
+/// On Linux a watch covers one directory, and the user has a limited number of them, so only
+/// those directories are watched whose changes count. Elsewhere one watch covers a tree.
+const WATCH_EACH: bool = cfg!(target_os = "linux");
+
 #[derive(Debug)]
 pub enum Error {
     Pattern(String, globset::Error),
@@ -41,6 +45,10 @@ impl fmt::Display for Error {
                 write!(f, "cannot watch {}: ", path.display())?;
                 match &error.kind {
                     notify::ErrorKind::Io(error) => write!(f, "{error}"),
+                    notify::ErrorKind::MaxFilesWatch if cfg!(target_os = "linux") => f.write_str(
+                        "the limit on watched directories, which all of your programs share, is \
+                         reached; raise it with `sudo sysctl fs.inotify.max_user_watches=<number>`",
+                    ),
                     _ => write!(f, "{error}"),
                 }
             }
@@ -220,18 +228,20 @@ impl GitIgnore {
 
     /// Reads the rules again when `path` is an ignore file.
     pub fn forget(&self, path: &Path) {
-        let name = path.file_name().and_then(|n| n.to_str());
-        let exclude = name == Some("exclude")
-            && path
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|n| n == "info");
-        if exclude || matches!(name, Some(".gitignore" | ".ignore")) {
+        if is_ignore_file(path) {
             self.dirs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
+    }
+}
+
+fn is_ignore_file(path: &Path) -> bool {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(".gitignore" | ".ignore") => true,
+        Some("exclude") => path.parent().is_some_and(|dir| dir.ends_with("info")),
+        _ => false,
     }
 }
 
@@ -557,7 +567,7 @@ pub struct WatchRequest {
 }
 
 /// Changes what a [`Watcher`] watches while it runs; clones share it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WatchHandle {
     watched: Arc<Mutex<Watched>>,
     /// Kept apart from `watched`: the watcher's event thread reads it, and is the thread
@@ -568,6 +578,23 @@ pub struct WatchHandle {
     read: Arc<RwLock<Read>>,
     /// The watched files' contents, which changes are compared with once they have settled.
     contents: Arc<Mutex<Contents>>,
+}
+
+impl Default for WatchHandle {
+    fn default() -> Self {
+        let (ignore, read) = <(Arc<RwLock<Ignore>>, Arc<RwLock<Read>>)>::default();
+        let watched = Watched {
+            ignore: ignore.clone(),
+            read: read.clone(),
+            ..Watched::default()
+        };
+        Self {
+            watched: Arc::new(Mutex::new(watched)),
+            ignore,
+            read,
+            contents: Arc::default(),
+        }
+    }
 }
 
 /// Paths a build step reads or is granted.
@@ -602,6 +629,10 @@ enum Depth {
 struct Watched {
     watcher: Option<RecommendedWatcher>,
     reporter: Reporter,
+    /// The [`WatchHandle`]'s. Never locked while the system is asked to watch something: see
+    /// there.
+    ignore: Arc<RwLock<Ignore>>,
+    read: Arc<RwLock<Read>>,
     /// What to watch, whether or not it is there: directories, and files, whose depth says
     /// nothing.
     wanted: BTreeMap<PathBuf, Depth>,
@@ -623,10 +654,14 @@ impl Watched {
     /// editors that replace it are seen, and a missing path through its nearest existing
     /// ancestor so its creation is seen.
     fn plan(&self) -> BTreeMap<PathBuf, RecursiveMode> {
+        let ignore = self.ignore.read().unwrap_or_else(PoisonError::into_inner);
+        let read = self.read.read().unwrap_or_else(PoisonError::into_inner);
         let mut plan = BTreeMap::new();
         for (path, depth) in &self.wanted {
             if path.is_dir() {
-                if *depth == Depth::Tree {
+                if *depth == Depth::Tree && WATCH_EACH {
+                    directories(path, &|path| hidden(&ignore, &read, path), &mut plan);
+                } else if *depth == Depth::Tree {
                     plan.insert(path.clone(), RecursiveMode::Recursive);
                 } else {
                     plan.entry(path.clone())
@@ -672,6 +707,11 @@ impl Watched {
                     Ok(()) => {
                         self.placed.insert(dir, mode);
                     }
+                    // None of the others can be watched either.
+                    Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+                        failed.push((dir, error));
+                        return failed;
+                    }
                     // Removed since; the next plan has the directory above it.
                     Err(_) if !dir.exists() => {}
                     Err(error) => failed.push((dir, error)),
@@ -692,12 +732,16 @@ impl Watched {
     /// [`Watched::place`], with a warning for each directory which can't be watched, once.
     fn place_or_warn(&mut self) {
         for (dir, error) in self.place() {
-            if self.warned.insert(dir.clone()) {
-                let error = Error::Path(dir, error);
-                self.reporter.emit(&Event::Warning(&format!(
-                    "{error}; changes there are not seen"
-                )));
-            }
+            self.warn(dir, error);
+        }
+    }
+
+    fn warn(&mut self, dir: PathBuf, error: notify::Error) {
+        if self.warned.insert(dir.clone()) {
+            let error = Error::Path(dir, error);
+            self.reporter.emit(&Event::Warning(&format!(
+                "{error}; changes there are not seen"
+            )));
         }
     }
 
@@ -712,11 +756,14 @@ impl Watched {
             .any(|first| first.starts_with(path))
     }
 
-    /// The system stops watching a directory which is removed or renamed, also when another
-    /// takes its name: watches those at or below each of `moved` again.
-    fn replace(&mut self, moved: &BTreeSet<PathBuf>) {
-        let mut stale = false;
-        for path in moved {
+    /// Watches what `changes` made a difference to. The system stops watching a directory which
+    /// is removed or renamed, also when another takes its name, so those at or below a path
+    /// which moved are watched again.
+    fn follow(&mut self, changes: &Changes) {
+        // Another directory may be ignored now.
+        let mut stale = WATCH_EACH && changes.paths.iter().any(|path| is_ignore_file(path));
+        for path in &changes.moved {
+            stale |= WATCH_EACH && path.is_dir() && self.covers(path);
             if !self.rests_on(path) {
                 continue;
             }
@@ -805,7 +852,7 @@ impl WatchHandle {
                 watched.placed.clear();
                 watched.place_or_warn();
             } else {
-                watched.replace(&changes.moved);
+                watched.follow(changes);
             }
             for path in &changes.moved {
                 wanted.extend(watched.wanted_at(path));
@@ -854,7 +901,7 @@ impl WatchHandle {
     /// below it; everything else stops being watched, and counting as read, until it is added
     /// again. Returns the roots watched.
     pub fn set(&self, roots: &[PathBuf], ignore: Ignore) -> Vec<PathBuf> {
-        self.set_ignore(ignore);
+        *self.ignore.write().unwrap_or_else(PoisonError::into_inner) = ignore;
         *self.read.write().unwrap_or_else(PoisonError::into_inner) = Read::default();
         lock(&self.watched).wanted.clear();
         {
@@ -869,9 +916,10 @@ impl WatchHandle {
         self.add_all(roots.iter().map(|path| (path, true)))
     }
 
-    /// Replaces the ignore rules.
+    /// Replaces the ignore rules, and watches what they leave.
     pub fn set_ignore(&self, ignore: Ignore) {
         *self.ignore.write().unwrap_or_else(PoisonError::into_inner) = ignore;
+        lock(&self.watched).place_or_warn();
     }
 
     /// Each path with whether everything below it is watched.
@@ -895,6 +943,40 @@ impl WatchHandle {
             watched.place_or_warn();
         }
         added
+    }
+}
+
+/// Adds `top` and each directory below it whose changes count to `plan`, those behind symbolic
+/// links included, as a recursive watch has them.
+fn directories(
+    top: &Path,
+    hidden: &impl Fn(&Path) -> bool,
+    plan: &mut BTreeMap<PathBuf, RecursiveMode>,
+) {
+    // Each with the links on the way to it, by where they lead: one leading back is not followed.
+    let mut pending = vec![(top.to_owned(), top.canonicalize().into_iter().collect())];
+    while let Some((dir, links)) = pending.pop() {
+        let links: Vec<PathBuf> = links;
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_dir() || kind.is_symlink() && path.is_dir()) || hidden(&path) {
+                continue;
+            }
+            let mut links = links.clone();
+            if kind.is_symlink() {
+                match path.canonicalize() {
+                    Ok(real) if !links.iter().any(|link| link.starts_with(&real)) => {
+                        links.push(real);
+                    }
+                    _ => continue,
+                }
+            }
+            pending.push((path, links));
+        }
+        plan.insert(dir, RecursiveMode::NonRecursive);
     }
 }
 
@@ -951,8 +1033,13 @@ impl Prepared {
             watched.placed.clear();
             let paths = request.paths.into_iter();
             watched.wanted.extend(paths.map(|path| (path, Depth::Tree)));
-            if let Some((path, error)) = watched.place().into_iter().next() {
-                return Err(Error::Path(path, error));
+            let required: Vec<_> = watched.wanted.keys().cloned().collect();
+            for (path, error) in watched.place() {
+                let is_limit = matches!(error.kind, notify::ErrorKind::MaxFilesWatch);
+                if is_limit || required.contains(&path) {
+                    return Err(Error::Path(path, error));
+                }
+                watched.warn(path, error);
             }
         }
         Ok(Self {
@@ -1786,6 +1873,91 @@ mod tests {
         drop(watcher);
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ignored_directories_are_not_watched() {
+        let dir = temp("each");
+        for path in [
+            ".git/objects/ab/c",
+            "target/debug/deps/x",
+            "node_modules/a/b/c.js",
+            "node_modules/a/style/read.css",
+            "src/deep/a.css",
+        ] {
+            write(&dir.join(path), "");
+        }
+        write(&dir.join(".gitignore"), "node_modules\n");
+        std::os::unix::fs::symlink(&dir, dir.join("src/loop")).unwrap();
+        let handle = WatchHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.clone()],
+                ignore: Ignore::new(&dir, &[], vec![dir.join("target"), dir.join(".git")], None)
+                    .unwrap()
+                    .with_gitignore(true),
+                debounce: Duration::from_millis(50),
+                reporter: Reporter::default(),
+                handle: handle.clone(),
+            },
+            move |changed: &[PathBuf]| {
+                let _ = tx.send(changed.to_vec());
+                Ok::<_, String>(true)
+            },
+            || {},
+        )
+        .unwrap();
+        let watched = || {
+            let watched = handle.watched.lock().unwrap();
+            let dirs = watched.placed.keys().map(|path| {
+                let path = path.strip_prefix(&dir).unwrap();
+                path.to_str().unwrap().to_owned()
+            });
+            dirs.collect::<Vec<_>>()
+        };
+        assert_eq!(watched(), ["", "src", "src/deep"]);
+
+        // What a step reads is watched wherever it is.
+        let mut inputs = Inputs::new();
+        inputs
+            .files
+            .insert(dir.join("node_modules/a/style/read.css"));
+        handle.add_inputs(&inputs);
+        assert_eq!(watched(), ["", "node_modules/a/style", "src", "src/deep"]);
+
+        // A new directory is watched, and what was put in it before that is a change.
+        write(&dir.join("src/new/sub/b.css"), "b");
+        let changed = rx.recv_timeout(SOON).unwrap();
+        assert!(
+            changed.contains(&PathBuf::from("src/new/sub/b.css")),
+            "{changed:?}"
+        );
+        write(&dir.join("src/new/sub/b.css"), "bb");
+        assert_eq!(
+            rx.recv_timeout(SOON).unwrap(),
+            [PathBuf::from("src/new/sub/b.css")]
+        );
+
+        // No longer ignored, a directory is watched.
+        write(&dir.join(".gitignore"), "");
+        assert!(rx.recv_timeout(SOON).is_ok());
+        assert!(watched().contains(&"node_modules/a/b".to_owned()));
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_limit_on_watches_is_named() {
+        let error = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        let error = Error::Path("/app/src".into(), error).to_string();
+        assert!(
+            error.starts_with("cannot watch /app/src: the limit"),
+            "{error}"
+        );
+        assert!(error.contains("fs.inotify.max_user_watches"), "{error}");
     }
 
     #[test]

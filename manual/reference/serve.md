@@ -170,7 +170,9 @@ also after a rebuild.
   `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`. Paths git
   ignores (`.gitignore`, `.ignore`, `.git/info/exclude` and git's global
   excludes file) are ignored too, unless a build step reads them;
-  `[watch] gitignore = false` turns that off.
+  `[watch] gitignore = false` turns that off. On Linux, where each watched
+  directory counts against the user's `fs.inotify.max_user_watches`, ignored
+  directories are not watched at all; trug says when that limit is reached.
 - **What counts as a change:** a file whose content, once writes to it have
   stopped, differs from what was last seen. Rewriting a file with the same bytes
   is not a change, and neither is a temporary file which is gone by then.
