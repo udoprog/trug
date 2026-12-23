@@ -35,6 +35,8 @@ pub enum Error {
     Pattern(String, globset::Error),
     Notify(notify::Error),
     Path(PathBuf, notify::Error),
+    /// The thread that builds can't be started.
+    Thread(std::io::Error),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +44,7 @@ impl fmt::Display for Error {
         match self {
             Error::Pattern(pattern, error) => write!(f, "invalid ignore `{pattern}`: {error}"),
             Error::Notify(error) => write!(f, "cannot watch: {error}"),
+            Error::Thread(error) => write!(f, "cannot watch: starting a thread: {error}"),
             Error::Path(path, error) => {
                 write!(f, "cannot watch {}: ", path.display())?;
                 match &error.kind {
@@ -1109,7 +1112,7 @@ impl Prepared {
         self,
         mut build: impl FnMut(&[PathBuf]) -> Result<bool, E> + Send + 'static,
         on_built: impl FnMut() + Send + 'static,
-    ) -> Watcher {
+    ) -> Result<Watcher, Error> {
         let Prepared {
             handle,
             debounce,
@@ -1127,15 +1130,15 @@ impl Prepared {
         };
         let thread = {
             let stop = stop.clone();
-            std::thread::spawn(move || {
-                rebuild_loop(rx, debounce, &stop, &reporter, build, on_built)
-            })
+            std::thread::Builder::new()
+                .spawn(move || rebuild_loop(rx, debounce, &stop, &reporter, build, on_built))
+                .map_err(Error::Thread)?
         };
-        Watcher {
+        Ok(Watcher {
             handle,
             stop,
             thread: Some(thread),
-        }
+        })
     }
 }
 
@@ -1179,7 +1182,7 @@ impl Watcher {
         build: impl FnMut(&[PathBuf]) -> Result<bool, E> + Send + 'static,
         on_built: impl FnMut() + Send + 'static,
     ) -> Result<Self, Error> {
-        Ok(Prepared::new(request)?.run(build, on_built))
+        Prepared::new(request)?.run(build, on_built)
     }
 }
 
@@ -1842,13 +1845,15 @@ mod tests {
         );
         write(&dir.join("app/after.txt"), "");
         let (tx, rx) = mpsc::channel();
-        let watcher = prepared.run(
-            move |changed: &[PathBuf]| {
-                let _ = tx.send(changed.to_vec());
-                Ok::<_, String>(true)
-            },
-            || {},
-        );
+        let watcher = prepared
+            .run(
+                move |changed: &[PathBuf]| {
+                    let _ = tx.send(changed.to_vec());
+                    Ok::<_, String>(true)
+                },
+                || {},
+            )
+            .unwrap();
         assert_eq!(
             rx.recv_timeout(SOON).unwrap(),
             [

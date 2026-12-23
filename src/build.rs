@@ -2364,7 +2364,7 @@ fn cargo_build(
     let stdout = io::BufReader::new(stdout);
     let mut progress = CargoProgress::default();
     let total = progress.total.clone();
-    let stderr = std::thread::spawn(move || {
+    let stderr = std::thread::Builder::new().spawn(move || {
         let redraw = |line: &str| {
             if let Some(units) = bar_total(line) {
                 total.store(units, Ordering::Relaxed);
@@ -2379,6 +2379,7 @@ fn cargo_build(
             tee_stderr(stderr, io::stderr(), redraw)
         }
     });
+    let stderr = stderr.map_err(|e| cargo_error(format!("`{line}`: starting a thread: {e}")))?;
     let ansi = request.color;
     let mut errors = String::new();
     let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());

@@ -174,7 +174,7 @@ It holds what the human summary shows:
   `path` is relative to `dist` with `/` separators; `kind` is one of `html`,
   `wasm`, `js`, `css`, `icon`, `assets` (a copied directory, with its file
   count in `files`), `file` and `module`; `gzip_size` is `null` when not
-  computed (a directory over 64 MiB).
+  computed (a file or directory over 64 MiB).
 - `stylesheets`: each `rel="scss"` stylesheet's compiled size, and what
   [`[style] prune`](trug-toml.md#pruning) dropped from it.
 - `modules`: each `[[module]]` run: `obtained` is `prebuilt` or `built`,

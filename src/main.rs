@@ -1435,7 +1435,7 @@ fn start_watch(
             }
         },
         || {},
-    );
+    )?;
     Ok((watcher, watch))
 }
 

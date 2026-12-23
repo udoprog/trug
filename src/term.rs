@@ -2,8 +2,10 @@
 //! stderr.
 
 use std::io::{self, IsTerminal, Write};
+use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fanfare::ColorChoice;
@@ -12,7 +14,7 @@ use trug::{Event, Reporter};
 
 use crate::json::{Json, Message, Proxy};
 
-/// Directories larger than this are not gzipped for the summary.
+/// Files and directories larger than this are not gzipped for the summary.
 const GZIP_LIMIT: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -166,17 +168,40 @@ pub(crate) fn reused(steps: &[StepId]) -> String {
 
 /// The gzipped size of each of `report`'s files, gzipped in parallel.
 pub(crate) fn gzip_sizes(report: &Report) -> Vec<Option<u64>> {
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    gzip_sizes_on(threads, report)
+}
+
+/// [`gzip_sizes`] on this thread and as many others, up to `threads`, as can be started.
+fn gzip_sizes_on(threads: usize, report: &Report) -> Vec<Option<u64>> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut sizes = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = report.files.get(index) else {
+                return sizes;
+            };
+            sizes.push((index, gzip_size(&report.dist.join(&file.path), file.size)));
+        }
+    };
+    let mut sizes = vec![None; report.files.len()];
     std::thread::scope(|scope| {
-        let handles: Vec<_> = report
-            .files
-            .iter()
-            .map(|f| scope.spawn(|| gzip_size(&report.dist.join(&f.path), f.size)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
-    })
+        let others = (1..threads.min(report.files.len()))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok());
+        let others: Vec<_> = others.collect();
+        let others = std::iter::once(work()).chain(
+            others
+                .into_iter()
+                .map(|thread| thread.join().unwrap_or_default()),
+        );
+        for (index, size) in others.flatten() {
+            if let Some(slot) = sizes.get_mut(index) {
+                *slot = size;
+            }
+        }
+    });
+    sizes
 }
 
 pub(crate) fn kind(kind: OutputKind) -> &'static str {
@@ -194,10 +219,10 @@ pub(crate) fn kind(kind: OutputKind) -> &'static str {
 
 /// The gzipped size of the file at `path`, or of each file below it summed.
 fn gzip_size(path: &Path, size: u64) -> Option<u64> {
+    if size > GZIP_LIMIT {
+        return None;
+    }
     if path.is_dir() {
-        if size > GZIP_LIMIT {
-            return None;
-        }
         let mut total = 0;
         for entry in std::fs::read_dir(path).ok()? {
             let entry = entry.ok()?;
@@ -215,6 +240,41 @@ fn gzip_size(path: &Path, size: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_gzipped_on_any_number_of_threads() {
+        let dist = std::env::temp_dir().join(format!("trug-gzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dist);
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        std::fs::write(dist.join("assets/a"), "a").unwrap();
+        let file = |path: &str, size| trug::build::Output {
+            path: path.into(),
+            kind: OutputKind::File,
+            size,
+        };
+        let mut files = vec![
+            file("assets", 1),
+            file("missing", 1),
+            file("0", GZIP_LIMIT + 1),
+        ];
+        let mut expected = vec![Some(21), None, None];
+        for n in 0..40 {
+            let name = n.to_string();
+            std::fs::write(dist.join(&name), "").unwrap();
+            files.push(file(&name, 0));
+            expected.push(Some(20));
+        }
+        let report = Report {
+            dist: dist.clone(),
+            files,
+            ..Report::default()
+        };
+        for threads in [0, 1, 3, 100] {
+            assert_eq!(gzip_sizes_on(threads, &report), expected, "{threads}");
+        }
+        assert_eq!(gzip_sizes(&report), expected);
+        std::fs::remove_dir_all(&dist).unwrap();
+    }
 
     #[test]
     fn reused_steps_are_counted_by_kind() {
