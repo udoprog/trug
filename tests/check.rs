@@ -224,6 +224,25 @@ fn a_dependency_shipping_styles_defines_properties_in_its_rust() {
 }
 
 #[test]
+fn a_style_directory_beside_the_crate_is_the_crates() {
+    let app = app("dir-beside", None);
+    let root = app.parent().unwrap();
+    copy_dir(&root.join("dep-a/style"), &root.join("shared/style"));
+    std::fs::remove_dir_all(root.join("dep-a/style")).unwrap();
+    let manifest = root.join("dep-a/Cargo.toml");
+    let toml = std::fs::read_to_string(&manifest).unwrap();
+    let toml = toml.replace(
+        "[package.metadata.trug]\n",
+        "[package.metadata.trug]\ndir = \"../shared/style\"\n",
+    );
+    std::fs::write(&manifest, toml).unwrap();
+    let report = check(&request(&app)).unwrap();
+    // As in `finds_each_finding_in_an_app`.
+    assert!(!report.uses.contains_key("a-base"), "{:?}", report.uses);
+    assert_eq!(report.findings().len(), 5, "{:?}", report.findings());
+}
+
+#[test]
 fn a_file_of_tests_writes_no_class() {
     let app = app("test-file", None);
     let lib = app.join("src/lib.rs");

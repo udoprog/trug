@@ -236,9 +236,10 @@ impl Importer for PackageImporter {
                 let entry = package.entry.strip_prefix(&package.dir);
                 find(&entry.unwrap_or(&package.entry).to_string_lossy())
             }
+            // The id tells packages with the same name and version apart.
             Some(FEATURES) => Ok(Some(CanonicalUrl::new(format!(
-                "{SCHEME}{}@{}/{FEATURES}",
-                package.name, package.version
+                "{SCHEME}{}@{}/{FEATURES}#{}",
+                package.name, package.version, package.id
             )))),
             Some(path) if path.starts_with('/') || path.split('/').any(|part| part == "..") => {
                 Err(ImporterError {
@@ -292,12 +293,9 @@ impl Importer for PackageImporter {
                 source_map_url: None,
             }));
         };
-        let Some((name, FEATURES)) = rest.split_once('/') else {
-            return Ok(None);
-        };
-        let Some(package) = name
-            .split_once('@')
-            .and_then(|(name, version)| self.packages.find(name, version))
+        let Some(package) = rest
+            .split_once('#')
+            .and_then(|(_, id)| self.packages.get(id))
         else {
             return Ok(None);
         };
@@ -428,6 +426,47 @@ mod tests {
         let set = |classes: &[&str]| classes.iter().map(|c| (*c).to_owned()).collect();
         assert_eq!(importer.library_classes(), set(&["kit-button", "kit-off"]));
         assert_eq!(importer.app_classes(), set(&["own-card", "own-part"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crate from crates.io and its fork from git may share a name and a version.
+    #[test]
+    fn features_are_a_packages_own() {
+        let source = |class: &str| {
+            format!(
+                "@use \"pkg:kit/features\" as f;\n\
+                 @if f.enabled(\"on\") {{ .{class} {{ a: f.$version }} }}\n"
+            )
+        };
+        let dir = project(
+            "features",
+            &[
+                (
+                    "app.scss",
+                    "@use \"one/index\" as one;\n@use \"two/index\" as two;\n",
+                ),
+                ("one/_index.scss", &source("one")),
+                ("two/_index.scss", &source("two")),
+            ],
+        );
+        let package = |id: &str, name: &str, on: bool| StylePackage {
+            id: id.into(),
+            name: "kit".into(),
+            version: "1.0.0".into(),
+            entry: dir.join(name).join("_index.scss"),
+            dir: dir.join(name),
+            features: on.then(|| "on".to_owned()).into_iter().collect(),
+            gate: Default::default(),
+            deps: Default::default(),
+            classes: None,
+        };
+        let packages = Packages::new([
+            package("git+https://example.com/kit#1.0.0", "one", false),
+            package("registry+https://example.com#kit@1.0.0", "two", true),
+        ]);
+        let importer = PackageImporter::new(packages, Vec::new());
+        let css = compile(&dir.join("app.scss"), &importer, &mut Inputs::new()).unwrap();
+        assert!(css.contains(".two") && !css.contains(".one"), "{css}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

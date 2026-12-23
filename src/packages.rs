@@ -22,7 +22,7 @@ pub struct StylePackage {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// The package's style directory.
+    /// The package's style directory, normalized: a stylesheet's path compares with it.
     pub dir: PathBuf,
     /// The stylesheet `pkg:<name>` loads, inside `dir`.
     pub entry: PathBuf,
@@ -575,8 +575,8 @@ fn style_package<F: AsRef<str>>(
         .parent()
         .map(|dir| dir.as_std_path().to_path_buf())
         .unwrap_or_default();
-    let dir = root.join(field("dir", DEFAULT_DIR)?);
-    let entry = dir.join(field("entry", DEFAULT_ENTRY)?);
+    let dir = crate::inputs::normalize(&root.join(field("dir", DEFAULT_DIR)?));
+    let entry = crate::inputs::normalize(&dir.join(field("entry", DEFAULT_ENTRY)?));
     for path in [&dir, &entry] {
         if !Path::new(path).exists() {
             return Err(Error::Missing {
