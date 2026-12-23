@@ -41,6 +41,54 @@ fn nothing_unused_changes_nothing() {
 }
 
 #[test]
+fn an_emptied_layer_keeps_its_place() {
+    let unused = set(&["b"]);
+    let pruned = |css: &str| prune(css, &unused).0;
+    assert_eq!(
+        pruned("@layer base { .b {} }\n@layer theme { .a {} }\n@layer base { .a {} .b {} }\n"),
+        "@layer base;\n@layer theme { .a {} }\n@layer base { .a {} }\n"
+    );
+    // It has its place already.
+    assert_eq!(
+        pruned("@layer base, theme;\n@layer theme { .b {} }\n.a {}"),
+        "@layer base, theme;\n.a {}"
+    );
+    assert_eq!(
+        pruned("@layer base { .a {} }\n@layer base { .b {} }"),
+        "@layer base { .a {} }"
+    );
+    // By a layer in it, too.
+    assert_eq!(
+        pruned("@layer lib.base { .a {} }\n@layer lib { @layer base { .b {} } }"),
+        "@layer lib.base { .a {} }"
+    );
+    assert_eq!(
+        pruned("@layer lib { @layer base { .b {} } }"),
+        "@layer lib { @layer base; }"
+    );
+    // One in a condition has it only while that applies.
+    assert_eq!(
+        pruned("@media print { @layer base { .b {} } }\n@layer base { .b {} }"),
+        "@media print { @layer base; }\n@layer base;"
+    );
+    // An anonymous one is never named again.
+    assert_eq!(pruned("@layer { .b {} }\n.a {}"), ".a {}");
+}
+
+#[test]
+fn escapes_and_strings_split_no_selector() {
+    let unused = set(&["b"]);
+    let pruned = |css: &str| prune(css, &unused).0;
+    assert_eq!(pruned(".b, .w-1\\,5 { x: 1 }"), ".w-1\\,5 { x: 1 }");
+    assert_eq!(
+        pruned(".b, [title=\"\\\",\"] { x: 1 }"),
+        "[title=\"\\\",\"] { x: 1 }"
+    );
+    let css = ".a\\{ { x: 1 }\n.a\\( .c:not(.b) { x: 1 }\n.a\\\" { x: 1 }\n";
+    assert_eq!(pruned(&format!("{css}.b {{ x: 1 }}")), css.trim_end());
+}
+
+#[test]
 fn odd_input_does_not_panic() {
     let unused = set(&["a", "é"]);
     for css in [

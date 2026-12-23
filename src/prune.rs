@@ -638,11 +638,12 @@ const GROUPS: &[&str] = &[
 
 /// `css` without its selectors naming only classes in `unused` (at least one outside
 /// parentheses, so `:not(.x)` alone is kept), without the rules and group at-rules left
-/// empty, and the number of rules dropped. Nothing else changes.
+/// empty, and the number of rules dropped. A named `@layer` left empty stays as a statement
+/// where its block gave the layer its place in the order. Nothing else changes.
 pub fn prune(css: &str, unused: &BTreeSet<String>) -> (String, usize) {
     let mut out = String::with_capacity(css.len());
     let mut rules = 0usize;
-    block(css, unused, &mut out, &mut rules);
+    block(css, unused, "", &mut Vec::new(), &mut out, &mut rules);
     if !css.starts_with(char::is_whitespace) && out.len() < css.len() {
         let lead = out.len().saturating_sub(out.trim_start().len());
         out.drain(..lead);
@@ -655,7 +656,16 @@ fn part(s: &str, from: usize, to: usize) -> &str {
     s.get(from..to).unwrap_or_default()
 }
 
-fn block(s: &str, unused: &BTreeSet<String>, out: &mut String, rules: &mut usize) {
+/// Prunes the rules `s` into `out`. `layer` is the path of the `@layer` around them, with a
+/// `.` after it, and `layers` holds the paths which have their place in the order already.
+fn block(
+    s: &str,
+    unused: &BTreeSet<String>,
+    layer: &str,
+    layers: &mut Vec<String>,
+    out: &mut String,
+    rules: &mut usize,
+) {
     let len = s.len();
     let mut at = 0usize;
     while at < len {
@@ -679,6 +689,12 @@ fn block(s: &str, unused: &BTreeSet<String>, out: &mut String, rules: &mut usize
             Some((stop, b'{')) => stop,
             found => {
                 let end = found.map_or(len, |(stop, _)| stop.saturating_add(1));
+                let stop = found.map_or(len, |(stop, _)| stop);
+                if let Some(names) = layer_names(part(s, item, stop)) {
+                    for name in names.split(',') {
+                        place(layers, layer, name.trim());
+                    }
+                }
                 out.push_str(part(s, start, end));
                 at = end;
                 continue;
@@ -698,8 +714,28 @@ fn block(s: &str, unused: &BTreeSet<String>, out: &mut String, rules: &mut usize
             }
             let body = part(s, stop.saturating_add(1), close);
             let mut inner = String::new();
-            block(body, unused, &mut inner, rules);
+            let mut new_layer = None;
+            match layer_names(prelude) {
+                Some("") => block(body, unused, "", &mut Vec::new(), &mut inner, rules),
+                Some(name) => {
+                    if place(layers, layer, name) {
+                        new_layer = Some(name);
+                    }
+                    let layer = format!("{layer}{name}.");
+                    block(body, unused, &layer, layers, &mut inner, rules);
+                }
+                None => {
+                    // What a condition holds has no place while it does not apply.
+                    let placed = layers.len();
+                    block(body, unused, layer, layers, &mut inner, rules);
+                    layers.truncate(placed);
+                }
+            }
             if inner.trim().is_empty() && !body.trim().is_empty() {
+                if let Some(name) = new_layer {
+                    out.push_str(part(s, start, item));
+                    out.push_str(&format!("@layer {name};"));
+                }
                 continue;
             }
             out.push_str(part(s, start, stop.saturating_add(1)));
@@ -730,17 +766,52 @@ fn block(s: &str, unused: &BTreeSet<String>, out: &mut String, rules: &mut usize
     }
 }
 
+/// The layers `prelude`, an `@layer` rule's, names (`a, b.c`, or nothing for an anonymous
+/// one); `None` for another at-rule.
+fn layer_names(prelude: &str) -> Option<&str> {
+    let names = prelude.strip_prefix("@layer")?;
+    (names.is_empty() || names.starts_with(char::is_whitespace)).then(|| names.trim())
+}
+
+/// Gives the layer `name` in `layer`, and each layer it names on the way, a place in `layers`;
+/// whether one had none yet.
+fn place(layers: &mut Vec<String>, layer: &str, name: &str) -> bool {
+    let mut path = layer.to_owned();
+    let mut new = false;
+    for part in name.split('.') {
+        path.push_str(part);
+        if !layers.contains(&path) {
+            layers.push(path.clone());
+            new = true;
+        }
+        path.push('.');
+    }
+    new
+}
+
 /// Whether `selector` names only `unused` classes, one outside parentheses.
 fn dead(selector: &str, unused: &BTreeSet<String>) -> bool {
     let all = crate::classes::selector_class_set(selector);
     let mut outside = String::new();
     let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
     for c in selector.chars() {
-        match c {
-            '(' => depth = depth.saturating_add(1),
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => outside.push(c),
+        match (quote, c) {
+            _ if std::mem::take(&mut escaped) => {}
+            (_, '\\') => escaped = true,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth = depth.saturating_add(1),
+            (None, ')') => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
             _ => {}
+        }
+        if depth == 0 {
+            outside.push(c);
         }
     }
     let required = crate::classes::selector_class_set(&outside);
@@ -752,9 +823,12 @@ fn split(prelude: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut quote = None;
+    let mut escaped = false;
     let mut start = 0usize;
     for (i, c) in prelude.char_indices() {
         match (quote, c) {
+            _ if std::mem::take(&mut escaped) => {}
+            (_, '\\') => escaped = true,
             (Some(q), _) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
@@ -778,6 +852,7 @@ fn scan(s: &str, from: usize) -> Option<(usize, u8)> {
     let mut i = from;
     while let Some(&c) = bytes.get(i) {
         match c {
+            b'\\' => i = i.saturating_add(1),
             b'"' | b'\'' => i = string_end(bytes, i),
             b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => i = comment_end(s, i),
             b'(' => depth = depth.saturating_add(1),
@@ -797,6 +872,7 @@ fn closing(s: &str, open: usize) -> usize {
     let mut i = open;
     while let Some(&c) = bytes.get(i) {
         match c {
+            b'\\' => i = i.saturating_add(1),
             b'"' | b'\'' => i = string_end(bytes, i),
             b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => i = comment_end(s, i),
             b'{' => depth = depth.saturating_add(1),

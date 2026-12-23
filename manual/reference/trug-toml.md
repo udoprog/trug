@@ -250,7 +250,9 @@ stylesheet styles every component, of which an app renders a few.
 - **Dropped.** A selector naming only dropped classes, at least one outside
   parentheses (`:not(.x)` alone is kept), leaves its rule's list; a rule left
   without selectors goes, and so does a group at-rule (`@media`, `@supports`,
-  `@layer`, ...) left empty. Nothing else changes.
+  `@layer`, ...) left empty. A named `@layer` whose emptied block is the
+  first to name it stays as `@layer name;`, so the layers keep their order.
+  Nothing else changes.
 
 `trug build` prints what it dropped beside each stylesheet:
 
