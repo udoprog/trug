@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use super::{Error, Obtain, Workspace, obtain};
 use crate::config::{Module, ModuleLimits};
 use crate::inputs::Inputs;
-use crate::module::{self, Denial, Grants, Level, Limits, Observation, Outcome, Runtime, Sandbox};
+use crate::module::{
+    self, Abi, Denial, Grants, Level, Limits, Observation, Outcome, Runtime, Sandbox,
+};
 use crate::packages::{Query, normalize};
 use crate::report::{Event, Reporter};
 
@@ -52,7 +54,8 @@ pub struct ModuleRun {
     pub includes: Vec<(PathBuf, u64)>,
     /// Its section of the app's generated style module (ABI 1.2), if it sent one.
     pub style: Option<String>,
-    /// What the context denied, in call order, without paths which don't exist.
+    /// What the context denied and the grant to add, in call order, without paths which
+    /// don't exist.
     pub denied: Vec<String>,
     /// Paths to watch: what the module observed and its grants' prefixes.
     pub watch: Vec<PathBuf>,
@@ -120,7 +123,8 @@ pub fn run(
                 .with_limits(limits(module.limits)),
         );
         let input = input(module, request, &packages)?;
-        let key = cache_key(&wasm, &input, &grants, &limits(module.limits));
+        let abi = package.metadata.abi;
+        let key = cache_key(&wasm, abi, &input, &grants, &limits(module.limits));
         let (outcome, cached) = match cache.as_ref().and_then(|c| c.lookup(&key, &sandbox)) {
             Some(outcome) => (outcome, true),
             None => {
@@ -134,7 +138,7 @@ pub fn run(
                 let loaded = runtime
                     .load(&package.name, &wasm)
                     .map_err(Error::Run)?
-                    .declared(package.metadata.abi);
+                    .declared(abi);
                 let outcome =
                     runtime
                         .run_traced(&loaded, &sandbox, &input)
@@ -164,7 +168,7 @@ pub fn run(
         let denied = sandbox.reportable(&outcome.denied);
         for denied in &denied {
             request.reporter.emit(&Event::Warning(&format!(
-                "module {} was denied: {denied}; grant it with `read = [...]` or `env = [...]` in its [[module]]",
+                "module {} was denied: {denied}",
                 package.name
             )));
         }
@@ -420,13 +424,20 @@ fn trace_inputs(trace: &[Observation], sandbox: &Sandbox) -> Inputs {
     inputs
 }
 
-/// The output cache key of a run: the ABI, the wasm, the input JSON, the
-/// grants and the limits.
-pub fn cache_key(wasm: &[u8], input: &[u8], grants: &Grants, limits: &Limits) -> String {
+/// The output cache key of a run: trug's ABI, the wasm, the ABI its metadata
+/// declares, the input JSON, the grants and the limits.
+pub fn cache_key(
+    wasm: &[u8],
+    declared: Abi,
+    input: &[u8],
+    grants: &Grants,
+    limits: &Limits,
+) -> String {
     let wasm = Sha256::digest(wasm);
     let digest = Sha256::new()
         .chain_update(module::ABI.encode().to_le_bytes())
         .chain_update(wasm)
+        .chain_update(declared.encode().to_le_bytes())
         .chain_update((input.len() as u64).to_le_bytes())
         .chain_update(input)
         .chain_update(serde_json::to_vec(&(&grants.read, &grants.env)).unwrap_or_default())

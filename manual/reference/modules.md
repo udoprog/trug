@@ -169,8 +169,8 @@ There is no clock, randomness, network or process spawning, and no way to read
   fails the build. A module's includes and its writes are apart: both may use
   `manual.json`.
 - **Denied calls** fail the call, not the build. Each is also printed as a
-  warning naming the grant that would allow it, except for a path which does
-  not exist, where a grant would change nothing.
+  warning, which names the grant to add when one would allow it. A path which
+  does not exist gets no warning, since a grant would change nothing.
 - **Limits:** fuel (a run that uses it up fails with "out of fuel"), memory,
   and quotas on bytes read, bytes written and files written. Writes,
   includes and the style section count against the same write quotas. Defaults and keys are in
@@ -251,8 +251,8 @@ trug writes that file after the modules run and before cargo:
 - **Compiled code** is cached under `$TRUG_CACHE_DIR/modules/compiled/`,
   keyed by the wasm's sha256.
 - **Outputs** are cached under `$TRUG_CACHE_DIR/modules/out/<key>/`. The key
-  is the sha256 of the ABI version, the wasm, the input JSON, the grants and
-  the limits. While a module runs, every `read`, `list`, `stat` and `env` call
+  is the sha256 of the ABI version, the wasm, the ABI its metadata declares,
+  the input JSON, the grants and the limits. While a module runs, every `read`, `list`, `stat` and `env` call
   is recorded with a hash of its answer. On a later build with the same key,
   trug repeats those calls against the file system and environment without
   running wasm; when every answer matches, the stored files, includes and

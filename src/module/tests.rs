@@ -232,6 +232,7 @@ fn denies_ungranted_and_missing() {
         [Denial {
             path: Some("secret.txt".into()),
             message: "\"secret.txt\" is not covered by a read grant".into(),
+            grant: Some(GrantKind::Read),
         }]
     );
 }
@@ -261,6 +262,98 @@ fn only_denials_of_what_exists_are_reportable() {
     let reported = open().reportable(&out.denied);
     assert_eq!(reported.len(), 4, "{reported:?}");
     assert!(reported[0].starts_with("\"icons\""), "{reported:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_denial_names_a_grant_only_when_one_would_help() {
+    let base = temp("denial-hints");
+    let root = base.join("root");
+    file(&base, "outside.txt", "x");
+    file(&base, "kit/secret.txt", "x");
+    for path in ["secret.txt", "dist/a.txt", "dir/a.txt"] {
+        file(&root, path, "x");
+    }
+    std::os::unix::fs::symlink(base.join("outside.txt"), root.join("out.txt")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret.txt"), root.join("in.txt")).unwrap();
+    let dirs = BTreeMap::from([("kit".to_owned(), base.join("kit"))]);
+
+    let denied = |read: &[&str], func: &str, arg: &str| {
+        let open = || {
+            let mut sandbox = sandbox(&root, read, &[]).with_packages(&dirs);
+            sandbox.forbid(&root.join("dist"));
+            sandbox
+        };
+        let out = run(open(), Wat::default().call(func, arg)).unwrap();
+        assert_eq!(answers(&out), [Answer::Error(DENIED)], "{func} {arg}");
+        open().reportable(&out.denied).concat()
+    };
+
+    const READ: &str = "; grant it with `read = [...]` in its [[module]]";
+    const ENV: &str = "; grant it with `env = [...]` in its [[module]]";
+
+    for (read, func, arg, expected) in [
+        (
+            &[][..],
+            "read",
+            "secret.txt",
+            format!("\"secret.txt\" is not covered by a read grant{READ}"),
+        ),
+        (
+            &[],
+            "list",
+            "dir",
+            format!("\"dir\" is not covered by a read grant{READ}"),
+        ),
+        (
+            &["in.txt"],
+            "read",
+            "in.txt",
+            format!("\"in.txt\" links to \"secret.txt\", which no read grant covers{READ}"),
+        ),
+        (
+            &["pkg:kit/*.svg"],
+            "read",
+            "pkg:kit/secret.txt",
+            format!("\"pkg:kit/secret.txt\" is not covered by a read grant{READ}"),
+        ),
+        (
+            &[],
+            "env",
+            "HOME",
+            format!("$HOME is not covered by an env grant{ENV}"),
+        ),
+        // The message names the grant itself.
+        (
+            &[],
+            "read",
+            "pkg:kit/secret.txt",
+            "\"pkg:kit/secret.txt\" is not covered by a read grant; \
+             add one like `read = [\"pkg:kit/...\"]`"
+                .to_owned(),
+        ),
+        // No grant helps.
+        (
+            &["**"],
+            "read",
+            "dist/a.txt",
+            "\"dist/a.txt\" is never readable by modules".to_owned(),
+        ),
+        (
+            &[],
+            "read",
+            "dist/a.txt",
+            "\"dist/a.txt\" is never readable by modules".to_owned(),
+        ),
+        (
+            &["**"],
+            "read",
+            "out.txt",
+            "\"out.txt\" leads outside the project root".to_owned(),
+        ),
+    ] {
+        assert_eq!(denied(read, func, arg), expected);
+    }
 }
 
 #[test]

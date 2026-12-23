@@ -402,12 +402,62 @@ pub struct Outcome {
     pub denied: Vec<Denial>,
 }
 
-/// A call the sandbox denied.
+/// The key of a `[[module]]` entry a grant goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantKind {
+    Read,
+    Env,
+}
+
+/// A call the sandbox denied. Displays as its message, with the grant to add if one would help.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Denial {
     /// The guest path the call named; `None` for an environment variable.
     pub path: Option<String>,
     pub message: String,
+    /// The grant that would allow the call; `None` when none would, or when `message`
+    /// already names it.
+    pub grant: Option<GrantKind>,
+}
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
+        match self.grant {
+            Some(GrantKind::Read) => {
+                f.write_str("; grant it with `read = [...]` in its [[module]]")
+            }
+            Some(GrantKind::Env) => f.write_str("; grant it with `env = [...]` in its [[module]]"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why a context call failed: the code and message the guest gets, and the grant that would
+/// allow the call when it was denied for want of one.
+struct Refused {
+    code: i64,
+    message: String,
+    grant: Option<GrantKind>,
+}
+
+impl Refused {
+    fn new(code: i64, message: String) -> Self {
+        Self {
+            code,
+            message,
+            grant: None,
+        }
+    }
+
+    fn ungranted(grant: GrantKind, message: String) -> Self {
+        Self {
+            code: DENIED,
+            message,
+            grant: Some(grant),
+        }
+    }
 }
 
 type EnvLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -645,14 +695,14 @@ impl Sandbox {
         })
     }
 
-    /// The messages of the denials worth telling the user about, in call order: all but
+    /// The denials worth telling the user about, as text, in call order: all but
     /// those of paths which don't exist, where a grant would not change what the module
     /// gets. Asked when reporting, since a path can appear after a run was cached.
     pub fn reportable(&self, denied: &[Denial]) -> Vec<String> {
         denied
             .iter()
             .filter(|d| !d.path.as_deref().is_some_and(|path| self.missing(path)))
-            .map(|d| d.message.clone())
+            .map(Denial::to_string)
             .collect()
     }
 
@@ -706,32 +756,37 @@ impl Sandbox {
                         read_bytes = read_bytes.saturating_add(bytes.len() as u64);
                         Answer::Sha256(sha256(&bytes))
                     }
-                    Err((code, _)) => Answer::Error(code),
+                    Err(refused) => Answer::Error(refused.code),
                 };
                 now == *answer
             }
             Observation::List { path, answer } => {
                 let now = match list_dir(self, path) {
                     Ok(bytes) => Answer::Sha256(sha256(&bytes)),
-                    Err((code, _)) => Answer::Error(code),
+                    Err(refused) => Answer::Error(refused.code),
                 };
                 now == *answer
             }
             Observation::Stat { path, answer } => {
                 let now = match stat_path(self, path) {
                     Ok(stat) => Answer::Stat(stat),
-                    Err((code, _)) => Answer::Error(code),
+                    Err(refused) => Answer::Error(refused.code),
                 };
                 now == *answer
             }
             Observation::Env { name, answer } => {
                 let now = match env_var(self, name) {
                     Ok(value) => Answer::Sha256(sha256(value.as_bytes())),
-                    Err((code, _)) => Answer::Error(code),
+                    Err(refused) => Answer::Error(refused.code),
                 };
                 now == *answer
             }
         })
+    }
+
+    /// Whether an absolute path is one no grant makes readable.
+    fn forbidden(&self, path: &Path) -> bool {
+        self.forbidden.iter().any(|f| path.starts_with(f))
     }
 
     /// Whether a normalized guest path is granted.
@@ -746,11 +801,10 @@ impl Sandbox {
         }
     }
 
-    /// Resolves a guest path for a read-like call to its normalized guest form and where it
-    /// is, or the error code and message.
-    fn resolve(&self, raw: &str, want: Want) -> Result<(String, PathBuf), (i64, String)> {
+    /// Resolves a guest path for a read-like call to its normalized form and where it is.
+    fn resolve(&self, raw: &str, want: Want) -> Result<(String, PathBuf), Refused> {
         let Some((package, rel)) = split_guest(raw) else {
-            return Err((
+            return Err(Refused::new(
                 INVALID_PATH,
                 format!(
                     "invalid path {raw:?}: must be relative and `/`-separated, without `..`, \
@@ -764,7 +818,7 @@ impl Sandbox {
             Some(name) => match self.packages.get(name) {
                 Some(scope) => scope,
                 None => {
-                    return Err((
+                    return Err(Refused::new(
                         DENIED,
                         format!(
                             "{raw:?} is not covered by a read grant; \
@@ -774,12 +828,23 @@ impl Sandbox {
                 }
             },
         };
+        let never = || Refused::new(DENIED, format!("{raw:?} is never readable by modules"));
         if !scope.granted(&rel, want) {
-            return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
+            if scope
+                .dir
+                .as_ref()
+                .is_some_and(|dir| self.forbidden(&dir.join(&rel)))
+            {
+                return Err(never());
+            }
+            return Err(Refused::ungranted(
+                GrantKind::Read,
+                format!("{raw:?} is not covered by a read grant"),
+            ));
         }
         let Some(dir) = &scope.dir else {
             let name = package.as_deref().unwrap_or_default();
-            return Err((
+            return Err(Refused::new(
                 NOT_FOUND,
                 format!("{raw:?}: the app's dependency graph has no package {name}"),
             ));
@@ -792,29 +857,32 @@ impl Sandbox {
         let canonical = match path.canonicalize() {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err((NOT_FOUND, format!("{raw:?} does not exist")));
+                return Err(Refused::new(NOT_FOUND, format!("{raw:?} does not exist")));
             }
-            Err(e) => return Err((NOT_FOUND, format!("{raw:?}: {e}"))),
+            Err(e) => return Err(Refused::new(NOT_FOUND, format!("{raw:?}: {e}"))),
         };
         let Ok(inside) = canonical.strip_prefix(dir) else {
             let place = match &package {
                 None => "the project root".to_owned(),
                 Some(name) => format!("package {name}"),
             };
-            return Err((DENIED, format!("{raw:?} leads outside {place}")));
+            return Err(Refused::new(
+                DENIED,
+                format!("{raw:?} leads outside {place}"),
+            ));
         };
-        if self.forbidden.iter().any(|f| canonical.starts_with(f)) {
-            return Err((DENIED, format!("{raw:?} is never readable by modules")));
+        if self.forbidden(&canonical) {
+            return Err(never());
         }
         let Some(inside) = relative_string(inside) else {
-            return Err((
+            return Err(Refused::new(
                 INVALID_PATH,
                 format!("{raw:?} resolves to a non-UTF-8 path"),
             ));
         };
         if inside != rel && !scope.granted(&inside, want) {
-            return Err((
-                DENIED,
+            return Err(Refused::ungranted(
+                GrantKind::Read,
                 format!("{raw:?} links to {inside:?}, which no read grant covers"),
             ));
         }
@@ -1185,11 +1253,17 @@ impl State {
 
     /// [`State::error`] for a call that reads `path`, or an environment variable without
     /// one, which also records a denial.
-    fn refuse(&mut self, path: Option<&str>, code: i64, message: String) -> i64 {
+    fn refuse(&mut self, path: Option<&str>, refused: Refused) -> i64 {
+        let Refused {
+            code,
+            message,
+            grant,
+        } = refused;
         if code == DENIED {
             self.outcome.denied.push(Denial {
                 path: path.map(str::to_owned),
                 message: message.clone(),
+                grant,
             });
         }
         self.error(code, message)
@@ -1256,15 +1330,22 @@ fn kind(meta: &std::fs::Metadata) -> Kind {
 }
 
 /// The bytes of a granted file, if no more than `left` bytes of read quota remain.
-fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, (i64, String)> {
+fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, Refused> {
     let (_, path) = sandbox.resolve(raw, Want::File)?;
     let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if len > left {
-        return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+        return Err(Refused::new(
+            QUOTA,
+            format!("reading {raw:?} exceeds the read quota"),
+        ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| (NOT_FOUND, format!("reading {raw:?}: {e}")))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| Refused::new(NOT_FOUND, format!("reading {raw:?}: {e}")))?;
     if bytes.len() as u64 > left {
-        return Err((QUOTA, format!("reading {raw:?} exceeds the read quota")));
+        return Err(Refused::new(
+            QUOTA,
+            format!("reading {raw:?} exceeds the read quota"),
+        ));
     }
     Ok(bytes)
 }
@@ -1286,12 +1367,12 @@ fn read(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
             });
             give(caller, &bytes)
         }
-        Err((code, message)) => {
+        Err(refused) => {
             state.outcome.trace.push(Observation::Read {
                 path: raw.to_owned(),
-                answer: Answer::Error(code),
+                answer: Answer::Error(refused.code),
             });
-            Ok(state.refuse(Some(raw), code, message))
+            Ok(state.refuse(Some(raw), refused))
         }
     }
 }
@@ -1303,11 +1384,14 @@ struct ListEntry {
 }
 
 /// The JSON entry list of a granted directory.
-fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, (i64, String)> {
+fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, Refused> {
     let (rel, path) = sandbox.resolve(raw, Want::Dir)?;
-    let io = |e: io::Error| (NOT_FOUND, format!("listing {raw:?}: {e}"));
+    let io = |e: io::Error| Refused::new(NOT_FOUND, format!("listing {raw:?}: {e}"));
     if !path.is_dir() {
-        return Err((INVALID_PATH, format!("{raw:?} is not a directory")));
+        return Err(Refused::new(
+            INVALID_PATH,
+            format!("{raw:?} is not a directory"),
+        ));
     }
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(io)? {
@@ -1321,7 +1405,7 @@ fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, (i64, String)> {
             format!("{rel}/{name}")
         };
         let full = path.join(&name);
-        if sandbox.forbidden.iter().any(|f| full.starts_with(f)) {
+        if sandbox.forbidden(&full) {
             continue;
         }
         let kind = std::fs::metadata(&full)
@@ -1338,7 +1422,7 @@ fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, (i64, String)> {
         entries.push(ListEntry { name, kind });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    musli::json::to_vec(&entries).map_err(|e| (INVALID_PATH, e.to_string()))
+    musli::json::to_vec(&entries).map_err(|e| Refused::new(INVALID_PATH, e.to_string()))
 }
 
 fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
@@ -1347,7 +1431,7 @@ fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     let state = caller.data_mut();
     let answer = match &result {
         Ok(bytes) => Answer::Sha256(sha256(bytes)),
-        Err((code, _)) => Answer::Error(*code),
+        Err(refused) => Answer::Error(refused.code),
     };
     state.outcome.trace.push(Observation::List {
         path: raw.to_owned(),
@@ -1355,16 +1439,20 @@ fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
     });
     match result {
         Ok(bytes) => give(caller, &bytes),
-        Err((code, message)) => Ok(state.refuse(Some(raw), code, message)),
+        Err(refused) => Ok(state.refuse(Some(raw), refused)),
     }
 }
 
-fn stat_path(sandbox: &Sandbox, raw: &str) -> Result<Stat, (i64, String)> {
+fn stat_path(sandbox: &Sandbox, raw: &str) -> Result<Stat, Refused> {
     let (rel, path) = sandbox.resolve(raw, Want::Any)?;
-    let meta = std::fs::metadata(&path).map_err(|e| (NOT_FOUND, format!("stat {raw:?}: {e}")))?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| Refused::new(NOT_FOUND, format!("stat {raw:?}: {e}")))?;
     let want = if meta.is_dir() { Want::Dir } else { Want::File };
     if !sandbox.granted(&rel, want) {
-        return Err((DENIED, format!("{raw:?} is not covered by a read grant")));
+        return Err(Refused::ungranted(
+            GrantKind::Read,
+            format!("{raw:?} is not covered by a read grant"),
+        ));
     }
     Ok(Stat {
         kind: kind(&meta),
@@ -1380,7 +1468,7 @@ fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
         path: raw.to_owned(),
         answer: match &result {
             Ok(stat) => Answer::Stat(*stat),
-            Err((code, _)) => Answer::Error(*code),
+            Err(refused) => Answer::Error(refused.code),
         },
     });
     match result {
@@ -1388,15 +1476,18 @@ fn stat(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
             let bytes = musli::json::to_vec(&stat).map_err(wasmtime::Error::msg)?;
             give(caller, &bytes)
         }
-        Err((code, message)) => Ok(state.refuse(Some(raw), code, message)),
+        Err(refused) => Ok(state.refuse(Some(raw), refused)),
     }
 }
 
-fn env_var(sandbox: &Sandbox, name: &str) -> Result<String, (i64, String)> {
+fn env_var(sandbox: &Sandbox, name: &str) -> Result<String, Refused> {
     if !sandbox.env.iter().any(|n| n == name) {
-        return Err((DENIED, format!("${name} is not covered by an env grant")));
+        return Err(Refused::ungranted(
+            GrantKind::Env,
+            format!("${name} is not covered by an env grant"),
+        ));
     }
-    (sandbox.lookup)(name).ok_or_else(|| (NOT_FOUND, format!("${name} is not set")))
+    (sandbox.lookup)(name).ok_or_else(|| Refused::new(NOT_FOUND, format!("${name} is not set")))
 }
 
 fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
@@ -1407,12 +1498,12 @@ fn env(caller: &mut Caller<'_, State>, name: &str) -> wasmtime::Result<i64> {
         name: name.to_owned(),
         answer: match &result {
             Ok(value) => Answer::Sha256(sha256(value.as_bytes())),
-            Err((code, _)) => Answer::Error(*code),
+            Err(refused) => Answer::Error(refused.code),
         },
     });
     match result {
         Ok(value) => give(caller, value.as_bytes()),
-        Err((code, message)) => Ok(state.refuse(None, code, message)),
+        Err(refused) => Ok(state.refuse(None, refused)),
     }
 }
 

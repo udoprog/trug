@@ -52,16 +52,27 @@ fn run_cached(cache: &Cache, root: &Path, wasm: &[u8], grants: &Grants) -> (Vec<
 }
 
 fn run_in(cache: &Cache, sandbox: Sandbox, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
+    run_declared(cache, sandbox, wasm, grants, Abi::new(1, 0)).unwrap()
+}
+
+/// As [`run_in`], for a module whose metadata declares `abi`.
+fn run_declared(
+    cache: &Cache,
+    sandbox: Sandbox,
+    wasm: &[u8],
+    grants: &Grants,
+    abi: Abi,
+) -> Result<(Vec<u8>, bool), module::Error> {
     let sandbox = Arc::new(sandbox);
-    let key = cache_key(wasm, b"{}", grants, &Limits::default());
+    let key = cache_key(wasm, abi, b"{}", grants, &Limits::default());
     if let Some(outcome) = cache.lookup(&key, &sandbox) {
-        return (outcome.files["out.txt"].clone(), true);
+        return Ok((outcome.files["out.txt"].clone(), true));
     }
-    let runtime = Runtime::new(None).unwrap();
-    let loaded = runtime.load("copier", wasm).unwrap();
-    let outcome = runtime.run(&loaded, &sandbox, b"{}").unwrap();
+    let runtime = Runtime::new(None)?;
+    let loaded = runtime.load("copier", wasm)?.declared(abi);
+    let outcome = runtime.run(&loaded, &sandbox, b"{}")?;
     cache.store(&key, &outcome);
-    (outcome.files["out.txt"].clone(), false)
+    Ok((outcome.files["out.txt"].clone(), false))
 }
 
 #[test]
@@ -122,6 +133,26 @@ fn cache_hits_until_an_observed_file_or_a_grant_changes() {
 }
 
 #[test]
+fn a_cached_run_does_not_hide_a_wrong_declared_abi() {
+    let root = temp("declared-abi");
+    let cache = Cache::new(root.join("cache"));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "one").unwrap();
+    let wasm = copier();
+    let granted = grants(&["a.txt"]);
+    let run = |abi| {
+        let sandbox = Sandbox::new(&project, &granted).unwrap();
+        run_declared(&cache, sandbox, &wasm, &granted, abi)
+    };
+    assert_eq!(run(Abi::new(1, 0)).unwrap(), (b"one".to_vec(), false));
+    assert_eq!(run(Abi::new(1, 0)).unwrap(), (b"one".to_vec(), true));
+    let error = run(Abi::new(1, 1)).unwrap_err().to_string();
+    assert!(error.contains("its metadata declares ABI 1.1"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_missing_file_that_appears_misses_the_cache() {
     let root = temp("appears");
     let cache = Cache::new(root.join("cache"));
@@ -146,21 +177,21 @@ fn a_missing_file_that_appears_misses_the_cache() {
 }
 
 #[test]
-fn keys_cover_the_input_grants_and_limits() {
+fn keys_cover_what_a_run_depends_on() {
     let wasm = copier();
-    let g = grants(&["a.txt"]);
-    let base = cache_key(&wasm, b"{}", &g, &Limits::default());
-    assert_ne!(base, cache_key(&wasm, b"{\"a\":1}", &g, &Limits::default()));
-    assert_ne!(
-        base,
-        cache_key(&wasm, b"{}", &grants(&["b.txt"]), &Limits::default())
-    );
-    let limits = Limits {
+    let key = |abi, input: &[u8], read, limits| cache_key(&wasm, abi, input, &grants(read), limits);
+    let abi = Abi::new(1, 0);
+    let limits = Limits::default();
+    let fewer = Limits {
         write_files: 1,
-        ..Limits::default()
+        ..limits
     };
-    assert_ne!(base, cache_key(&wasm, b"{}", &g, &limits));
-    assert_eq!(base, cache_key(&wasm, b"{}", &g, &Limits::default()));
+    let base = key(abi, b"{}", &["a.txt"], &limits);
+    assert_eq!(base, key(abi, b"{}", &["a.txt"], &limits));
+    assert_ne!(base, key(Abi::new(1, 1), b"{}", &["a.txt"], &limits));
+    assert_ne!(base, key(abi, b"{\"a\":1}", &["a.txt"], &limits));
+    assert_ne!(base, key(abi, b"{}", &["b.txt"], &limits));
+    assert_ne!(base, key(abi, b"{}", &["a.txt"], &fewer));
 }
 
 #[test]
@@ -394,7 +425,7 @@ fn the_cache_replays_includes() {
     let wasm = includer();
     let granted = grants(&["a.txt"]);
     let sandbox = Arc::new(Sandbox::new(&project, &granted).unwrap());
-    let key = cache_key(&wasm, b"{}", &granted, &Limits::default());
+    let key = cache_key(&wasm, Abi::new(1, 1), b"{}", &granted, &Limits::default());
     assert!(cache.lookup(&key, &sandbox).is_none());
 
     let runtime = Runtime::new(None).unwrap();

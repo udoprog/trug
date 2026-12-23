@@ -284,10 +284,12 @@ what the cache records (section 5).
   write quotas like a file. trug does not read it beyond checking it is UTF-8.
 - **Denials** fail the call, not the build. The module decides what to do
   with the error. trug also lists each denied path in the build report
-  ("module X was denied `docs/a.md`; grant it with `read = [...]`"), so a
-  missing grant is easy to spot. A denied path which doesn't exist is left
-  out: a grant would not change what the module gets, and a module may look
-  for an optional folder.
+  ("module X was denied: "docs/a.md" is not covered by a read grant; grant it
+  with `read = [...]` in its [[module]]"), so a missing grant is easy to spot.
+  The grant is named only where one would help, so not for a path which is
+  never readable or leads outside the root. A denied path which doesn't exist
+  is left out: a grant would not change what the module gets, and a module may
+  look for an optional folder.
 - **Limits**: wasmtime fuel (a run that takes too long fails the build with
   "out of fuel"), a memory limit through `StoreLimits` (256 MiB), and quotas
   on the context: 64 MiB read in total, 64 MiB written, 1000 files written.
@@ -493,9 +495,9 @@ without breaking anything.
 - **Compiled code:** `Module::serialize`, keyed by the wasm's sha256, under
   `$TRUG_CACHE_DIR/modules/compiled/`.
 - **Outputs: a verified trace.** A run is keyed by the sha256 of the ABI
-  version, the wasm's sha256, the canonical input JSON (config, package,
-  release), and the module's grants and limits. While the module runs, the
-  context records every observation in order:
+  version, the wasm's sha256, the ABI its metadata declares, the canonical
+  input JSON (config, package, release), and the module's grants and limits.
+  While the module runs, the context records every observation in order:
 
   | call | recorded |
   |---|---|
