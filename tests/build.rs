@@ -2,8 +2,13 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use common::fixture;
+
+/// Held by each test of a full-app copy: they build one package into one target dir, so one's
+/// cargo would replace the other's wasm.
+static FULL_APP: Mutex<()> = Mutex::new(());
 
 fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests")
@@ -45,6 +50,7 @@ fn listing(dir: &Path) -> Vec<String> {
 #[test]
 #[ignore]
 fn full_app_dist_layout() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
     let root = work_dir().join("full");
     let _ = std::fs::remove_dir_all(&root);
     copy_dir(&fixture("dep-a"), &root.join("dep-a"));
@@ -274,6 +280,7 @@ fn json_reports_cargo_progress_and_diagnostics() {
 #[test]
 #[ignore]
 fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
     let root = work_dir().join("serve-inputs");
     let _ = std::fs::remove_dir_all(&root);
     copy_dir(&fixture("dep-a"), &root.join("dep-a"));
@@ -338,6 +345,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 #[test]
 #[ignore]
 fn serve_rebuilds_the_app_when_an_included_manual_changes() {
+    let _lock = FULL_APP.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = work_dir().join("serve-manual");
     let _ = std::fs::remove_dir_all(&root);
