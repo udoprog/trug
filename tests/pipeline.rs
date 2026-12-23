@@ -366,6 +366,47 @@ fn a_dist_written_with_dots_is_no_hooks_input() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_package_with_several_binaries_says_which_is_the_app() {
+    setup();
+    let root = work_dir().join("pipeline-binaries");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src/bin")).unwrap();
+    for name in ["admin", "web"] {
+        std::fs::write(root.join(format!("src/bin/{name}.rs")), "fn main() {}").unwrap();
+    }
+    std::fs::write(
+        root.join("index.html"),
+        "<link data-trug rel=\"rust\" href=\"Cargo.toml\">",
+    )
+    .unwrap();
+    let build = |default_run: &str| {
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"two-bins\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 {default_run}\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_trug"))
+            .current_dir(&root)
+            .args(["--color", "never", "build", "--offline"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let error = build("");
+    assert!(error.contains("several binaries (admin, web)"), "{error}");
+    assert!(error.contains("default-run"), "{error}");
+    // Past the choice, it fails for want of the wasm-bindgen crate.
+    let error = build("default-run = \"web\"");
+    assert!(!error.contains("several binaries"), "{error}");
+    assert!(error.contains("wasm-bindgen"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Held by each full-app test: their copies build the same package into one target dir, so
 /// one's cargo would replace the other's wasm.
 static FULL_APP: Mutex<()> = Mutex::new(());

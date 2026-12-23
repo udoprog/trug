@@ -50,7 +50,8 @@ neither is a static site: the cargo, wasm-bindgen and wasm-opt steps are
 skipped and no loader is written.
 
 The crate must depend on `wasm-bindgen` and build a `cdylib` or a binary; a
-`cdylib` wins when it has both.
+`cdylib` wins when it has both. Of several binaries, the app is the one that
+`default-run` in the crate's `[package]` names; without it the build fails.
 
 ## scss
 

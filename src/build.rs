@@ -929,7 +929,10 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let built = cargo_build(&query, request, &include_dir);
+                                let default_run =
+                                    module_metadata_package(&query, Some(&**metadata))
+                                        .and_then(|package| package.default_run.as_deref());
+                                let built = cargo_build(&query, request, &include_dir, default_run);
                                 let (inputs, found) =
                                     cargo_inputs(metadata, built.as_ref().ok().map(|b| &b.wasm));
                                 seen.inputs = inputs;
@@ -2176,7 +2179,13 @@ struct Built {
     out_dirs: Vec<(PackageId, PathBuf)>,
 }
 
-fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Result<Built, Error> {
+/// Runs `cargo build`; `default_run` is the app package's.
+fn cargo_build(
+    query: &Query,
+    request: &BuildRequest,
+    include_dir: &Path,
+    default_run: Option<&str>,
+) -> Result<Built, Error> {
     let manifest = query
         .manifest_path
         .as_ref()
@@ -2259,8 +2268,8 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
     let ansi = request.color;
     let mut errors = String::new();
     let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
-    let mut wasm = None;
-    let mut found_cdylib = false;
+    let mut cdylib = None;
+    let mut bins = BTreeMap::new();
     let mut out_dirs = Vec::new();
     for message in Message::parse_stream(stdout).flatten() {
         let artifact = match message {
@@ -2298,16 +2307,18 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
         };
         let same = std::fs::canonicalize(&artifact.manifest_path).is_ok_and(|path| path == wanted);
         let kinds = |wanted: &str| artifact.target.kind.iter().any(|k| k.to_string() == wanted);
-        let is_cdylib = kinds("cdylib");
         if same
-            && (is_cdylib || (kinds("bin") && !found_cdylib))
             && let Some(file) = artifact
                 .filenames
                 .iter()
                 .find(|f| f.extension() == Some("wasm"))
         {
-            found_cdylib = is_cdylib;
-            wasm = Some(file.clone().into_std_path_buf());
+            let file = file.clone().into_std_path_buf();
+            if kinds("cdylib") {
+                cdylib = Some(file);
+            } else if kinds("bin") {
+                bins.insert(artifact.target.name, file);
+            }
         }
     }
     let status = child
@@ -2321,13 +2332,36 @@ fn cargo_build(query: &Query, request: &BuildRequest, include_dir: &Path) -> Res
             output: errors,
         });
     }
-    let wasm = wasm.ok_or_else(|| {
-        cargo_error(format!(
-            "{} builds no wasm cdylib or bin; add crate-type = [\"cdylib\"] to its [lib]",
-            manifest.display()
-        ))
-    })?;
+    let wasm = app_wasm(cdylib, bins, default_run)
+        .map_err(|why| cargo_error(format!("{} {why}", manifest.display())))?;
     Ok(Built { wasm, out_dirs })
+}
+
+/// Which of the package's wasm files is the app: its cdylib, else its only binary, else the
+/// one `default-run` names. Fails with what the package does instead.
+fn app_wasm(
+    cdylib: Option<PathBuf>,
+    mut bins: BTreeMap<String, PathBuf>,
+    default_run: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(wasm) = cdylib {
+        return Ok(wasm);
+    }
+    if let Some(wasm) = default_run.and_then(|name| bins.remove(name)) {
+        return Ok(wasm);
+    }
+    let names = bins.keys().cloned().collect::<Vec<_>>().join(", ");
+    let mut files = bins.into_values();
+    match (files.next(), files.next()) {
+        (Some(wasm), None) => Ok(wasm),
+        (None, _) => Err(
+            "builds no wasm cdylib or bin; add crate-type = [\"cdylib\"] to its [lib]".to_owned(),
+        ),
+        _ => Err(format!(
+            "builds several binaries ({names}); name the app's with default-run = \"<name>\" in \
+             its [package]"
+        )),
+    }
 }
 
 /// Counts the units the cargo step finishes, as cargo's progress bar does.
@@ -3244,6 +3278,34 @@ mod tests {
             assert!(error.contains("app/up: links to"), "{error}");
         }
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn the_app_is_the_cdylib_the_only_binary_or_the_default_one() {
+        let bins = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), PathBuf::from(name)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let two = || bins(&["web", "admin"]);
+        let path = |name: &str| Ok(PathBuf::from(name));
+        assert_eq!(
+            app_wasm(Some("lib".into()), two(), Some("web")),
+            path("lib")
+        );
+        assert_eq!(app_wasm(None, bins(&["web"]), None), path("web"));
+        assert_eq!(app_wasm(None, two(), Some("web")), path("web"));
+        assert_eq!(app_wasm(None, two(), Some("admin")), path("admin"));
+        for default_run in [None, Some("other")] {
+            let error = app_wasm(None, two(), default_run).unwrap_err();
+            assert!(error.contains("several binaries (admin, web)"), "{error}");
+        }
+        assert!(
+            app_wasm(None, bins(&[]), None)
+                .unwrap_err()
+                .contains("no wasm")
+        );
     }
 
     #[test]
