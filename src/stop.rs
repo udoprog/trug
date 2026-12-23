@@ -113,8 +113,9 @@ impl Stop {
         self.spawn(command)?.wait()
     }
 
-    /// Runs `command` as [`Command::output`] does.
+    /// Runs `command` as [`Command::output`] does, without any input.
     pub(crate) fn output(&self, command: &mut Command) -> io::Result<Output> {
+        command.stdin(Stdio::null());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut running = self.spawn(command)?;
         let (stdout, stderr) = (running.stdout.take(), running.stderr.take());
