@@ -90,9 +90,11 @@ build resolved it.
 /* widgets #{f.$version} */
 ```
 
-Enabled features come from Cargo's dependency resolution via `cargo metadata`,
-run with the app's Cargo flags, so they match what `cargo tree -e features`
-reports for that build (`default` is included when default features are on).
+Enabled features come from Cargo's dependency resolution, run with the app's
+Cargo flags, so they match what `cargo tree -e normal -f "{p} {f}"` reports for
+the app's package (`default` is included when default features are on). What
+only another workspace member or a dev-dependency enables is left out. For a
+virtual manifest, which names no one app, the features of every member count.
 
 ## Output
 

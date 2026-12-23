@@ -106,7 +106,7 @@ It has `f.$features` (a map of the enabled features to `true`),
 `f.enabled($name)`, and the crate's `f.$name` and `f.$version`.
 
 Enabled features come from Cargo, resolved with the same flags as your app
-build (matching `cargo tree -e features`). Pass your Cargo feature flags to trug
+build (matching `cargo tree -e normal -f "{p} {f}"`). Pass your Cargo feature flags to trug
 (`-F`, `--no-default-features`, `--all-features`) and the compiled CSS stays in
 sync with the compiled Rust.
 

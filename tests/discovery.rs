@@ -39,6 +39,28 @@ fn two_versions_are_both_found() {
     assert!(matches!(error, Unresolved::Ambiguous { .. }), "{error}");
 }
 
+/// `cargo metadata` joins the features each member and dev-dependency of a workspace enables.
+#[test]
+fn features_of_the_apps_build_alone() {
+    let features = |member: &str| {
+        let packages = query(&format!("joined/{member}")).packages().unwrap();
+        let lib = packages.iter().find(|p| p.name == "lib").unwrap();
+        lib.features.iter().cloned().collect::<Vec<_>>()
+    };
+    // Its neighbour `b` enables `table`, and its own dev-dependency `chart`.
+    assert_eq!(features("a"), ["base", "default"]);
+    assert_eq!(features("b"), ["base", "default", "table"]);
+    // Through a dependency, under the app's own flag.
+    let mut on = query("joined/a");
+    on.features = vec!["chart".to_owned()];
+    let packages = on.packages().unwrap();
+    let lib = packages.iter().find(|p| p.name == "lib").unwrap();
+    assert_eq!(
+        lib.features.iter().collect::<Vec<_>>(),
+        ["base", "chart", "default"]
+    );
+}
+
 #[test]
 fn names_normalise() {
     assert_eq!(normalize("custom_b"), "custom-b");

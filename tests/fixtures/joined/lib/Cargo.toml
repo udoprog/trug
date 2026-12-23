@@ -1,0 +1,12 @@
+[package]
+name = "lib"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["base"]
+base = []
+chart = []
+table = []
+
+[package.metadata.trug]

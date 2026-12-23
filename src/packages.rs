@@ -252,6 +252,8 @@ impl From<cargo_metadata::Error> for Error {
 }
 
 impl Query {
+    /// The app's dependency graph, with the features its build enables on each package it
+    /// reaches through normal dependencies.
     pub fn metadata(&self) -> Result<Metadata, Error> {
         let mut command = MetadataCommand::new();
         if let Some(path) = &self.manifest_path {
@@ -277,11 +279,123 @@ impl Query {
             other.push("--offline".to_owned());
         }
         command.other_options(other);
-        Ok(command.exec()?)
+        let mut metadata = command.exec()?;
+        self.narrow_features(&mut metadata)?;
+        Ok(metadata)
+    }
+
+    /// `cargo metadata` joins the features every workspace member and dev-dependency enables;
+    /// `cargo tree` resolves those of one package's build. It is asked only when a package
+    /// shipping styles has features, and there is one app: not for a virtual manifest.
+    fn narrow_features(&self, metadata: &mut Metadata) -> Result<(), Error> {
+        let ships = |package: &Package| {
+            let table = package.metadata.get(METADATA_KEY);
+            table.is_some_and(crate::modules::ships_styles) && !package.features.is_empty()
+        };
+        let Some(resolve) = &mut metadata.resolve else {
+            return Ok(());
+        };
+        let Some(root) = &resolve.root else {
+            return Ok(());
+        };
+        if !metadata.packages.iter().any(ships) {
+            return Ok(());
+        }
+        let tree = self.tree(root)?;
+        let mut enabled = BTreeMap::<&PackageId, BTreeSet<&str>>::new();
+        for line in tree.lines() {
+            let Some((package, features)) = line.split_once('|') else {
+                continue;
+            };
+            // Marks a package listed before.
+            let features = features.strip_suffix(" (*)").unwrap_or(features);
+            // Built for the host too, a package is listed with those features as well.
+            for package in tree_packages(package, &metadata.packages) {
+                let enabled = enabled.entry(&package.id).or_default();
+                enabled.extend(features.split(',').filter(|feature| !feature.is_empty()));
+            }
+        }
+        for node in &mut resolve.nodes {
+            if let Some(enabled) = enabled.get(&node.id) {
+                node.features
+                    .retain(|feature| enabled.contains(feature.as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    /// `cargo tree`'s `package|features` lines for the build of `root`.
+    fn tree(&self, root: &PackageId) -> Result<String, Error> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut command = std::process::Command::new(cargo);
+        command.args(["tree", "--edges", "normal", "--prefix", "none"]);
+        command.args(["--format", "{p}|{f}", "--color", "never"]);
+        command.args(["--package", &root.repr]);
+        if let Some(path) = &self.manifest_path {
+            command.arg("--manifest-path").arg(path);
+        }
+        if let Some(target) = &self.target {
+            command.args(["--target", target]);
+        }
+        if !self.features.is_empty() {
+            command.args(["--features", &self.features.join(",")]);
+        }
+        for (on, flag) in [
+            (self.all_features, "--all-features"),
+            (self.no_default_features, "--no-default-features"),
+            (self.locked, "--locked"),
+            (self.offline, "--offline"),
+        ] {
+            if on {
+                command.arg(flag);
+            }
+        }
+        let output = command
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(cargo_metadata::Error::Io)?;
+        if !output.status.success() {
+            let stderr = format!("cargo tree: {}", String::from_utf8_lossy(&output.stderr));
+            return Err(cargo_metadata::Error::CargoMetadata { stderr }.into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn packages(&self) -> Result<Packages, Error> {
         style_packages(&self.metadata()?)
+    }
+}
+
+/// The packages `text`, as `cargo tree` names one (`name v1.0.0 (source)`), stands for: one,
+/// or each by that name and version when its source tells none of them apart.
+fn tree_packages<'m>(text: &str, packages: &'m [Package]) -> Vec<&'m Package> {
+    let mut words = text.splitn(3, ' ');
+    let (Some(name), Some(version)) = (words.next(), words.next()) else {
+        return Vec::new();
+    };
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let source = words.next().unwrap_or_default();
+    let source = source.strip_prefix("(proc-macro)").unwrap_or(source).trim();
+    let source = source
+        .strip_prefix('(')
+        .and_then(|source| source.strip_suffix(')'));
+    let named: Vec<&Package> = packages
+        .iter()
+        .filter(|p| p.name.as_str() == name && p.version.to_string() == version)
+        .collect();
+    let same = |package: &&&Package| match (&package.source, source) {
+        // The app's directory, or a shortened revision.
+        (None, Some(dir)) => package.manifest_path.parent().is_some_and(|d| d == dir),
+        (Some(from), Some(url)) => from
+            .repr
+            .strip_prefix("git+")
+            .is_some_and(|from| from.starts_with(url)),
+        (Some(from), None) => from.is_crates_io(),
+        (None, None) => false,
+    };
+    match named.iter().find(same) {
+        Some(package) => vec![package],
+        None => named,
     }
 }
 
@@ -711,6 +825,53 @@ mod tests {
         // From a package that depends on neither, the tie stands.
         let w1 = by(&packages, "w", "1.0.0");
         assert!(packages.resolve("x", Some(w1)).is_err());
+    }
+
+    #[test]
+    fn packages_as_cargo_tree_names_them() {
+        let json = std::fs::read_to_string(two().join("metadata.json")).unwrap();
+        let mut metadata: cargo_metadata::Metadata =
+            serde_json::from_str(&json.replace("{two}", "/two")).unwrap();
+        let x1 = metadata
+            .packages
+            .iter()
+            .position(|p| p.name.as_str() == "x" && p.version.major == 1)
+            .unwrap();
+        // The same crate from a git fork and from crates.io.
+        for (id, source) in [
+            ("git", "git+https://example.com/x?branch=a#0123456789abcdef"),
+            (
+                "crates.io",
+                "registry+https://github.com/rust-lang/crates.io-index",
+            ),
+        ] {
+            let mut package = metadata.packages[x1].clone();
+            package.id.repr = id.into();
+            package.source = Some(cargo_metadata::Source {
+                repr: source.into(),
+            });
+            metadata.packages.push(package);
+        }
+        let ids = |text: &str| -> Vec<&str> {
+            super::tree_packages(text, &metadata.packages)
+                .iter()
+                .map(|p| p.id.repr.as_str())
+                .collect()
+        };
+        let path = "path+file:///two/x1#x@1.0.0";
+        assert_eq!(ids("x v1.0.0 (/two/x1)"), [path]);
+        assert_eq!(ids("x v1.0.0 (proc-macro) (/two/x1)"), [path]);
+        assert_eq!(
+            ids("x v1.0.0 (https://example.com/x?branch=a#01234567)"),
+            ["git"]
+        );
+        assert_eq!(ids("x v1.0.0"), ["crates.io"]);
+        assert_eq!(
+            ids("x v1.0.0 (registry `other`)"),
+            [path, "git", "crates.io"]
+        );
+        assert_eq!(ids("x v3.0.0"), [""; 0]);
+        assert_eq!(ids(""), [""; 0]);
     }
 
     #[test]
