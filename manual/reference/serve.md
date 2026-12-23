@@ -162,8 +162,9 @@ also after a rebuild.
   when cargo fails. Grants are watched from the start, before the module has
   run, so a module that fails on the first build rebuilds once you fix its
   input. Files are watched through their directory, so editors that replace
-  a file are seen. A path that does not exist yet is watched through its
-  nearest existing directory, so creating it rebuilds.
+  a file are seen. A path that does not exist is watched through its nearest
+  existing directory, so creating it rebuilds, also after it was deleted. A
+  directory that can't be watched is named in a warning.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
   in the project root, the app's cargo target directory, the `outputs` of
   `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`. Paths git
@@ -174,8 +175,11 @@ also after a rebuild.
   stopped, differs from what was last seen. Rewriting a file with the same bytes
   is not a change, and neither is a temporary file which is gone by then.
 - **When it rebuilds:** after `debounce_ms` (200) of quiet following a change.
-  One build runs at a time; changes during a build queue one more build,
-  however many there were.
+  Changes no step reads don't prolong the wait for one that a step does, and it
+  is never longer than ten times `debounce_ms`. One build runs at a time;
+  changes during a build, the first one included, queue one more build, however
+  many there were. If the system reports that it lost track of changes, the
+  steps are checked as after any change.
 - **What a rebuild runs:** only the steps whose inputs (the list above, by
   content), configuration or upstream output changed; the rest reuse their
   last output, named after `reused` in the build's line. A hook with `inputs` runs only when

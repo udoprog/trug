@@ -111,6 +111,32 @@ fn a_stylesheet_over_budget_fails_the_build() {
     builder.pipeline.build().unwrap();
 }
 
+#[test]
+fn only_what_changed_since_it_was_read_is_stale() {
+    setup();
+    let root = styled_page("stale", "");
+    let file = ConfigFile {
+        path: root.join("Trug.toml"),
+        dist: None,
+        optional: false,
+    };
+    let mut builder = Builder::new(&root, Config::default());
+    builder.pipeline = Pipeline::new(builder.request.clone()).with_config_file(file);
+    // Written just before the build, as after a checkout.
+    for name in ["index.html", "main.scss", "Trug.toml"] {
+        let text = std::fs::read(root.join(name)).unwrap();
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    builder.pipeline.build().unwrap();
+    assert_eq!(builder.pipeline.stale(), [] as [PathBuf; 0]);
+    for name in ["Trug.toml", "index.html", "main.scss"] {
+        let text = std::fs::read_to_string(root.join(name)).unwrap();
+        std::fs::write(root.join(name), text + "\n").unwrap();
+    }
+    let stale = ["Trug.toml", "index.html", "main.scss"].map(|name| root.join(name));
+    assert_eq!(builder.pipeline.stale(), stale);
+}
+
 /// A pipeline over `root` and the steps it started, drained by [`Builder::build`].
 struct Builder {
     request: BuildRequest,

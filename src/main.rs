@@ -910,6 +910,18 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
             dist: Some(dist),
             ..file
         });
+    // Started first, so that an edit made while the first build runs is built after it.
+    let watching = if no_watch {
+        None
+    } else {
+        let watching = Watching::new(pipeline.request(), ignore, out)?;
+        // A file the build writes outside dist is no source change.
+        pipeline.on_write({
+            let handle = watching.handle.clone();
+            move |path, bytes| handle.expect_write(path, bytes)
+        });
+        Some(watching)
+    };
     // With watching, a failed first build is shown like any failed rebuild, and the
     // server waits for a fix; without it, nothing could ever fix it.
     let (public_url, observed, metadata, failed) = match pipeline.build() {
@@ -937,22 +949,21 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
         site.notify_error(detail);
     }
     let root = pipeline.request().root.clone();
-    let watcher = if no_watch {
-        None
-    } else {
-        Some(start_watch(
+    let watcher = match watching {
+        None => None,
+        Some(watching) => Some(start_watch(
+            watching,
             pipeline,
             Fixed {
                 config: startup,
                 dist_flag,
                 public_url: public_url.clone(),
             },
-            ignore,
             &observed,
             metadata,
             site.clone(),
             out.clone(),
-        )?)
+        )?),
     };
     let mut watching = watcher.as_ref().map_or_else(Vec::new, |(_, paths)| {
         paths
@@ -1125,7 +1136,6 @@ impl WatchSettings {
             Some(list) => list.iter().map(|p| self.root.join(p)).collect(),
             None => vec![self.root.clone()],
         };
-        roots.retain(|path| path.exists());
         roots.sort();
         roots.dedup();
         roots
@@ -1198,58 +1208,100 @@ fn rebuild_for(
     }
 }
 
+/// The watcher before the first build, which keeps what changes until [`start_watch`].
+struct Watching {
+    settings: WatchSettings,
+    /// The `[watch]` and `[[hooks]]` it was set up from.
+    watch: trug::config::Watch,
+    hooks: Vec<trug::config::Hook>,
+    roots: Vec<PathBuf>,
+    handle: trug::watch::WatchHandle,
+    prepared: trug::watch::Prepared,
+}
+
+impl Watching {
+    fn new(
+        request: &trug::build::BuildRequest,
+        flags: Vec<String>,
+        out: &Out,
+    ) -> Result<Self, trug::watch::Error> {
+        let root = &request.root;
+        let config = &request.config;
+        let dist = config.paths(root).dist;
+        let settings = WatchSettings {
+            root: root.clone(),
+            ignored: vec![
+                dist.clone(),
+                trug::dist::real(&dist),
+                root.join("target"),
+                root.join(".git"),
+                trug::modules::target_dir(root, &request.query),
+            ],
+            dist,
+            flags,
+        };
+        let roots = settings.roots(&config.watch);
+        let handle = trug::watch::WatchHandle::default();
+        let prepared = trug::watch::Prepared::new(trug::watch::WatchRequest {
+            paths: roots.clone(),
+            ignore: settings.ignore(&config.watch, &config.hooks)?,
+            debounce: config.watch.debounce_ms.map_or(
+                trug::watch::DEFAULT_DEBOUNCE,
+                std::time::Duration::from_millis,
+            ),
+            reporter: out.reporter(),
+            handle: handle.clone(),
+        })?;
+        Ok(Self {
+            settings,
+            watch: config.watch.clone(),
+            hooks: config.hooks.clone(),
+            roots,
+            handle,
+            prepared,
+        })
+    }
+}
+
 /// Starts rebuilding on changes; returns the watcher and the paths it watches.
 fn start_watch(
+    watching: Watching,
     mut pipeline: trug::build::Pipeline,
     fixed: Fixed,
-    flags: Vec<String>,
     observed: &trug::Inputs,
     metadata: Option<Arc<cargo_metadata::Metadata>>,
     site: trug::serve::Site,
     out: Out,
 ) -> Result<(trug::watch::Watcher, Vec<PathBuf>), Box<dyn std::error::Error>> {
+    let Watching {
+        mut settings,
+        watch: mut applied,
+        hooks: mut applied_hooks,
+        roots: mut watch,
+        handle,
+        prepared,
+    } = watching;
     let request = pipeline.request().clone();
     let root = request.root.clone();
-    let paths = request.config.paths(&root);
-    let mut ignored = vec![
-        paths.dist.clone(),
-        trug::dist::real(&paths.dist),
-        root.join("target"),
-        root.join(".git"),
-    ];
     // The first build's metadata, or our own when it failed or had no Rust app.
     let target = match metadata {
         Some(metadata) => Some(metadata.target_directory.clone()),
         None => request.query.metadata().ok().map(|m| m.target_directory),
     };
-    if let Some(target) = target {
-        ignored.push(target.into_std_path_buf());
+    if let Some(target) = target.map(|target| target.into_std_path_buf())
+        && !settings.ignored.contains(&target)
+    {
+        settings.ignored.push(target);
+        handle.set_ignore(settings.ignore(&applied, &applied_hooks)?);
     }
-    let settings = WatchSettings {
-        root: root.clone(),
-        dist: paths.dist.clone(),
-        ignored,
-        flags,
-    };
-    let mut applied = pipeline
-        .config_read()
-        .map_or_else(|| request.config.watch.clone(), |c| c.watch.clone());
-    let mut applied_hooks = pipeline
-        .config_read()
-        .map_or_else(|| request.config.hooks.clone(), |c| c.hooks.clone());
-    let mut watch = settings.roots(&applied);
-    let ignore = settings.ignore(&applied, &applied_hooks)?;
     let file = pipeline.config_read_path().map_or_else(
         || trug::config::FILE_NAME.to_owned(),
         |path| shown_path(&settings.root, path),
     );
+    let ignore = settings.ignore(&applied, &applied_hooks)?;
     for warning in trug::watch::lint(&applied, &settings.root, &ignore) {
         out.warning(&format!("{file}: {warning}"));
     }
-    let debounce = applied.debounce_ms.map_or(
-        trug::watch::DEFAULT_DEBOUNCE,
-        std::time::Duration::from_millis,
-    );
     // Trug.lock pins the modules, which may read what they are granted, whether or not they
     // have run yet; declared hooks' inputs may appear under their globs' bases; the rest is
     // what the last build's steps read.
@@ -1260,21 +1312,15 @@ fn start_watch(
         paths.extend(trug::hooks::watch_paths(&config.hooks, &root));
         paths
     };
-    let handle = trug::watch::WatchHandle::default();
-    // A file the build writes outside dist is no source change.
-    pipeline.on_write({
-        let handle = handle.clone();
-        move |path, bytes| handle.expect_write(path, bytes)
-    });
-    let extra = fixed_paths(&request.config);
-    let watcher = trug::watch::Watcher::start(
-        trug::watch::WatchRequest {
-            paths: watch.clone(),
-            ignore,
-            debounce,
-            reporter: out.reporter(),
-            handle: handle.clone(),
-        },
+    watch.extend(handle.add(&fixed_paths(&request.config)));
+    watch.extend(handle.add_inputs(observed));
+    // Those the first build wrote itself, when they weren't there.
+    let is_lock =
+        |path: &PathBuf| path.ends_with("Cargo.lock") || path.ends_with(trug::modules::LOCK_FILE);
+    let mut stale = pipeline.stale();
+    stale.retain(|path| !is_lock(path));
+    prepared.built(stale);
+    let watcher = prepared.run(
         {
             let handle = handle.clone();
             let mut warned: Vec<String> = Vec::new();
@@ -1365,9 +1411,7 @@ fn start_watch(
             }
         },
         || {},
-    )?;
-    watch.extend(handle.add(&extra));
-    watch.extend(handle.add_inputs(observed));
+    );
     Ok((watcher, watch))
 }
 

@@ -1,6 +1,7 @@
 //! Fingerprints of what a build step read, and the record of its last run that `trug serve`
 //! keeps between builds to decide whether the step runs again.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -68,13 +69,36 @@ fn meta(path: &Path) -> Option<Meta> {
     })
 }
 
+pub(crate) fn is_newer(path: &Path, since: SystemTime) -> bool {
+    let mtime = meta(path).and_then(|meta| meta.mtime);
+    mtime.is_some_and(|mtime| mtime >= since)
+}
+
 fn content(path: &Path) -> Option<Hash> {
     std::fs::read(path)
         .ok()
         .map(|bytes| Sha256::digest(bytes).into())
 }
 
+/// Files as they were just before they were read.
+#[derive(Debug, Default)]
+pub(crate) struct Before(BTreeMap<PathBuf, Option<Hash>>);
+
+impl Before {
+    pub fn note(&mut self, path: PathBuf) {
+        let hash = content(&path);
+        self.0.insert(path, hash);
+    }
+
+    /// Those which have changed since.
+    pub fn stale(&self) -> impl Iterator<Item = &PathBuf> {
+        let changed = |(path, hash): &(&PathBuf, &Option<Hash>)| content(path) != **hash;
+        self.0.iter().filter(changed).map(|(path, _)| path)
+    }
+}
+
 /// What is skipped below a tree: build output, staging and version control.
+#[derive(Clone)]
 pub(crate) struct Walk {
     pub skip: Vec<PathBuf>,
     /// Names starting with this are dist's staging siblings.
@@ -86,6 +110,28 @@ impl Walk {
         let name = path.file_name().map(|n| n.to_string_lossy());
         self.skip.iter().any(|dir| path.starts_with(dir))
             || name.is_some_and(|n| n == ".git" || n.starts_with(&self.staging_prefix))
+    }
+
+    /// The files at or below `path` modified at or after `since`.
+    fn newer(&self, path: &Path, since: SystemTime, out: &mut BTreeSet<PathBuf>) {
+        let mut pending = vec![path.to_owned()];
+        while let Some(at) = pending.pop() {
+            let is_dir = at.is_dir();
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if self.skipped(&path) {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    pending.push(path);
+                } else if is_newer(&path, since) {
+                    out.insert(path);
+                }
+            }
+            if !is_dir && is_newer(&at, since) {
+                out.insert(at);
+            }
+        }
     }
 
     /// Every file below `dir` with its metadata, in order; `None` when `dir` is missing.
@@ -258,6 +304,13 @@ impl Stamps {
         Self { entries, racy }
     }
 
+    /// The inputs which are no longer as they were.
+    fn stale(&mut self, walk: &Walk) -> impl Iterator<Item = PathBuf> {
+        self.entries
+            .iter_mut()
+            .filter_map(|(path, _, stamp)| stamp.changed(path, walk).then(|| path.clone()))
+    }
+
     pub fn changed(&mut self, walk: &Walk) -> bool {
         self.racy
             || self
@@ -271,7 +324,7 @@ pub(crate) const RACY_MARGIN: std::time::Duration = std::time::Duration::from_mi
 
 /// A file modified at or after this may be written again without its mtime moving. File times
 /// come from a coarse clock that can lag this one by a tick.
-fn racy_since() -> SystemTime {
+pub(crate) fn racy_since() -> SystemTime {
     SystemTime::now()
         .checked_sub(RACY_MARGIN)
         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -294,6 +347,8 @@ pub(crate) struct Seen {
 #[derive(Debug)]
 struct Record<T> {
     key: Hash,
+    /// When it started.
+    since: SystemTime,
     /// Merged with the last good run's when it failed, so fixing either side rebuilds.
     seen: Seen,
     stamps: Stamps,
@@ -349,6 +404,7 @@ impl<T: Clone> Slot<T> {
         };
         self.0 = Some(Record {
             key,
+            since,
             seen,
             stamps,
             out: result.as_ref().ok().cloned(),
@@ -366,6 +422,28 @@ impl<T> Slot<T> {
         }
     }
 
+    /// Adds the inputs written after both `start` and the start of the step, or changed since it
+    /// ended.
+    pub fn stale(&mut self, walk: &Walk, start: SystemTime, to: &mut BTreeSet<PathBuf>) {
+        let Some(record) = &mut self.0 else {
+            return;
+        };
+        let inputs = &record.seen.inputs;
+        for path in inputs.files.iter().chain(&inputs.trees) {
+            walk.newer(path, record.since.max(start), to);
+        }
+        for path in record.stamps.stale(walk) {
+            // A changed tree is better told by the files in it.
+            if !to
+                .range(path.clone()..)
+                .next()
+                .is_some_and(|to| to.starts_with(&path))
+            {
+                to.insert(path);
+            }
+        }
+    }
+
     /// What the step read in its last run, without what it only watches.
     pub fn inputs(&self) -> Option<&Inputs> {
         self.0.as_ref().map(|r| &r.seen.inputs)
@@ -375,6 +453,59 @@ impl<T> Slot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_changed_during_or_after_a_run_are_stale() {
+        let dir = std::env::temp_dir().join(format!("trug-stamp-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        for name in ["a", "b", "gone", "tree/c", "tree/sub/d"] {
+            std::fs::write(dir.join(name), name).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let inputs = Inputs {
+            files: ["a", "b", "gone"].map(|name| dir.join(name)).into(),
+            trees: [dir.join("tree")].into(),
+            ..Inputs::new()
+        };
+        let stale = |slot: &mut Slot<()>| {
+            let mut stale = BTreeSet::new();
+            slot.stale(&walk(), old, &mut stale);
+            stale
+        };
+        for ok in [true, false] {
+            let mut slot = Slot::default();
+            let result = slot.run(
+                [0; 32],
+                &walk(),
+                |seen| {
+                    seen.inputs = inputs.clone();
+                    if !ok {
+                        std::fs::write(dir.join("a"), "during").unwrap();
+                    }
+                    ok.then_some(()).ok_or(())
+                },
+                |()| [0; 32],
+            );
+            assert_eq!(result.is_ok(), ok);
+            if ok {
+                assert!(stale(&mut slot).is_empty());
+                std::fs::write(dir.join("b"), "after").unwrap();
+                std::fs::write(dir.join("tree/sub/d"), "after").unwrap();
+                std::fs::remove_file(dir.join("gone")).unwrap();
+                let after = ["b", "gone", "tree/sub/d"].map(|name| dir.join(name));
+                assert_eq!(stale(&mut slot), after.into());
+            } else {
+                assert!(stale(&mut slot).contains(&dir.join("a")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn walk() -> Walk {
         Walk {

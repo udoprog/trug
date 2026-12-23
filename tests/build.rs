@@ -299,7 +299,8 @@ fn serve_watches_what_the_steps_read_outside_the_watch_roots() {
     let base = root.join("dep-a/style/_base.scss");
     let partial = std::fs::read_to_string(&base).unwrap();
     std::fs::write(&base, format!("{partial}.a-edited {{ color: teal; }}\n")).unwrap();
-    serve.wait_for("reloaded");
+    let line = serve.wait_for("reloaded");
+    assert!(line.contains("_base.scss"), "{line}");
     let dist = app.join("dist");
     let sheet = listing(&dist)
         .into_iter()

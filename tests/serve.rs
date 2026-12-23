@@ -1409,6 +1409,82 @@ fn setup_errors_come_before_the_first_build() {
     }
 }
 
+/// The directory [`held_hook`] and the test which runs it tell each other in.
+const HELD: &str = "TRUG_TEST_HELD";
+
+/// Not a test: the hook of [`held_page`]. Says it runs, and ends once it is let go.
+#[test]
+#[ignore]
+fn held_hook() {
+    let Some(held) = std::env::var_os(HELD).map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::write(held.join("started"), std::process::id().to_string()).unwrap();
+    for _ in 0..600 {
+        if held.join("go").exists() || !held.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// [`page`] with a hook which runs until `go` is written to the second directory returned.
+fn held_page(
+    name: &str,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::process::Command,
+) {
+    let config = format!(
+        "[[hooks]]\nstage = \"pre_build\"\ncommand = {:?}\n\
+         command_arguments = [\"--exact\", \"held_hook\", \"--ignored\", \"--quiet\"]\n\
+         inputs = [\"index.html\"]\noutputs = []\n",
+        std::env::current_exe().unwrap()
+    );
+    let (dir, mut command) = page(name, &config);
+    let held = dir.with_extension("held");
+    let _ = std::fs::remove_dir_all(&held);
+    std::fs::create_dir_all(&held).unwrap();
+    command.env(HELD, &held).args(["--port", "0"]);
+    (dir, held, command)
+}
+
+/// Waits for a file another process writes, and returns what is in it.
+fn wait_for_file(path: &std::path::Path) -> String {
+    for _ in 0..600 {
+        match std::fs::read_to_string(path) {
+            Ok(text) if !text.is_empty() => return text,
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    panic!("{} was not written", path.display());
+}
+
+#[test]
+fn an_edit_during_the_first_build_is_built() {
+    let (dir, held, command) = held_page("first-edit");
+    let mut serve = common::Serve::spawn(command);
+    wait_for_file(&held.join("started"));
+    // The build has read the page by now.
+    std::fs::write(
+        dir.join("index.html"),
+        "<html><head></head><body>edited</body></html>",
+    )
+    .unwrap();
+    std::fs::write(held.join("go"), "").unwrap();
+    let url = common::url(&serve.wait_for("trug serve ·"));
+    let addr = url.trim_start_matches("http://").trim_end_matches('/');
+    let addr: SocketAddr = addr.parse().unwrap();
+    serve.wait_for("index.html changed");
+    let page = request(addr, "GET", "/");
+    assert!(page.contains("edited"), "{page}");
+    drop(serve);
+    for dir in [&dir, &held] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Serving a refused dist would hand out the project, or files trug knows nothing of.
 #[test]
 fn a_refused_dist_is_not_served() {

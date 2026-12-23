@@ -1,6 +1,6 @@
 //! The build pipeline: hooks, cargo, wasm-bindgen, the output index.html, the dist swap.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -23,7 +23,7 @@ use crate::inputs::{Inputs, absolute};
 use crate::packages::{Packages, Query};
 use crate::report::{Event, Reporter, SourceLocation, command_line};
 use crate::stage::{Blob, Outputs, Value, in_staging, stage};
-use crate::stamp::{Hash, Key, Seen, Slot, Walk};
+use crate::stamp::{Before, Hash, Key, Seen, Slot, Walk};
 
 pub use crate::stage::StepId;
 
@@ -338,6 +338,12 @@ impl ConfigFile {
 struct Records {
     /// The target html.
     plan: Inputs,
+    /// The page and Trug.toml, which are read before there is a `start`.
+    before: Before,
+    /// The first file time after its staging directory was made, before any step ran.
+    start: Option<std::time::SystemTime>,
+    /// What the last build left out of the trees it read.
+    walk: Option<Walk>,
     /// One per `[[hooks]]` entry: the files it wrote into staging.
     hooks: Vec<Slot<HookRun>>,
     /// The declared hooks' inputs and outputs, as the last build resolved them.
@@ -456,6 +462,28 @@ impl Pipeline {
             || self.records.declared.iter().any(|d| d.matches(path))
     }
 
+    /// The inputs which may have changed since the last build's steps read them. Those written
+    /// while a step ran are among them, whether or not it read them before.
+    pub fn stale(&mut self) -> Vec<PathBuf> {
+        let records = &mut self.records;
+        let mut stale: BTreeSet<_> = records.before.stale().cloned().collect();
+        let (Some(walk), Some(start)) = (&records.walk, records.start) else {
+            return stale.into_iter().collect();
+        };
+        for slot in &mut records.hooks {
+            slot.stale(walk, start, &mut stale);
+        }
+        records.metadata.stale(walk, start, &mut stale);
+        for slot in records.styles.iter_mut().chain(&mut records.statics) {
+            slot.stale(walk, start, &mut stale);
+        }
+        records.modules.stale(walk, start, &mut stale);
+        records.cargo.stale(walk, start, &mut stale);
+        records.bindgen.stale(walk, start, &mut stale);
+        records.wasm_opt.stale(walk, start, &mut stale);
+        stale.into_iter().collect()
+    }
+
     /// Drops every record, so the next build runs every step.
     pub fn forget(&mut self) {
         self.records = Records::default();
@@ -473,10 +501,13 @@ impl Pipeline {
             warned,
             on_write,
         } = self;
+        records.before = Before::default();
         if let Some(file) = config_file {
             // Until it loads, what the last good plan read is still watched.
             for path in file.candidates() {
-                records.plan.files.insert(absolute(&path));
+                let path = absolute(&path);
+                records.before.note(path.clone());
+                records.plan.files.insert(path);
             }
             let loaded = file.load().map_err(Error::Config)?;
             for warning in loaded.warnings.iter().filter(|w| !warned.contains(w)) {
@@ -506,7 +537,9 @@ impl Pipeline {
                 records.plan.files.insert(absolute(&path));
             }
         }
-        records.plan.files.insert(absolute(&paths.target));
+        let page = absolute(&paths.target);
+        records.before.note(page.clone());
+        records.plan.files.insert(page);
         let html = std::fs::read_to_string(&paths.target)
             .map_err(|e| Error::Io(paths.target.clone(), e))?;
         if let Some(line) = html::missed_directive(&html) {
@@ -545,8 +578,14 @@ impl Pipeline {
             ],
             staging_prefix: crate::dist::sibling_prefix(&paths.dist),
         };
+        records.walk = Some(walk.clone());
 
         let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
+        // By the clock files get their times from, unlike `since`, so that nothing written before
+        // the build counts.
+        let made = std::fs::metadata(staging.path()).and_then(|meta| meta.modified());
+        let tick = std::time::Duration::from_nanos(1);
+        records.start = made.ok().and_then(|made| made.checked_add(tick));
         let mut steps: Vec<(StepId, Outputs)> = Vec::new();
 
         if !request.config.hooks.is_empty() {
@@ -664,6 +703,7 @@ impl Pipeline {
                 };
                 walk.skip
                     .push(found.0.target_directory.clone().into_std_path_buf());
+                records.walk = Some(walk.clone());
                 Some(found)
             }
             None => None,
