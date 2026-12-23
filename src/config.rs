@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::inputs::normalize;
+
 pub const FILE_NAME: &str = "Trug.toml";
 
 /// trunk's config file, read in place of a missing `Trug.toml` with a warning.
@@ -660,7 +662,8 @@ impl<'de> serde::Deserializer<'de> for Keys<'_> {
     }
 }
 
-/// The paths a build works with, all absolute.
+/// The paths a build works with, all absolute and without `.` or `..`, as the paths steps read
+/// and the watcher reports are, which they are compared with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     /// Hooks run here.
@@ -670,22 +673,22 @@ pub struct Paths {
 }
 
 impl Config {
+    /// The paths of a build in the absolute directory `root`.
     pub fn paths(&self, root: &Path) -> Paths {
-        let target = root.join(
-            self.build
-                .target
-                .as_deref()
-                .unwrap_or(Path::new("index.html")),
+        let root = normalize(root);
+        let target = normalize(
+            &root.join(
+                self.build
+                    .target
+                    .as_deref()
+                    .unwrap_or(Path::new("index.html")),
+            ),
         );
         let dist = match &self.build.dist {
-            Some(dist) => root.join(dist),
-            None => target.parent().unwrap_or(root).join("dist"),
+            Some(dist) => normalize(&root.join(dist)),
+            None => target.parent().unwrap_or(&root).join("dist"),
         };
-        Paths {
-            root: root.to_owned(),
-            target,
-            dist,
-        }
+        Paths { root, target, dist }
     }
 }
 
@@ -777,6 +780,18 @@ outputs = ["style/_generated.scss"]
             config.paths(Path::new("/app")).dist,
             Path::new("/app/w/dist")
         );
+    }
+
+    #[test]
+    fn paths_have_no_dots() {
+        let config = Config::parse("[build]\ntarget = \"./web/../index.html\"\ndist = \"../out\"");
+        let paths = config.unwrap().paths(Path::new("/x/other/../site"));
+        assert_eq!(paths.root.as_os_str(), normalize(Path::new("/x/site")));
+        assert_eq!(
+            paths.target.as_os_str(),
+            normalize(Path::new("/x/site/index.html"))
+        );
+        assert_eq!(paths.dist.as_os_str(), normalize(Path::new("/x/out")));
     }
 
     #[test]

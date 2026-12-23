@@ -514,7 +514,7 @@ impl Pipeline {
             skip: vec![
                 paths.dist.clone(),
                 crate::dist::real(&paths.dist),
-                request.root.join("target"),
+                paths.root.join("target"),
             ],
             staging_prefix: crate::dist::sibling_prefix(&paths.dist),
         };

@@ -335,6 +335,37 @@ fn declared_hooks_run_only_when_their_inputs_change_or_outputs_are_missing() {
     let _ = std::fs::remove_dir_all(&site);
 }
 
+#[test]
+fn a_dist_written_with_dots_is_no_hooks_input() {
+    setup();
+    let root = work_dir().join("pipeline-dots");
+    let _ = std::fs::remove_dir_all(&root);
+    let site = root.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<head></head>").unwrap();
+    // The glob reaches dist, beside the project.
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!(
+            "[build]\ndist = \"../out\"\n\n[[hooks]]\nstage = \"pre_build\"\n\
+             command = [{:?}, \"--version\"]\ninputs = [\"../**\"]\n",
+            env!("CARGO_BIN_EXE_trug")
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let mut builder = Builder::new(&site, config);
+    assert_eq!(builder.build().ran.first(), Some(&StepId::Hooks));
+    std::fs::write(site.join("index.html"), "<head><title>a</title></head>").unwrap();
+    // The hook reads the edited page; the build's own dist, new each time, is no change.
+    assert_eq!(builder.build().ran.first(), Some(&StepId::Hooks));
+    for _ in 0..2 {
+        assert_eq!(builder.build().reused.first(), Some(&StepId::Hooks));
+    }
+    assert!(root.join("out/index.html").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Held by each full-app test: their copies build the same package into one target dir, so
 /// one's cargo would replace the other's wasm.
 static FULL_APP: Mutex<()> = Mutex::new(());
