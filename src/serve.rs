@@ -291,13 +291,47 @@ fn relative(uri_path: &str) -> Option<PathBuf> {
     let decoded = String::from_utf8(decoded).ok()?;
     let mut out = PathBuf::new();
     for part in decoded.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        if part == ".." || part.contains(['\\', '\0']) {
+        if !is_file_name(part) || (cfg!(windows) && !is_windows_file_name(part)) {
             return None;
         }
         out.push(part);
     }
-    debug_assert!(out.components().all(|c| matches!(c, Component::Normal(_))));
     Some(out)
+}
+
+/// Whether `part` names an entry of whatever directory it is joined to: not the parent
+/// directory, a separator, or on Windows a drive, any of which could lead out of it.
+fn is_file_name(part: &str) -> bool {
+    let mut components = Path::new(part).components();
+    !part.contains(['\\', '\0'])
+        && matches!(components.next(), Some(Component::Normal(name)) if name == part)
+        && components.next().is_none()
+}
+
+/// Whether Windows takes `part` for the file of that name, and not for
+///
+/// - a path on a drive (`D:`, `D:x`) or a file's alternate stream (`app.js:x`),
+/// - a device, which it finds in every directory, whatever the extension (`con.txt`),
+/// - another name: it drops trailing dots and spaces, so `.. ` could be the parent directory.
+fn is_windows_file_name(part: &str) -> bool {
+    if part.contains(':') || part.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|device| {
+        stem.strip_prefix(device).is_some_and(|number| {
+            matches!(
+                number,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    !numbered
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
 }
 
 async fn read_file(path: &Path) -> Option<Vec<u8>> {
@@ -505,6 +539,83 @@ mod tests {
         assert_eq!(relative("/../x"), None);
         assert_eq!(relative("/%2e%2e/x"), None);
         assert_eq!(relative("/a%2Fb"), Some(PathBuf::from("a/b")));
+        assert_eq!(relative("/a/..%2f..%2fx"), None);
+        assert_eq!(relative("/..\\x"), None);
+        assert_eq!(relative("/%5c%5chost%5cshare"), None);
+        assert_eq!(relative("/a%00.js"), None);
+    }
+
+    /// `PathBuf::push` replaces the path with one on another drive, and joining that to dist
+    /// replaces dist.
+    #[cfg(windows)]
+    #[test]
+    fn relative_rejects_drives_streams_and_devices() {
+        for path in [
+            "/C:/x",
+            "/C:x",
+            "/a/D:/x",
+            "/a/D:x",
+            "/c%3a/x",
+            "/C:",
+            "/C:%5cx",
+            "/app.js:x",
+            "/app.js::$DATA",
+            "/CON",
+            "/a/nul.txt",
+            "/..%20/x",
+            "/.../x",
+        ] {
+            assert_eq!(relative(path), None, "{path}");
+        }
+        assert_eq!(relative("/a/b.js"), Some(PathBuf::from("a/b.js")));
+    }
+
+    /// Ordinary file names elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn relative_keeps_colons_outside_windows() {
+        assert_eq!(relative("/C:/x"), Some(PathBuf::from("C:/x")));
+        assert_eq!(relative("/a/con"), Some(PathBuf::from("a/con")));
+    }
+
+    #[test]
+    fn windows_file_names_are_recognised() {
+        for name in [
+            "C:",
+            "C:x",
+            "d:",
+            "app.js:x",
+            ":",
+            "con",
+            "CON",
+            "Con.txt",
+            "nul.tar.gz",
+            "aux ",
+            "aux .txt",
+            "COM1",
+            "com9.js",
+            "lpt¹",
+            "CONIN$",
+            "app.js.",
+            "app.js ",
+            ".. ",
+            "...",
+        ] {
+            assert!(!is_windows_file_name(name), "{name}");
+        }
+        for name in [
+            "app.js",
+            "console.js",
+            "icon",
+            "com",
+            "com10",
+            "common.css",
+            "null",
+            ".well-known",
+            "a b.txt",
+        ] {
+            assert!(is_windows_file_name(name), "{name}");
+        }
     }
 
     #[test]

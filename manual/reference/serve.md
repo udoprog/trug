@@ -60,7 +60,9 @@ Each request is answered by the first of these that applies:
 3. **Files** in `dist`, for `GET` and `HEAD`; other methods get 405. When the
    page has a public URL other than `/`, a path under it is served as if the
    prefix were not there, and other paths are served from the `dist` root as
-   usual. A directory serves its `index.html`.
+   usual. A directory serves its `index.html`. A path that could lead out of
+   `dist` (`..`, a `\`, or on Windows a `:` or a device name such as `NUL`)
+   gets 400.
 4. **The single-page app (SPA) fallback**: a path with no file and no extension
    gets `dist/index.html`.
 5. **No build yet**: while the first build has failed and there is no file to

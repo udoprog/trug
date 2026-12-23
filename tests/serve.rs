@@ -114,6 +114,32 @@ fn spa_fallback_and_missing_files() {
     assert!(request(addr, "GET", "/%2e%2e/x.toml").starts_with("HTTP/1.1 400"));
 }
 
+/// Asks for a file beside dist by its path on its drive, for one in the current directory of
+/// that drive, for a file's alternate stream and for a device.
+#[cfg(windows)]
+#[test]
+fn windows_drives_and_streams_are_not_served() {
+    let dir = dist("drives");
+    let (addr, _site) = start(&dir);
+    let secret = dir.with_extension("txt");
+    std::fs::write(&secret, "secret").unwrap();
+    let secret = secret.to_str().unwrap().replace('\\', "/");
+    let (drive, _) = secret.split_once(':').unwrap();
+    for path in [
+        format!("/{secret}"),
+        format!("/sub/{secret}"),
+        format!("/{}", secret.replace(':', "%3A")),
+        format!("/{drive}:Cargo.toml"),
+        format!("/{drive}:/"),
+        "/app.js::$DATA".to_string(),
+        "/NUL".to_string(),
+    ] {
+        let res = request(addr, "GET", &path);
+        assert!(res.starts_with("HTTP/1.1 400"), "{path}: {res}");
+    }
+    assert!(request(addr, "GET", "/app.js").ends_with("let a;"));
+}
+
 #[test]
 fn follows_dist_replaced_by_rename() {
     let dir = dist("swap");
