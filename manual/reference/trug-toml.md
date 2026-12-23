@@ -4,7 +4,8 @@
 `index.html` in the current directory into `dist` beside it.
 
 - trug reads `Trug.toml` from the current directory, or the file `-c` names.
-  Its directory is the *project root*.
+  Its directory is the *project root*, with symbolic links in its path
+  resolved.
 - Without a `Trug.toml`, trug reads trunk's `Trunk.toml` from the same
   directory, with a warning to rename it. When both exist, `Trug.toml` is used
   and trug warns that `Trunk.toml` is ignored. A file named `Trunk.toml` given

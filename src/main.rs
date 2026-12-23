@@ -999,17 +999,28 @@ fn load_config(
         warn(warning);
     }
     let root = match &loaded.path {
-        Some(path) => std::path::absolute(path)?
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_default(),
+        Some(path) => project_root(path)?,
         None => std::env::current_dir()?,
     };
     let mut config = loaded.config;
     if let Some(dist) = dist {
-        config.build.dist = Some(std::path::absolute(dist)?);
+        config.build.dist = Some(trug::inputs::normalize(&std::path::absolute(dist)?));
     }
     Ok((config, root))
+}
+
+/// The directory of the config file at `path`, as it is when changed into: without `..`, and with
+/// symbolic links resolved. The paths a build reads and the watcher reports are compared with it,
+/// and what is below it is written relative to it, so it must have one spelling.
+fn project_root(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let root = path.parent().map(PathBuf::from).unwrap_or_default();
+    // Windows' canonical paths are verbatim ones, which not every tool takes.
+    if cfg!(windows) {
+        Ok(trug::inputs::normalize(&root))
+    } else {
+        root.canonicalize()
+    }
 }
 
 /// `path` relative to `root` when below it, `.` for the root itself.
@@ -1395,6 +1406,33 @@ mod tests {
         // Hooks without `inputs` are the catch-all.
         assert_eq!(decide(&["notes.md"], &[], true), Rebuild::Full);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_has_one_root_however_its_config_is_named() {
+        let top = std::env::temp_dir().join(format!("trug-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(top.join("app")).unwrap();
+        std::fs::create_dir_all(top.join("deep/sibling")).unwrap();
+        std::fs::write(top.join("app/Trug.toml"), "").unwrap();
+        std::os::unix::fs::symlink(top.join("app"), top.join("link")).unwrap();
+        std::os::unix::fs::symlink(top.join("deep/sibling"), top.join("inner")).unwrap();
+        let app = top.join("app").canonicalize().unwrap();
+        for path in [
+            "app/Trug.toml",
+            "deep/../app/./Trug.toml",
+            "link/Trug.toml",
+            // As the file system reads it: above what the link points at.
+            "inner/../../app/Trug.toml",
+        ] {
+            let (_, root) = load_config(Some(top.join(path)), None, |_| {}).unwrap();
+            assert_eq!(root.as_os_str(), app.as_os_str(), "{path}");
+        }
+        let dist = Some(top.join("deep/../out"));
+        let (config, _) = load_config(Some(top.join("app/Trug.toml")), dist, |_| {}).unwrap();
+        assert_eq!(config.build.dist, Some(top.join("out")));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

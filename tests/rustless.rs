@@ -527,6 +527,67 @@ fn serve_builds_only_for_read_files_unless_watch_lists_the_path() {
     let _ = std::fs::remove_dir_all(&site);
 }
 
+/// `trug serve` from a directory beside the project, with `-c` naming it through `through`:
+/// each edit of the page builds once, though a hook without `inputs` takes any change under the
+/// project as its own.
+#[cfg(unix)]
+fn serve_from_a_sibling(name: &str, through: &str) {
+    let top = std::env::temp_dir().join(format!("trug-serve-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&top);
+    let site = top.join("app");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::create_dir_all(top.join("sibling")).unwrap();
+    std::os::unix::fs::symlink(&site, top.join("link")).unwrap();
+    std::fs::write(site.join("index.html"), "<html><body>one</body></html>").unwrap();
+    std::fs::write(
+        site.join("Trug.toml"),
+        format!(
+            "[watch]\ndebounce_ms = 50\n\n[[hooks]]\nstage = \"pre_build\"\n\
+             command = [{:?}, \"--version\"]\n",
+            env!("CARGO_BIN_EXE_trug")
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(top.join("sibling"))
+        .env("TRUG_CACHE_DIR", top.join("cache"))
+        .stdout(std::process::Stdio::null())
+        .args(["serve", "--offline", "--port", "0", "-c", through]);
+    let mut serve = Serve::spawn(command);
+    serve.wait_for("trug serve ·");
+    for text in ["two", "three"] {
+        std::fs::write(
+            site.join("index.html"),
+            format!("<html><body>{text}</body></html>"),
+        )
+        .unwrap();
+        let line = serve.wait_for("reloaded");
+        assert!(line.contains("index.html"), "{line}");
+        serve.expect_none("dist", std::time::Duration::from_secs(1));
+        assert!(
+            std::fs::read_to_string(site.join("dist/index.html"))
+                .unwrap()
+                .contains(text)
+        );
+    }
+    assert_eq!(serve.seen.matches("reloaded").count(), 2, "{}", serve.seen);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&top);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_builds_once_an_edit_with_dots_in_the_config_path() {
+    serve_from_a_sibling("dots", "../app/Trug.toml");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_builds_once_an_edit_in_a_linked_project() {
+    serve_from_a_sibling("link", "../link/Trug.toml");
+}
+
 #[test]
 fn not_found_copy_manifest_and_dist_on_stdout() {
     let site = work_dir().join("outputs");
@@ -551,7 +612,7 @@ fn not_found_copy_manifest_and_dist_on_stdout() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let dist = site.join("out");
+    let dist = site.join("out").canonicalize().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().last().map(PathBuf::from), Some(dist.clone()));
 
@@ -687,7 +748,7 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     assert!(finished["took_ms"].is_u64());
     assert_eq!(
         finished["dist"].as_str().map(std::path::PathBuf::from),
-        Some(site.join("dist"))
+        Some(site.join("dist").canonicalize().unwrap())
     );
     let outputs = finished["outputs"].as_array().unwrap();
     let css = outputs.iter().find(|o| o["kind"] == "css").unwrap();

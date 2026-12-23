@@ -382,7 +382,15 @@ impl Pipeline {
 
     /// Reads `file` at the start of every build, so its edits apply to the next one; a file
     /// that fails to load fails that build.
-    pub fn with_config_file(mut self, file: ConfigFile) -> Self {
+    pub fn with_config_file(mut self, mut file: ConfigFile) -> Self {
+        // Named as the root is when it is there, so that it is not watched under a second name.
+        let root = &self.request.root;
+        let real = |dir: &Path| dir.canonicalize().ok();
+        if let (Some(dir), Some(name)) = (file.path.parent(), file.path.file_name())
+            && real(dir).is_some_and(|dir| real(root) == Some(dir))
+        {
+            file.path = root.join(name);
+        }
         self.config_file = Some(file);
         self
     }
