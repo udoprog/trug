@@ -127,6 +127,48 @@ fn links_between_pages() {
 }
 
 #[test]
+fn percent_encoded_links_are_decoded() {
+    let files = [
+        (
+            "README.md",
+            "# M\n\n[a](my%20page.md#caf%C3%A9) [b](../docs/a%20b.txt) ![c](../my%20shot.png) \
+             ![d](../100%25.png)\n",
+        ),
+        ("my page.md", "# P\n\n## Café\n"),
+    ];
+    let repo: &[(&str, &[u8])] = &[("my shot.png", b"x"), ("100%.png", b"y")];
+    let rendered = render_with(&files, repo, Some(BLOB)).unwrap();
+    let html = &page(&rendered.manual, "").html;
+
+    for expected in [
+        "href=\"#/manual/my%20page#caf%C3%A9\"",
+        "href=\"https://github.com/o/r/blob/main/docs/a%20b.txt\"",
+        "src=\"my%20shot.png\"",
+        "src=\"100%25.png\"",
+    ] {
+        assert!(html.contains(expected), "{expected}: {html}");
+    }
+
+    let shipped = rendered.files.iter().map(|(path, _)| path.as_str());
+    assert_eq!(shipped.collect::<Vec<_>>(), ["100%.png", "my shot.png"]);
+}
+
+#[test]
+fn percent_decoding_leaves_what_is_not_an_escape() {
+    for (text, expected) in [
+        ("a%20b", "a b"),
+        ("caf%C3%A9", "café"),
+        ("100%", "100%"),
+        ("%2", "%2"),
+        ("%+1", "%+1"),
+        ("%é", "%é"),
+        ("%FF", "%FF"),
+    ] {
+        assert_eq!(decode(text), expected);
+    }
+}
+
+#[test]
 fn readme_is_its_directorys_index() {
     assert_eq!(href("other.md", "README.md").unwrap(), "#/manual/");
     assert_eq!(href("other.md", "./").unwrap(), "#/manual/");

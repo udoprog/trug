@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pulldown_cmark::{
@@ -227,6 +228,39 @@ fn resolve(from: &str, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// `text` with its percent escapes decoded, or as it is when they don't give UTF-8.
+fn decode(text: &str) -> Cow<'_, str> {
+    let mut parts = text.split('%');
+    let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+
+    for part in parts {
+        let escape = part
+            .get(..2)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                out.extend(part.bytes().skip(2));
+            }
+            None => {
+                out.push(b'%');
+                out.extend(part.bytes());
+            }
+        }
+    }
+
+    String::from_utf8(out).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// The URL of the file `path` of the site: what writing the html does not escape itself.
+fn encode(path: &str) -> String {
+    path.replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+}
+
 /// Whether `dest` starts with a URL scheme, such as `https:` or `mailto:`.
 fn has_scheme(dest: &str) -> bool {
     let Some((scheme, _)) = dest.split_once(':') else {
@@ -357,7 +391,7 @@ impl Site<'_> {
 
         // With headers, a link may name a page by its route.
         if self.options.header.is_some() {
-            if let Some(target) = self.paths.get(path.trim_end_matches('/')) {
+            if let Some(target) = self.paths.get(decode(path).trim_end_matches('/')) {
                 return Some(Located {
                     file: join(source, target),
                     page: Some(target),
@@ -375,11 +409,14 @@ impl Site<'_> {
         }
 
         let file = resolve(&join(source, page), path)?;
+        let decoded = decode(&file);
 
         let inside = match source {
-            "" => Some(file.as_str()),
-            source if file == source => Some(""),
-            source => file.strip_prefix(source).and_then(|f| f.strip_prefix('/')),
+            "" => Some(&*decoded),
+            source if decoded == source => Some(""),
+            source => decoded
+                .strip_prefix(source)
+                .and_then(|f| f.strip_prefix('/')),
         };
 
         let page = inside.and_then(|target| self.find(target));
@@ -424,19 +461,20 @@ impl Site<'_> {
         };
 
         let fragment = fragment.filter(|f| !f.is_empty());
-        let suffix = fragment.map(|f| format!("#{f}")).unwrap_or_default();
 
         if let Some(target) = located.page {
             let anchors = self.pages.get(target).map(|parsed| &parsed.anchors);
+            let fragment = fragment.map(decode);
 
-            if let Some(fragment) = fragment
-                && !anchors.is_some_and(|anchors| anchors.contains(fragment))
+            if let Some(fragment) = &fragment
+                && !anchors.is_some_and(|anchors| anchors.contains(&**fragment))
             {
                 return Err(format!(
                     "{target} has no heading with the anchor #{fragment}"
                 ));
             }
 
+            let suffix = fragment.map(|f| format!("#{f}")).unwrap_or_default();
             return Ok(format!(
                 "{}{}{suffix}",
                 self.options.prefix,
@@ -452,6 +490,7 @@ impl Site<'_> {
             .options
             .blob
             .ok_or("it leaves the manual, which needs the `blob` option")?;
+        let suffix = fragment.map(|f| format!("#{f}")).unwrap_or_default();
         Ok(format!("{blob}{}{suffix}", located.file))
     }
 
@@ -473,7 +512,7 @@ impl Site<'_> {
 
         let file = resolve(&join(self.options.source, page), path)
             .ok_or("it leads out of the module's root")?;
-        Ok(Some((file, suffix)))
+        Ok(Some((decode(&file).into_owned(), suffix)))
     }
 
     /// The text of each link on `page` to another whole page, by that page's path.
@@ -982,7 +1021,7 @@ pub(crate) fn manual(
                     }
 
                     let size = image.as_ref().ok().and_then(|image| image.size);
-                    *dest_url = CowStr::from(format!("{file}{suffix}"));
+                    *dest_url = CowStr::from(format!("{}{suffix}", encode(&file)));
 
                     let mut tag = vec![event];
                     let mut depth = 0usize;
