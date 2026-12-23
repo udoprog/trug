@@ -379,6 +379,8 @@ them. A glob must be relative and contain no `..`.
 | `write_bytes` | integer (bytes) | `67108864` (64 MiB) | Bytes written in total. |
 | `write_files` | integer | `1000` | Files written. |
 
+Tables, log messages and paths have [fixed limits](modules.md#the-sandbox).
+
 ```toml
 [[module]]
 package = "my-sitemap"

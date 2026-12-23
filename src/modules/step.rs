@@ -265,6 +265,7 @@ fn limits(overrides: ModuleLimits) -> Limits {
         read_bytes: overrides.read_bytes.unwrap_or(default.read_bytes),
         write_bytes: overrides.write_bytes.unwrap_or(default.write_bytes),
         write_files: overrides.write_files.unwrap_or(default.write_files),
+        ..default
     }
 }
 

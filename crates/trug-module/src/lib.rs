@@ -353,7 +353,8 @@ pub enum Error {
     Denied(String),
     NotFound(String),
     InvalidPath(String),
-    /// A read, write or file count quota is used up.
+    /// A quota is used up: bytes read or written, files written, or the bytes of messages and
+    /// paths.
     Quota(String),
     Other(String),
 }

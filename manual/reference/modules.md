@@ -54,6 +54,7 @@ Component Model binary) that:
   signatures below;
 - imports only the functions below, from the `trug` namespace, with their
   signatures;
+- defines no memory besides the one it exports, and at most 4 tables;
 - returns from `trug_abi` the same version as its metadata's `abi`.
 
 Anything else is refused with the module's name and what is wrong.
@@ -175,6 +176,10 @@ There is no clock, randomness, network or process spawning, and no way to read
   and quotas on bytes read, bytes written and files written. Writes,
   includes and the style section count against the same write quotas. Defaults and keys are in
   [Trug.toml](trug-toml.md#module).
+- **Fixed limits:** a table holds at most 100,000 elements. The messages of
+  `log` and `fail` and the paths and names given to calls share a quota of
+  4 MiB, each call counting 64 bytes besides its text. Past it a call gets
+  `-4`, and `log` and `fail` fail the run.
 
 A module built from source also runs its build scripts and proc macros when
 cargo builds it, outside the sandbox, like any Rust dependency. A prebuilt

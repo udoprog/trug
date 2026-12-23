@@ -102,6 +102,12 @@ const QUOTA: i64 = -4;
 
 const MEMORY: usize = 256 * 1024 * 1024;
 const QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+const TABLES: u32 = 4;
+const TABLE_ELEMENTS: usize = 100_000;
+const TEXT_BYTES: u64 = 4 * 1024 * 1024;
+/// What a call counts against the text quota besides its text, since the host keeps a record
+/// of each however short the text is.
+const CALL_BYTES: u64 = 64;
 
 /// The context imports, with their signatures as `params->results` (`i` i32, `I` i64).
 const IMPORTS: &[(&str, &str)] = &[
@@ -168,6 +174,10 @@ pub struct Limits {
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub write_files: usize,
+    /// The elements each table may hold.
+    pub table_elements: usize,
+    /// The bytes of `log` and `fail` messages and of the paths and names calls are given.
+    pub text_bytes: u64,
 }
 
 impl Default for Limits {
@@ -178,6 +188,8 @@ impl Default for Limits {
             read_bytes: QUOTA_BYTES,
             write_bytes: QUOTA_BYTES,
             write_files: 1000,
+            table_elements: TABLE_ELEMENTS,
+            text_bytes: TEXT_BYTES,
         }
     }
 }
@@ -1093,12 +1105,14 @@ impl Runtime {
             sandbox: sandbox.clone(),
             limits: StoreLimitsBuilder::new()
                 .memory_size(limits.memory)
+                .table_elements(limits.table_elements)
                 .instances(1)
                 .trap_on_grow_failure(true)
                 .build(),
             outcome: Outcome::default(),
             read_bytes: 0,
             write_bytes: 0,
+            text_bytes: 0,
             last_error: None,
             failure: None,
         };
@@ -1209,6 +1223,20 @@ fn signature(ty: &FuncType) -> String {
 }
 
 fn check_shape(module: &Module) -> Result<(), String> {
+    let required = module.resources_required();
+    // The memory limit is on each memory.
+    if required.num_memories > 1 {
+        return Err(format!(
+            "defines {} memories; a module may have one",
+            required.num_memories
+        ));
+    }
+    if required.num_tables > TABLES {
+        return Err(format!(
+            "defines {} tables; a module may have at most {TABLES}",
+            required.num_tables
+        ));
+    }
     for import in module.imports() {
         let name = format!("{}::{}", import.module(), import.name());
         let known = IMPORTS
@@ -1242,6 +1270,7 @@ struct State {
     outcome: Outcome,
     read_bytes: u64,
     write_bytes: u64,
+    text_bytes: u64,
     last_error: Option<String>,
     failure: Option<String>,
 }
@@ -1250,6 +1279,23 @@ impl State {
     fn error(&mut self, code: i64, message: String) -> i64 {
         self.last_error = Some(message);
         code
+    }
+
+    /// Counts a call with `len` bytes of text against the text quota, or says that it is
+    /// used up.
+    fn charge(&mut self, len: i32) -> Result<(), String> {
+        let limit = self.sandbox.limits.text_bytes;
+        let total = self
+            .text_bytes
+            .saturating_add(CALL_BYTES)
+            .saturating_add(u64::from(len as u32));
+        if total > limit {
+            return Err(format!(
+                "the module's messages and the paths of its calls exceed the quota of {limit} bytes"
+            ));
+        }
+        self.text_bytes = total;
+        Ok(())
     }
 
     /// [`State::error`] for a call that reads `path`, or an environment variable without
@@ -1294,6 +1340,30 @@ fn guest_bytes(caller: &mut Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::
 fn guest_str(caller: &mut Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<String> {
     let bytes = guest_bytes(caller, ptr, len)?;
     Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into()))
+}
+
+/// The path or name a call is given; `None`, with the error set, when it exceeds the text
+/// quota. Such a call is not in the trace: its answer follows from the calls before it.
+fn guest_path(
+    caller: &mut Caller<'_, State>,
+    ptr: i32,
+    len: i32,
+) -> wasmtime::Result<Option<String>> {
+    let state = caller.data_mut();
+    if let Err(message) = state.charge(len) {
+        state.error(QUOTA, message);
+        return Ok(None);
+    }
+    guest_str(caller, ptr, len).map(Some)
+}
+
+/// The message of `log` or `fail`, which return nothing: exceeding the text quota ends the run.
+fn guest_message(caller: &mut Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<String> {
+    caller
+        .data_mut()
+        .charge(len)
+        .map_err(wasmtime::Error::msg)?;
+    guest_str(caller, ptr, len)
 }
 
 /// Copies `data` into a buffer from `trug_alloc` and returns `ptr << 32 | len`.
@@ -1630,7 +1700,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "read",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
-            let path = guest_str(&mut caller, ptr, len)?;
+            let Some(path) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA);
+            };
             read(&mut caller, &path)
         },
     )?;
@@ -1638,7 +1710,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "list",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
-            let path = guest_str(&mut caller, ptr, len)?;
+            let Some(path) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA);
+            };
             list(&mut caller, &path)
         },
     )?;
@@ -1646,7 +1720,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "stat",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
-            let path = guest_str(&mut caller, ptr, len)?;
+            let Some(path) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA);
+            };
             stat(&mut caller, &path)
         },
     )?;
@@ -1654,7 +1730,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "env",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
-            let name = guest_str(&mut caller, ptr, len)?;
+            let Some(name) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA);
+            };
             env(&mut caller, &name)
         },
     )?;
@@ -1662,7 +1740,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "write",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32, data: i32, data_len: i32| {
-            let path = guest_str(&mut caller, ptr, len)?;
+            let Some(path) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA as i32);
+            };
             let data = guest_bytes(&mut caller, data, data_len)?;
             write(&mut caller, Set::Dist, &path, data)
         },
@@ -1671,7 +1751,9 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "include",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32, data: i32, data_len: i32| {
-            let path = guest_str(&mut caller, ptr, len)?;
+            let Some(path) = guest_path(&mut caller, ptr, len)? else {
+                return Ok(QUOTA as i32);
+            };
             let data = guest_bytes(&mut caller, data, data_len)?;
             write(&mut caller, Set::Include, &path, data)
         },
@@ -1688,7 +1770,7 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "log",
         |mut caller: Caller<'_, State>, level: i32, ptr: i32, len: i32| {
-            let message = guest_str(&mut caller, ptr, len)?;
+            let message = guest_message(&mut caller, ptr, len)?;
             let level = if level == 0 {
                 Level::Info
             } else {
@@ -1702,7 +1784,7 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "trug",
         "fail",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32| {
-            let message = guest_str(&mut caller, ptr, len)?;
+            let message = guest_message(&mut caller, ptr, len)?;
             caller.data_mut().failure = Some(message);
             Ok(())
         },

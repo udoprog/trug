@@ -296,6 +296,14 @@ what the cache records (section 5).
   "out of fuel"), a memory limit through `StoreLimits` (256 MiB), and quotas
   on the context: 64 MiB read in total, 64 MiB written, 1000 files written.
   The quotas can be raised per module with `limits = { ... }` in `Trug.toml`.
+- **Fixed limits** keep the rest of what a module makes the host hold small,
+  and are far above what a module needs. A module defining more than one memory
+  (the limit is on each) or more than 4 tables is refused at load, and a table
+  holds at most 100,000 elements. The messages of `log` and `fail` and the
+  paths and names given to calls share 4 MiB, with 64 bytes added for each
+  call, since the host records it for the cache and the report even when its
+  path is empty or denied. Past that a call gets `-4`; `log` and `fail` have no
+  result to say so with, and end the run.
 
 The trust boundary is the module's runtime behaviour. A module built from
 source also runs its `build.rs` and proc macros when cargo builds it, and

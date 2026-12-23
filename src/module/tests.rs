@@ -817,6 +817,106 @@ fn memory_is_limited() {
     assert!(matches!(error, Error::Trap { .. }), "{error}");
 }
 
+/// Runs a module with `tables` whose `trug_run` has `body`.
+fn run_tables(tables: &str, body: &str) -> Result<Outcome, Error> {
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 1)
+  {tables}
+  (func (export "trug_abi") (result i32) (i32.const 0x10000))
+  (func (export "trug_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "trug_run") (param i32 i32) (result i32) {body} (i32.const 0)))"#
+    );
+    let runtime = Runtime::new(None).unwrap();
+    let loaded = runtime.load("test", &wat::parse_str(&wat).unwrap())?;
+    let root = temp("tables");
+    runtime.run(&loaded, &Arc::new(sandbox(&root, &[], &[])), b"{}")
+}
+
+#[test]
+fn tables_are_limited() {
+    let grow = |by: usize| format!("(drop (table.grow $t (ref.null func) (i32.const {by})))");
+    let table = "(table $t 1 funcref)";
+    run_tables(table, &grow(TABLE_ELEMENTS - 1)).unwrap();
+    let error = run_tables(table, &grow(TABLE_ELEMENTS)).unwrap_err();
+    assert!(
+        matches!(&error, Error::Trap { message, .. } if message.contains("growing table")),
+        "{error}"
+    );
+    let error = run_tables("(table 100001 funcref)", "").unwrap_err();
+    assert!(matches!(error, Error::Trap { .. }), "{error}");
+
+    run_tables(&"(table 1 funcref)".repeat(4), "").unwrap();
+    let error = run_tables(&"(table 1 funcref)".repeat(5), "").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "module test: defines 5 tables; a module may have at most 4"
+    );
+}
+
+#[test]
+fn a_second_memory_is_refused() {
+    let error = run_tables("(memory 1)", "").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "module test: defines 2 memories; a module may have one"
+    );
+}
+
+/// Runs `body` 1000 times with 1280 bytes of text quota, then `after`.
+fn run_text(body: &str, after: &str) -> Result<Outcome, Error> {
+    let limits = Limits {
+        text_bytes: 1280,
+        ..Limits::default()
+    };
+    let wat = Wat::default().raw(&format!(
+        "(local.set 0 (i32.const 0))
+         (loop $l {body}
+           (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+           (br_if $l (i32.lt_u (local.get 0) (i32.const 1000))))
+         {after}"
+    ));
+    run(sandbox(&temp("text"), &[], &[]).with_limits(limits), wat)
+}
+
+#[test]
+fn messages_and_paths_share_a_quota() {
+    const EXCEEDED: &str = "exceed the quota of 1280 bytes";
+
+    for body in [
+        "(call $log (i32.const 0) (i32.const 0) (i32.const 1))",
+        "(call $log (i32.const 0) (i32.const 0) (i32.const 0))",
+        "(call $fail (i32.const 0) (i32.const 1))",
+        // The paths use it up, and the message has nothing left.
+        "(drop (call $read (i32.const 0) (i32.const 64)))
+         (call $log (i32.const 0) (i32.const 0) (i32.const 0))",
+    ] {
+        let error = run_text(body, "").unwrap_err();
+        assert!(
+            matches!(&error, Error::Trap { message, .. } if message.contains(EXCEEDED)),
+            "{body}: {error}"
+        );
+    }
+
+    // Each call counts 64 bytes besides its path.
+    for call in ["read", "list", "stat", "env"] {
+        for (len, calls) in [(64, 10), (0, 20)] {
+            let body = format!("(drop (call ${call} (i32.const 0) (i32.const {len})))");
+            let after = format!(
+                "(if (i64.ne (call ${call} (i32.const 0) (i32.const {len})) (i64.const {QUOTA}))
+                   (then unreachable))"
+            );
+            let out = run_text(&body, &after).unwrap();
+            assert_eq!(out.trace.len(), calls, "{call} {len}");
+            assert!(out.denied.len() <= calls, "{call} {len}");
+        }
+    }
+
+    let write = "(call $write (i32.const 0) (i32.const 64) (i32.const 0) (i32.const 0))";
+    let after = format!("(if (i32.ne {write} (i32.const {QUOTA})) (then unreachable))");
+    run_text(&format!("(drop {write})"), &after).unwrap();
+}
+
 #[test]
 fn reports_failure_message() {
     let root = temp("fail");
