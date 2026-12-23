@@ -232,12 +232,11 @@ impl Proxy {
             .target(parts.uri.path(), parts.uri.query())
             .ok_or("path outside the proxy mount")?;
         let body = axum::body::to_bytes(body, usize::MAX).await?;
-        let mut headers = self.outbound(&parts.headers);
-        headers.insert(HOST, HeaderValue::try_from(self.authority.as_str())?);
+        // The client sets `Host` itself, to the server each redirect leads to.
         let upstream = self
             .client
             .request(parts.method, url)
-            .headers(headers)
+            .headers(self.outbound(&parts.headers))
             .body(body)
             .send()
             .await?;

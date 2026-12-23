@@ -270,6 +270,36 @@ mod proxy {
         addr
     }
 
+    /// Answers each request, given its head in lower case, with what `reply` returns.
+    fn backend_with(reply: impl Fn(&str) -> String + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                while !head.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut head).unwrap() == 0 {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(reply(&head.to_ascii_lowercase()).as_bytes())
+                    .unwrap();
+            }
+        });
+        addr
+    }
+
+    /// A 200 with `body`, after which the connection closes.
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     fn start(proxies: &[Proxy]) -> SocketAddr {
         let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -463,6 +493,51 @@ mod proxy {
         let out = get(addr, "/keep/redir");
         assert!(out.starts_with("HTTP/1.1 302"), "{out}");
         assert!(out.to_lowercase().contains("location: /landed"), "{out}");
+    }
+
+    #[test]
+    fn a_followed_redirect_names_the_host_it_leads_to() {
+        let other = backend_with(ok);
+        let b = backend_with(move |_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{other}/landed\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        });
+        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let out = get(addr, "/api/x");
+        assert!(out.contains("get /landed http/1.1\r\n"), "{out}");
+        assert!(out.contains(&format!("\r\nhost: {other}\r\n")), "{out}");
+        assert!(!out.contains(&format!("\r\nhost: {b}\r\n")), "{out}");
+    }
+
+    /// A login which answers with a session cookie and a redirect works with `no_redirect`
+    /// only: the browser doesn't see a redirect which is followed, so not its cookie either.
+    #[test]
+    fn cookies_set_on_a_redirect_need_no_redirect() {
+        let b = backend_with(|head| {
+            if head.contains("/login ") {
+                "HTTP/1.1 302 Found\r\nSet-Cookie: session=abc\r\nLocation: /home\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                ok("home")
+            }
+        });
+        let addr = start(&[
+            proxy(format!("http://{b}/keep/"), None, true),
+            proxy(format!("http://{b}/follow/"), None, false),
+        ]);
+        let out = get(addr, "/keep/login").to_ascii_lowercase();
+        assert!(out.starts_with("http/1.1 302"), "{out}");
+        assert!(out.contains("\r\nset-cookie: session=abc\r\n"), "{out}");
+        assert!(out.contains("\r\nlocation: /home\r\n"), "{out}");
+        let out = get(addr, "/follow/login").to_ascii_lowercase();
+        assert!(
+            out.starts_with("http/1.1 200") && out.ends_with("home"),
+            "{out}"
+        );
+        assert!(!out.contains("set-cookie"), "{out}");
     }
 
     #[test]

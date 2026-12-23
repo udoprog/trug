@@ -216,8 +216,21 @@ and `wss://` are TLS, checked against the system's root certificates.
 `Transfer-Encoding`, and `Upgrade`. `Host` is set to the backend's host, and
 the client's original host goes in `X-Forwarded-Host` alongside
 `X-Forwarded-Proto: http`. The response is streamed back with its status and
-headers. Redirects are followed (up to 10) unless `no_redirect` is set. System
-proxy settings are not used.
+headers. System proxy settings are not used.
+
+Redirects are followed (up to 10) unless `no_redirect` is set, and the browser
+gets the last response as the answer to its own request. It sees nothing of the
+redirects:
+
+- cookies set on one are lost, and are not sent to where it leads either, so a
+  login which answers with a session cookie and a redirect does not work;
+- the address stays the one it asked for, so relative links in a page it lands
+  on resolve against that.
+
+With `no_redirect = true` each redirect goes to the browser as the backend sent
+it, cookies included. Its `Location` is not rewritten: the browser goes to the
+backend itself where that names the backend's host, and leaves the mount where
+it is a path outside of it.
 
 **WebSocket** upgrades connect to the backend with the client's headers
 (cookies, `Origin`, ...) and, once it accepts, upgrade the client and pipe

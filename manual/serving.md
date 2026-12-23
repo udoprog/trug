@@ -132,9 +132,19 @@ Any proxy also forwards WebSocket upgrades, so `/ws` above needs no entry of
 its own. `https://` and `wss://` backends work too.
 
 The client's headers, cookies included, go to the backend. trug follows the
-backend's redirects itself unless `no_redirect = true`, and rewrites your
-page's `Origin` header to the backend's own with `change_origin = true`, for
-backends that check it. A backend that is down gives `502 Bad Gateway`.
+backend's redirects itself, so the browser never sees them, nor the cookies set
+on them. If a login which redirects does not stick, hand redirects to the
+browser:
+
+```toml
+[[proxy]]
+backend = "http://127.0.0.1:3000/api"
+no_redirect = true
+```
+
+For backends that check the `Origin` header, `change_origin = true` rewrites
+your page's to the backend's own. A backend that is down gives
+`502 Bad Gateway`.
 
 Every `[[proxy]]` key is in [Trug.toml](reference/trug-toml.md#proxy), and
 how requests are routed is in [The dev server](reference/serve.md).
