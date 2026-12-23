@@ -205,7 +205,8 @@ mod tests {
     }
 
     /// The rules are sasso's own: `FsImporter` finds the same file, whichever files there are.
-    /// It lowercases what it finds on Windows, and finds nothing where a URL is ambiguous.
+    /// It spells the whole path as Windows lists it, where a temporary directory may be given
+    /// by its short name, and finds nothing where a URL is ambiguous.
     #[test]
     fn finds_what_sasso_finds() {
         let root = temp("sasso");
@@ -254,6 +255,10 @@ mod tests {
             "../_Style.scss",
         ]);
         let sasso = FsImporter::new(Vec::new());
+        let listed = |path: &str| match cfg!(windows) {
+            true => std::fs::canonicalize(path).unwrap().display().to_string(),
+            false => path.to_owned(),
+        };
         let mut found = 0;
         for files in layouts {
             let _ = std::fs::remove_dir_all(&root);
@@ -268,19 +273,14 @@ mod tests {
                         containing_url: Some(&containing),
                     };
                     let theirs = sasso.canonicalize(url, &ctx).unwrap();
-                    let theirs = theirs.as_ref().map(CanonicalUrl::as_str);
+                    let theirs = theirs.map(|url| listed(url.as_str()));
                     let ours = Target::new(&style, url)
                         .find(from_import, &mut Vec::new())
                         .ok()
-                        .flatten();
-                    let ours = ours.map(|path| path.to_string_lossy().into_owned());
-                    let folded = ours.as_ref().map(|path| match cfg!(windows) {
-                        true => path.to_lowercase(),
-                        false => path.clone(),
-                    });
+                        .flatten()
+                        .map(|path| listed(&path.to_string_lossy()));
                     assert_eq!(
-                        folded.as_deref(),
-                        theirs,
+                        ours, theirs,
                         "{url}, from_import: {from_import}, with {files:?}"
                     );
                     found += usize::from(ours.is_some());

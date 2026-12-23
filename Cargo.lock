@@ -2571,9 +2571,9 @@ dependencies = [
 
 [[package]]
 name = "sasso"
-version = "0.22.2"
+version = "0.23.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2154bfef7f548eae4f9dd2bae19c32c434c251f0529299a2a080c2db08fe7323"
+checksum = "0ca79acd451db0168c0015e5ac1a5fe330ae50af977af0ff25958e2369a4258c"
 dependencies = [
  "chrono",
  "sasso-core",
@@ -2581,9 +2581,9 @@ dependencies = [
 
 [[package]]
 name = "sasso-core"
-version = "0.22.2"
+version = "0.23.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d946b86e0ae2e926bc20fb4fddeeeb58536457864b34048fdc113a944c31e1df"
+checksum = "4d96a82ae6cfbe1716de4f57628aea7b153d914ea39062174a5ff4ba65416e43"
 
 [[package]]
 name = "schannel"
@@ -2818,13 +2818,14 @@ dependencies = [
 
 [[package]]
 name = "sockel"
-version = "0.26.0"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45136899621c3304e781b491dd558fbae8e768d996e9cc5212e05a5d3a43d3e2"
+checksum = "9d5847daa467d94ef03648ea7a2e4c9e9d9cd882997b119eaf266cb3897306a6"
 dependencies = [
  "js-sys",
- "sockel-core 0.26.0",
+ "sockel-core 0.26.2",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "yew",
 ]
@@ -2840,9 +2841,9 @@ dependencies = [
 
 [[package]]
 name = "sockel-core"
-version = "0.26.0"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24faab304306905e989621f1d4ca16d26ceadec87a8f8b0a213ae60b2bf4b3fa"
+checksum = "517cc97821c47e051f73d2dffb5f7ee6cf9686aa99096a9440e92b2f2ab2ab4e"
 dependencies = [
  "yew",
 ]
@@ -3367,7 +3368,7 @@ dependencies = [
  "musli",
  "pulldown-cmark",
  "sockel-core 0.24.9",
- "sockel-core 0.26.0",
+ "sockel-core 0.26.2",
  "syntect",
  "trug-include",
  "trug-module",
