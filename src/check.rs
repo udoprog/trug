@@ -4,7 +4,8 @@
 //! app's own classes (see [`crate::classes`]) are looked for in its Rust sources. A source
 //! writes a class by its constant's name (`style::SIDE_BAR`) or by the class in a string
 //! literal. Comments and test code are not read: each item under a `#[cfg(..)]` which requires
-//! `test` (a module, with its file, a function or a `use`).
+//! `test` (a module, with its file, a function or a `use`). The page writes the classes of its
+//! `class` attributes.
 //!
 //! The reading is lexical, not a parse: see `code` and `class_position` for its limits.
 
@@ -66,8 +67,8 @@ pub struct Report {
     pub unprefixed: BTreeMap<String, Vec<PathBuf>>,
     /// With `[style] prefix`, the app's classes without it that are not foreign.
     pub without_prefix: Vec<String>,
-    /// Custom properties a `var()` uses without a fallback that no stylesheet declares, no Rust
-    /// source writes and no `[style] properties` pattern allows.
+    /// Custom properties a `var()` uses without a fallback that no stylesheet declares, no page
+    /// or Rust source writes and no `[style] properties` pattern allows.
     pub undefined: Vec<properties::Undefined>,
     /// `[style]` patterns (the key, then the pattern) that match nothing.
     pub stale: Vec<(&'static str, String)>,
@@ -117,8 +118,8 @@ impl Report {
         for undefined in &self.undefined {
             let name = &undefined.name;
             out.push(format!(
-                "undefined: var({name}) has no fallback and no stylesheet or Rust source \
-                 defines {name} ({}); define it, or allow it with [style] properties",
+                "undefined: var({name}) has no fallback and no stylesheet, page or Rust \
+                 source defines {name} ({}); define it, or allow it with [style] properties",
                 undefined.at.join(", ")
             ));
         }
@@ -261,17 +262,34 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         files.push((shown, text));
     }
 
-    // The libraries' classes, whether this build styles them, leaves them out or no rule does.
+    // The classes of the libraries, whether this build styles them, leaves them out or no rule
+    // does, and those of the page's own styles.
     let mut known = scanned.styled.clone();
     known.extend(scanned.pruned.iter().cloned());
     known.extend(libraries.iter().flat_map(|module| module.classes()));
+    let page = &scanned.page;
+    for css in &page.styles {
+        known.extend(crate::classes::css_classes(css));
+    }
+    let target = crate::inputs::absolute(&target);
+    let shown = target
+        .strip_prefix(crate::inputs::absolute(&request.root))
+        .unwrap_or(&target);
 
-    let mut report = analyze(&scanned.classes, &known, &files, style);
-    let writers: Vec<(PathBuf, String)> = files
+    let mut report = analyze(
+        &scanned.classes,
+        &known,
+        (shown, &page.classes),
+        &files,
+        style,
+    );
+    let mut writers: Vec<(PathBuf, String)> = files
         .iter()
         .filter(|(shown, _)| !module_files.contains(shown))
         .cloned()
         .collect();
+    // As a string literal writing them.
+    writers.push((shown.to_owned(), format!("{:?}", page.classes.join(" "))));
     report.omitted = omitted(&libraries, &scanned.styled, &writers);
     for omitted in &mut report.omitted {
         omitted.pruned = scanned.pruned.contains(&omitted.class);
@@ -304,7 +322,13 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
             codes.push((file, code(&text)));
         }
     }
-    let (undefined, stale) = properties::undefined(&scanned.css, &sass, &codes, style);
+    let own: Vec<&str> = page
+        .styles
+        .iter()
+        .chain(&page.inline)
+        .map(String::as_str)
+        .collect();
+    let (undefined, stale) = properties::undefined(&scanned.css, &sass, &own, &codes, style);
     report.undefined = undefined;
     report
         .stale
@@ -496,10 +520,12 @@ fn read_live(files: BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, String>, Erro
 }
 
 /// Checks `classes`, the app's, against `files` (path as shown, and contents) under `style`,
-/// `known` being the libraries' classes. Everything but the stale classes file.
+/// `known` being the classes of the libraries and of the page's styles, and `page` its path as
+/// shown and the words of its `class` attributes. Everything but the stale classes file.
 pub(crate) fn analyze(
     classes: &BTreeSet<String>,
     known: &BTreeSet<String>,
+    page: (&Path, &[String]),
     files: &[(PathBuf, String)],
     style: &Style,
 ) -> Report {
@@ -537,6 +563,21 @@ pub(crate) fn analyze(
     let mut unknown = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut idents = BTreeMap::new();
     let mut words = BTreeMap::new();
+    let is_unknown = |word: &str| {
+        prefix.is_some_and(|p| word.len() > p.len() && word.starts_with(p))
+            && !word.ends_with('-')
+            && !classes.contains(word)
+            && !known.contains(word)
+    };
+    let (page, page_words) = page;
+    let page_words: Vec<&str> = page_words.iter().map(String::as_str).collect();
+    count_into(&mut words, &page_words);
+    for word in page_words.iter().filter(|word| is_unknown(word)) {
+        unknown
+            .entry((*word).to_owned())
+            .or_default()
+            .insert(page.to_owned());
+    }
     for (path, code) in &codes {
         for word in bare_words(code, &params) {
             if guarded.contains(word) {
@@ -545,13 +586,7 @@ pub(crate) fn analyze(
                     .or_default()
                     .insert(path.to_path_buf());
             }
-            if let Some(p) = prefix
-                && word.len() > p.len()
-                && word.starts_with(p)
-                && !word.ends_with('-')
-                && !classes.contains(word)
-                && !known.contains(word)
-            {
+            if is_unknown(word) {
                 unknown
                     .entry(word.to_owned())
                     .or_default()

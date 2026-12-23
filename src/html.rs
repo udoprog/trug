@@ -121,6 +121,41 @@ fn text_end(html: &str, from: usize, name: &str) -> usize {
     html.len()
 }
 
+/// What a page itself writes of classes and styles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// The words of its `class` attributes.
+    pub classes: Vec<String>,
+    /// The contents of its `<style>` elements.
+    pub styles: Vec<String>,
+    /// Its `style` attributes.
+    pub inline: Vec<String>,
+}
+
+pub(crate) fn written(html: &str) -> Written {
+    let mut out = Written::default();
+    let mut at = 0;
+    while let Some(tag) = next_tag(html, &mut at) {
+        if tag.end {
+            continue;
+        }
+        if tag.name == "style" {
+            let contents = html.get(tag.range.end..at).unwrap_or_default();
+            out.styles.push(contents.to_owned());
+        }
+        for (key, value) in &tag.attrs {
+            match key.as_str() {
+                "class" => out
+                    .classes
+                    .extend(decode(value).split_whitespace().map(str::to_owned)),
+                "style" => out.inline.push(decode(value)),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 pub fn directives(html: &str) -> Vec<Directive> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -459,6 +494,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_classes_and_styles_a_page_writes() {
+        let html = "<body class=\"app-body  wide\" style='--x: 1'><!-- <b class=no> -->\
+                    <STYLE media=\"a>b\">.a { b: c }</STYLE><script>'<b class=no>'</script>\
+                    <noscript><b CLASS=late&#45;2></b></noscript></body class=no><style>.open {";
+        let written = written(html);
+        assert_eq!(written.classes, ["app-body", "wide", "late-2"]);
+        assert_eq!(written.styles, [".a { b: c }", ".open {"]);
+        assert_eq!(written.inline, ["--x: 1"]);
+    }
+
+    #[test]
     fn replace_keeps_everything_else() {
         let html = "a\r\n <link data-trug rel=\"x\"> \tb";
         let found = directives(html);
@@ -483,12 +529,14 @@ mod tests {
             if let Some(prefix) = html.get(..end) {
                 directives(prefix);
                 public_url_base(prefix);
+                written(prefix);
                 head_end(prefix);
             }
         }
         assert_eq!(directives("<").len(), 0);
         assert_eq!(directives("<!--").len(), 0);
         assert_eq!(directives("<script>").len(), 0);
+        assert_eq!(written("<style"), Written::default());
         let attr = |key: &str, value: &str| (key.to_owned(), value.to_owned());
         assert_eq!(
             attributes(" a b= c='d x'y =z /=w a=2/>rest"),

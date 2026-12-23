@@ -238,8 +238,8 @@ stylesheet styles every component, of which an app renders a few.
   its inline modules too), or a type of the crate it has an `impl` for, is
   named by the app or by a reached module. The app here is its sources (its
   package's library and binary directories, `sources` and `crates`, as `trug
-  check` reads them) and every crate through which it depends on the
-  declaring one.
+  check` reads them), every crate through which it depends on the declaring
+  one, and the `class` attributes of its page.
 - **Always reached.** The crate root (`lib.rs`), the functions of the class
   module, and a module with no `pub` item to name. A `mod` item or a plain
   `pub use` reaches nothing by itself.

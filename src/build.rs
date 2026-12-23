@@ -1733,8 +1733,17 @@ fn pruner_for(
     let roots = crate::check::rust_roots(&request.root, style, manifest.as_deref(), Some(metadata))
         .map_err(|e| format!("[style] prune: {e}"))?;
     let skip = crate::check::generated(style, manifest.as_deref());
-    crate::prune::Pruner::new(metadata, packages, app, &roots, skip.as_deref(), style)
-        .map_err(|e| format!("[style] prune: {e}"))
+    let page = request.config.paths(&request.root).target;
+    crate::prune::Pruner::new(
+        metadata,
+        packages,
+        app,
+        &roots,
+        skip.as_deref(),
+        &page,
+        style,
+    )
+    .map_err(|e| format!("[style] prune: {e}"))
 }
 
 /// Compiles (or reads, for plain CSS) `style`, as [`run_style`] does.
@@ -1979,6 +1988,8 @@ pub(crate) struct Scanned {
     pub css: Vec<(PathBuf, String)>,
     /// The Sass and CSS files the stylesheets were compiled from.
     pub sources: std::collections::BTreeSet<PathBuf>,
+    /// The classes and styles the page itself writes.
+    pub page: html::Written,
 }
 
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
@@ -2081,6 +2092,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         pruned,
         css,
         sources,
+        page: html::written(&html),
     })
 }
 

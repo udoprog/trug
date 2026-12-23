@@ -19,9 +19,10 @@ fn file(text: &str) -> Vec<(PathBuf, String)> {
     vec![(PathBuf::from("src/lib.rs"), text.to_owned())]
 }
 
-/// [`super::analyze`] without a library.
+/// [`super::analyze`] without a library, and with a page writing nothing.
 fn analyze(classes: &BTreeSet<String>, files: &[(PathBuf, String)], style: &Style) -> Report {
-    super::analyze(classes, &BTreeSet::new(), files, style)
+    let page = (Path::new("index.html"), [].as_slice());
+    super::analyze(classes, &BTreeSet::new(), page, files, style)
 }
 
 #[test]
@@ -331,12 +332,33 @@ fn a_librarys_classes_are_known() {
     let report = super::analyze(
         &set(&["app-x"]),
         &set(&["lib-card", "other-x", "app-card"]),
+        (Path::new("index.html"), &[]),
         &file("let class = \"app-x app-card app-typo\";"),
         &style,
     );
     assert_eq!(report.stale, [("foreign", "gone-*".to_owned())]);
     assert_eq!(report.unknown.keys().collect::<Vec<_>>(), ["app-typo"]);
     assert_eq!(report.uses.keys().collect::<Vec<_>>(), ["app-x"]);
+}
+
+#[test]
+fn the_page_writes_its_classes() {
+    let page = Path::new("index.html");
+    let words = strings(&["app-body", "app-typo", "app-boot", "button", "wide"]);
+    let report = super::analyze(
+        &set(&["app-body", "app-button"]),
+        &set(&["app-boot"]),
+        (page, &words),
+        &file("style::BUTTON"),
+        &prefixed(),
+    );
+    assert!(report.dead.is_empty(), "{:?}", report.dead);
+    assert_eq!(
+        report.unknown,
+        BTreeMap::from([("app-typo".to_owned(), vec![page.to_owned()])])
+    );
+    // The page's `button` may be its own.
+    assert!(report.unprefixed.is_empty(), "{:?}", report.unprefixed);
 }
 
 #[test]

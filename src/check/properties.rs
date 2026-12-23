@@ -1,5 +1,6 @@
 //! The **undefined** finding: a custom property a `var()` uses without a fallback that no
-//! rule of the compiled stylesheets declares and no Rust source writes.
+//! rule of the compiled stylesheets or of the page's own styles declares and no Rust source
+//! writes.
 //!
 //! The reading is lexical. In CSS, a `--name` (not inside a longer identifier) right after
 //! `var(` is a use, one followed by `:` or after `@property` a definition; comments and
@@ -166,10 +167,12 @@ fn writes(code: &str, name: &str) -> bool {
 /// `var()` uses without a fallback.
 ///
 /// `css` is each compiled stylesheet (as shown, and its CSS), `sass` each Sass or CSS file
-/// they were compiled from, `code` each Rust source with its comments stripped.
+/// they were compiled from, `page` the styles the page writes itself, which are read for
+/// definitions only, `code` each Rust source with its comments stripped.
 pub(crate) fn undefined(
     css: &[(PathBuf, String)],
     sass: &[(PathBuf, String)],
+    page: &[&str],
     code: &[(PathBuf, String)],
     style: &Style,
 ) -> (Vec<Undefined>, Vec<String>) {
@@ -181,6 +184,9 @@ pub(crate) fn undefined(
         for name in read.bare.into_keys() {
             bare.entry(name).or_default().push(path);
         }
+    }
+    for text in page {
+        defined.extend(properties(text, false).defined);
     }
     let allowed = |name: &str| style.properties.iter().any(|p| matches(p, name));
     let stale = style
@@ -293,7 +299,7 @@ mod tests {
             properties: vec!["--popover-*".into(), "--gone".into()],
             ..Style::default()
         };
-        let (undefined, stale) = super::undefined(&css, &sass, &code, &style);
+        let (undefined, stale) = super::undefined(&css, &sass, &[], &code, &style);
         assert_eq!(
             undefined,
             [Undefined {
@@ -308,11 +314,23 @@ mod tests {
     fn without_a_sass_line_names_the_stylesheet() {
         let css = paths(&[("index.scss", ".c { color: var(--made); }")]);
         let sass = paths(&[("index.scss", ".c { color: var(--#{$name}); }")]);
-        let (undefined, _) = super::undefined(&css, &sass, &[], &Style::default());
+        let (undefined, _) = super::undefined(&css, &sass, &[], &[], &Style::default());
         assert_eq!(
             undefined.first().map(|u| u.at.clone()),
             Some(vec!["index.scss".into()])
         );
+    }
+
+    #[test]
+    fn the_page_defines_properties_and_uses_none() {
+        let css = paths(&[(
+            "index.scss",
+            ".c { a: var(--root) var(--inline) var(--no); }",
+        )]);
+        let page = [":root { --root: 1; b: var(--other); }", "--inline: 2"];
+        let (undefined, _) = super::undefined(&css, &[], &page, &[], &Style::default());
+        let names: Vec<_> = undefined.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["--no"]);
     }
 
     #[test]

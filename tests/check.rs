@@ -268,6 +268,56 @@ fn a_dependency_may_share_the_apps_prefix() {
     assert_eq!(report.unknown, [written("app-typo")].into());
 }
 
+/// Puts `head` and a `<body>` with `class` into the page of `app`.
+fn write_page(app: &Path, head: &str, class: &str) {
+    let page = app.join("index.html");
+    let html = std::fs::read_to_string(&page).unwrap();
+    let html = html
+        .replace("</head>", &format!("{head}</head>"))
+        .replace("<body>", &format!("<body class=\"{class}\">"));
+    std::fs::write(&page, html).unwrap();
+}
+
+#[test]
+fn the_page_writes_classes_and_properties() {
+    let app = app("page", None);
+    let entry = app.join("style/app.scss");
+    let mut sass = std::fs::read_to_string(&entry).unwrap();
+    sass.push_str(".app-live { color: var(--brand); top: var(--gone); }\n");
+    std::fs::write(&entry, sass).unwrap();
+    write_page(
+        &app,
+        "<style>:root { --brand: red } .app-boot { top: 0 }</style>",
+        "app-dead app-boot app-made-up",
+    );
+    let report = check(&request(&app)).unwrap();
+    assert_eq!(report.dead, ["app-button"]);
+    assert_eq!(report.uses["app-dead"], 1);
+    let page = vec![PathBuf::from("index.html")];
+    assert_eq!(
+        report.unknown,
+        [written("app-typo"), ("app-made-up".to_owned(), page)].into()
+    );
+    let undefined: Vec<_> = report.undefined.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(undefined, ["--gone"]);
+}
+
+#[test]
+fn the_page_writes_library_classes() {
+    let (_, app) = with_lib("page-prune", "prune-app");
+    write_page(&app, "", "lc-fancy lc-extra");
+    let mut request = request_at(&app);
+    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    let report = check(&request).unwrap();
+    assert!(report.pruned.is_empty(), "{:?}", report.pruned);
+    let omitted: Vec<_> = report
+        .omitted
+        .iter()
+        .map(|omitted| (omitted.class.as_str(), omitted.files.clone()))
+        .collect();
+    assert_eq!(omitted, [("lc-extra", vec![PathBuf::from("index.html")])]);
+}
+
 #[test]
 fn prune_reads_no_file_of_tests() {
     let (lib, app) = with_lib("prune-test-file", "prune-app");

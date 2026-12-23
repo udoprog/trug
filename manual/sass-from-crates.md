@@ -150,7 +150,7 @@ A class with no Rust name (`.sm\:p-4`) or without the prefix fails the build;
 Constants catch a renamed class, but not a class nothing uses any more, nor a
 string literal that names a class no stylesheet has. `trug check` compiles the
 stylesheets as `trug build` does, without cargo or wasm, and reads the app's
-Rust for each of its classes:
+Rust and its page (`index.html`) for each of its classes:
 
 ```sh
 trug check
@@ -158,18 +158,19 @@ trug check
 
 It fails on:
 
-- **dead**: a class no source writes, as its constant (`style::SIDE_BAR`) or
-  in a string literal;
-- **unknown**: with a `prefix`, a string written as a class that starts with
-  the prefix and names no class, of the app or of a crate (`"app-sidebar"`
-  for `.app-side-bar`);
+- **dead**: a class no source writes, as its constant (`style::SIDE_BAR`), in
+  a string literal or in a `class` attribute of the page;
+- **unknown**: with a `prefix`, a string written as a class, or a class in the
+  page, that starts with the prefix and names no class, of the app, of a crate or
+  of the page's own `<style>` (`"app-sidebar"` for `.app-side-bar`);
 - **unprefixed**: a class's name without its prefix written as a class
   (`"side-bar"`);
 - **prefix**: one of the app's classes without the prefix;
 - **undefined**: a custom property used in a `var()` without a fallback
   (`var(--muted-text)`) that no rule of the compiled stylesheets, the crates'
-  included, declares, and that no Rust source writes as `--muted-text` (a
-  `style` attribute's `--muted-text: ..`, `set_property("--muted-text", ..)`);
+  included, declares, nor a `<style>` or `style` attribute of the page, and
+  that no Rust source writes as `--muted-text` (a `style` attribute's
+  `--muted-text: ..`, `set_property("--muted-text", ..)`);
   besides the app's sources, this reads the libraries of every crate shipping
   styles, whether from a path, a registry or git, so a crate setting its own
   properties inline needs nothing listed (their classes are not checked);

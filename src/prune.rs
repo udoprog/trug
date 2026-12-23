@@ -4,8 +4,8 @@
 //! Rust is read as modules: each file under the lib target's directory is one. A module is
 //! *reached* when one of its `pub` items (at the top of the file or in an inline module), or a
 //! type of the library an `impl` in it is for, is named by the app's sources (its own targets,
-//! `[style] sources` and `[style] crates`, and the crates between the app and a library) or by
-//! a reached module. The crate root, the class module's own code and a module which exports
+//! `[style] sources` and `[style] crates`, the crates between the app and a library, and the
+//! page's `class` attributes) or by a reached module. The crate root, the class module's own code and a module which exports
 //! nothing readable are always reached; a re-export (`pub use`) or a `mod` item reaches
 //! nothing by itself. A library class is kept when a source or a reached module writes it, by
 //! one of its constants or as a literal (a literal ending in `-` that starts it counts, for
@@ -103,13 +103,15 @@ pub(crate) struct Pruner {
 impl Pruner {
     /// The pruner for `packages` (the app's, `app`, left out), or `None` when no library
     /// declares a class module. `roots` are the app's sources, `skip` files not to read as
-    /// the app's (its generated `[style] classes`).
+    /// the app's (its generated `[style] classes`), `page` its HTML.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         metadata: &Metadata,
         packages: &Packages,
         app: Option<&str>,
         roots: &[PathBuf],
         skip: Option<&Path>,
+        page: &Path,
         style: &Style,
     ) -> Result<Option<Self>, String> {
         let mut libraries = Vec::new();
@@ -178,7 +180,10 @@ impl Pruner {
         }
         let mut app = codes(files, &mut inputs)?;
         app.retain(|file, _| skip.as_ref() != Some(file) && !module_files.contains(file));
-        let app: Vec<String> = app.into_values().collect();
+        let mut app: Vec<String> = app.into_values().collect();
+        let page = crate::html::written(&read(&crate::inputs::absolute(page), &mut inputs)?);
+        // As a string literal writing them.
+        app.push(format!("{OPEN}{}{CLOSE}", page.classes.join(" ")));
         let allowed = style.dynamic.iter().chain(&style.foreign).cloned();
         let mut pruner = Self::read(&libraries, &modules, &app, allowed.collect());
         pruner.inputs = inputs;

@@ -109,7 +109,7 @@ trug serve --ignore 'src/shaders/**' --address 127.0.0.1 --address ::1
 
 ## trug check
 
-Checks the app's classes against its Rust. It compiles the page's `scss` and
+Checks the app's classes against its Rust and its page. It compiles the page's `scss` and
 `css` stylesheets as `trug build` does, with the same `pkg:` crates and
 features, but runs no hooks, cargo, wasm-bindgen or modules, and writes
 nothing but `--inventory`. It exits non-zero on any finding: a class no
