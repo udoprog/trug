@@ -161,10 +161,79 @@ fn reads_class_positions_only() {
                   const TONE_CLASSES: &[(&str, &str)] = &[(\"label\", class::A)];\n\
                   html! { <b class=\"in-attr\" type=\"button\" /> };\n\
                   }\n";
+    assert_eq!(words(source), ["in-call", "in-arm", "in-attr"]);
+}
+
+/// The words [`bare_words`] finds in `source`.
+fn words(source: &str) -> Vec<String> {
     let code = code(source);
     let mut known = Helpers::new();
     helpers(&code, &mut known);
-    assert_eq!(bare_words(&code, &known), ["in-call", "in-arm", "in-attr"]);
+    bare_words(&code, &known)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn patterns_are_no_classes() {
+    for pattern in [
+        "\"button\" | \"link\"",
+        "Some(\"reset\")",
+        "(\"a\", _) | (_, \"b\")",
+        "(\"a\", Kind { x: 1 }) | (Kind { name: \"b\" }, _)",
+        "Kind { name: \"a\", .. } if wide",
+        "\"button\" if wide",
+        "\"button\" if matches!(wide, Wide { x: true })",
+        "[\"a\", ..]",
+        "_ if is(\"a\")",
+    ] {
+        let source = format!(
+            "let class = match kind {{ {pattern} => \"yes\", _ => other }};\n\
+             let class = match kind {{ A if wide => \"arm\", {pattern} => style::B }};"
+        );
+        assert_eq!(words(&source), ["yes", "arm"], "{pattern}");
+    }
+    // The literal of a body before another arm is none.
+    let source = "let class = match kind {\n\
+                  A => if wide { \"a\" } else { \"b\" }\n\
+                  B => pick(\"c\", |x| x),\n\
+                  C => Some(\"d\"),\n\
+                  | D | E => \"e\",\n};";
+    assert_eq!(words(source), ["a", "b", "c", "d", "e"]);
+}
+
+#[test]
+fn a_condition_is_no_class() {
+    for condition in [
+        "if matches!(kind, \"submit\")",
+        "if is(kind, \"submit\") && other",
+        "if let Some(x) = map.get(\"key\")",
+        "if let Some(\"key\") = kind",
+        "if open && let Some(x) = map.get(\"key\")",
+    ] {
+        let source = format!(
+            "let class = {condition} {{ \"yes\" }} else {condition} {{ \"also\" }} else {{ \"no\" }};"
+        );
+        assert_eq!(words(&source), ["yes", "also", "no"], "{condition}");
+    }
+    assert_eq!(
+        words("let class = match kind(\"x\") { A if wide => \"a\", _ => \"b\" };"),
+        ["a", "b"]
+    );
+    // A class given to something named for one is still a class.
+    assert_eq!(
+        words("let x = if has_class(\"a\") { 1 } else { 2 };"),
+        ["a"]
+    );
+}
+
+#[test]
+fn literals_split_at_any_space() {
+    assert_eq!(
+        words("let class = \"app-typo  app-button \"; let class = \"app-a \\\n    app-b\";"),
+        ["app-typo", "app-button", "app-a", "app-b"]
+    );
 }
 
 #[test]
@@ -223,6 +292,10 @@ fn odd_sources_do_not_panic() {
         "class: \"app-x\" ,",
         "\u{1}\u{2}\u{1}",
         "fn f(a: [u8; 2], -> x",
+        "\"a\" if",
+        "\"a\" } | é {",
+        "if let = \"a\" let",
+        "\"a\" }}} =>",
     ] {
         let _ = analyze(&classes, &file(text), &prefixed());
     }

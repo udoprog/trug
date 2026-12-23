@@ -18,6 +18,7 @@ use crate::build::BuildRequest;
 use crate::class_module::ClassModule;
 use crate::classes::{const_name, matches};
 use crate::config::Style;
+use crate::source::{closing, leading, plain};
 
 #[derive(Debug)]
 pub enum Error {
@@ -1139,7 +1140,7 @@ fn bare_words<'a>(code: &'a str, helpers: &Helpers) -> Vec<&'a str> {
         if !class_position(before, after, helpers) {
             continue;
         }
-        let parts: Vec<&str> = literal.split(' ').collect();
+        let parts: Vec<&str> = literal.split_whitespace().collect();
         let class_like = |part: &&str| {
             part.starts_with(|c: char| c.is_ascii_lowercase())
                 && part
@@ -1243,19 +1244,84 @@ fn names_class(name: &str) -> bool {
     name.to_ascii_lowercase().contains("class")
 }
 
+/// Whether the literal before `after` is in a `match` arm's pattern or guard: what follows,
+/// out of the groups around it and past `|` and `if`, reaches the `=>` of the arm it is in.
+fn in_pattern(after: &str) -> bool {
+    // Whether a `,` was met in the innermost group left open: it ends an arm, unless the group
+    // closes, as a tuple pattern does.
+    let mut comma = false;
+    // Whether a `|` or `if` was met there: a block after it is still the pattern's.
+    let mut more = false;
+    let mut at = 0usize;
+    let mut last = ' ';
+    while let Some((i, c)) = plain(after.get(at..).unwrap_or_default()).next() {
+        let i = at.saturating_add(i);
+        let rest = after.get(i..).unwrap_or_default();
+        at = i.saturating_add(c.len_utf8());
+        match c {
+            '=' if rest.starts_with("=>") => return !comma,
+            ';' => return false,
+            ',' => {
+                comma = true;
+                more = false;
+            }
+            '|' => more = true,
+            'i' if !is_ident(last) && leading(rest) == "if" => more = true,
+            '{' if !comma && !more => return false,
+            '(' | '[' | '{' => at = closing(after, i),
+            ')' | ']' => {
+                comma = false;
+                more = false;
+            }
+            '}' => {
+                comma = false;
+                more = false;
+                // A struct pattern goes on; after a block, another arm may start.
+                let next = rest.strip_prefix('}').unwrap_or_default().trim_start();
+                if !next.starts_with([')', ']', '}', ',', '|'])
+                    && !next.starts_with("=>")
+                    && leading(next) != "if"
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        last = c;
+    }
+    false
+}
+
+/// Whether the last `let` of `statement` is a condition's: `if let`, `while let`, `&& let`.
+fn conditional_let(statement: &str) -> bool {
+    let words = statement.match_indices("let").filter(|(at, word)| {
+        let before = statement.get(..*at).unwrap_or_default();
+        let after = statement.get(at.saturating_add(word.len())..);
+        !before.ends_with(is_ident) && !after.unwrap_or_default().starts_with(is_ident)
+    });
+    words.last().is_some_and(|(at, _)| {
+        let before = statement.get(..at).unwrap_or_default().trim_end();
+        before.ends_with("&&") || matches!(ident_before(before), "if" | "while")
+    })
+}
+
 /// Whether the literal ending `before` sits in a class. Walking out of the groups around it,
 /// through `Some(..)`, tuples, slices and the arms of a `match` or `if`, it reaches an
 /// attribute, field, binding or macro named for a class, or a parameter of a source's own
 /// `fn` named for one. A tuple's element counts only when bound by a tuple pattern naming it.
+/// A pattern, a comparison and what is in the condition of an `if` or `match` do not count.
 fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
-    let after = after.trim_start();
-    if after.starts_with("=>") || after.starts_with("==") || after.starts_with("!=") {
+    let next = after.trim_start();
+    if next.starts_with("==") || next.starts_with("!=") || in_pattern(after) {
         return false;
     }
     let mut depth = 0usize;
     let mut commas = 0usize;
     let mut element = None;
     let mut inside = false;
+    // Whether the walk came out of a block or an arm: an `if` or `match` before it is what
+    // heads that, and otherwise one whose condition holds the literal.
+    let mut headed = false;
     // Every character matched on is ASCII (or a marker), so `i` and `i + 1` are boundaries.
     for (i, c) in before.char_indices().rev() {
         let head = before.get(..i).unwrap_or_default();
@@ -1264,7 +1330,10 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
             OPEN => inside = false,
             _ if inside => {}
             ')' | ']' | '}' => depth = depth.saturating_add(1),
-            '(' | '[' | '{' if depth > 0 => depth = depth.saturating_sub(1),
+            '(' | '[' | '{' if depth > 0 => {
+                depth = depth.saturating_sub(1);
+                headed |= c == '{' && depth == 0;
+            }
             ',' if depth == 0 => commas = commas.saturating_add(1),
             '(' | '[' => {
                 let head = head.trim_end();
@@ -1274,16 +1343,15 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
                 }
                 let params = (c == '(' && !name.is_empty() && !head.ends_with('!'))
                     .then(|| {
-                        let callee = name.rsplit("::").next().unwrap_or(name);
                         let method = head
                             .get(..head.len().saturating_sub(name.len()))
                             .unwrap_or_default()
                             .trim_end()
                             .ends_with('.');
                         helpers.get(&if method {
-                            format!(".{callee}")
+                            format!(".{name}")
                         } else {
-                            callee.to_owned()
+                            name.to_owned()
                         })
                     })
                     .flatten();
@@ -1293,6 +1361,7 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
                     None => {}
                 }
                 commas = 0;
+                headed = false;
             }
             '{' => {
                 let head = head.trim_end();
@@ -1305,6 +1374,7 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
                     return false;
                 }
                 commas = 0;
+                headed = true;
             }
             ';' if depth == 0 => return false,
             '=' | ':' if depth == 0 => {
@@ -1313,12 +1383,19 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
                     continue;
                 }
                 if c == '=' && next.starts_with('>') {
+                    headed = true;
                     continue;
                 }
                 if c == '=' && (head.ends_with(['=', '!', '<', '>']) || next.starts_with('=')) {
                     return false;
                 }
                 if c == ':' && commas > 0 {
+                    return false;
+                }
+                if c == '=' && conditional_let(statement_of(head)) {
+                    if headed {
+                        continue;
+                    }
                     return false;
                 }
                 if names_class(ident_before(head)) {
@@ -1350,6 +1427,15 @@ fn class_position(before: &str, after: &str, helpers: &Helpers) -> bool {
                     (None, Some(_)) => false,
                     _ => names_class(pattern),
                 };
+            }
+            _ if depth == 0 && is_ident(c) => {
+                let end = i.saturating_add(c.len_utf8());
+                let ends = !before.get(end..).unwrap_or_default().starts_with(is_ident);
+                let word = before.get(..end).map(ident_before).unwrap_or_default();
+                if ends && matches!(word, "if" | "match" | "while") && !std::mem::take(&mut headed)
+                {
+                    return false;
+                }
             }
             _ => {}
         }

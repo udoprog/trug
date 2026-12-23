@@ -199,7 +199,8 @@ and items under `#[cfg(test)]` do not count. The generated `src/style.rs` does
 not count either. A string counts as written as a class when it is assigned
 to, or passed as, something named for a class (`class=`, `let class`,
 `classes!(..)`, a parameter `class: &str` of the app's own `fn`), so
-`type="button"` is not one. The reading is lexical, not a parse: rename a
+`type="button"` is not one, nor is a `match` pattern, a comparison or what the
+condition of an `if` or `match` holds. The reading is lexical, not a parse: rename a
 binding to say `class`, or use `unprefixed`, when it guesses wrong.
 
 `trug -v check` prints each class's use count and the classes used once;

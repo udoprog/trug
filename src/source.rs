@@ -71,7 +71,7 @@ pub(crate) fn items(code: &str) -> Vec<Item<'_>> {
 }
 
 /// `code`'s characters outside its literals.
-fn plain(code: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+pub(crate) fn plain(code: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut inside = false;
     code.char_indices().filter(move |(_, c)| match *c {
         OPEN => {
@@ -101,7 +101,7 @@ fn boundary(code: &str, from: usize) -> Option<(usize, char)> {
 }
 
 /// The index after the bracket closing the one at `open`, or the end.
-fn closing(code: &str, open: usize) -> usize {
+pub(crate) fn closing(code: &str, open: usize) -> usize {
     let mut depth = 0usize;
     for (i, c) in plain(code.get(open..).unwrap_or_default()) {
         match c {
@@ -132,7 +132,7 @@ fn statement_end(code: &str, open: usize) -> usize {
 }
 
 /// The identifier `text` starts with.
-fn leading(text: &str) -> &str {
+pub(crate) fn leading(text: &str) -> &str {
     let end = text
         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
         .unwrap_or(text.len());
