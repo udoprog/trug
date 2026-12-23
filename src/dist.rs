@@ -243,6 +243,11 @@ fn same(a: &Path, b: &Path) -> bool {
 /// Fails when `dist` is or contains one of `keep`, each with what to call it: replacing or
 /// removing `dist` would delete it.
 pub fn check(dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
+    check_as("dist", dist, keep)
+}
+
+/// [`check`] for a directory used as `role`.
+pub(crate) fn check_as(role: &str, dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
     let real = resolve(dist)?;
     for (what, path) in keep {
         let path = absolute(path);
@@ -258,7 +263,7 @@ pub fn check(dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
             continue;
         };
         return Err(refused(format!(
-            "cannot be used as dist: it {relation} {what} ({})",
+            "cannot be used as {role}: it {relation} {what} ({})",
             path.display()
         )));
     }

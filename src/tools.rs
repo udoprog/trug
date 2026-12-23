@@ -13,17 +13,40 @@ use sha2::{Digest, Sha256};
 use crate::build::cache_dir;
 use crate::report::{Event, Reporter, command_line};
 
-/// The binaryen release wasm-opt is downloaded from.
+/// The binaryen release wasm-opt is downloaded from; the sha256 of its archives change with it.
 pub const BINARYEN_VERSION: &str = "version_134.a";
 
-fn binaryen_platform(os: &str, arch: &str) -> Option<&'static str> {
+/// How long a download may go without receiving anything.
+const STALLED: Duration = Duration::from_secs(60);
+
+/// The platform in the name of [`BINARYEN_VERSION`]'s archive, and that archive's sha256. A
+/// published checksum file would only say what the same server says.
+fn binaryen_platform(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     Some(match (os, arch) {
-        ("linux", "x86_64") => "x86_64-linux",
-        ("linux", "aarch64") => "aarch64-linux",
-        ("macos", "x86_64") => "x86_64-macos",
-        ("macos", "aarch64") => "arm64-macos",
-        ("windows", "x86_64") => "x86_64-windows",
-        ("windows", "aarch64") => "arm64-windows",
+        ("linux", "x86_64") => (
+            "x86_64-linux",
+            "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd",
+        ),
+        ("linux", "aarch64") => (
+            "aarch64-linux",
+            "9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df",
+        ),
+        ("macos", "x86_64") => (
+            "x86_64-macos",
+            "d79456af91d338282f04bce729445c84da569442b91fb1f0eab2c94175ed99ac",
+        ),
+        ("macos", "aarch64") => (
+            "arm64-macos",
+            "59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c",
+        ),
+        ("windows", "x86_64") => (
+            "x86_64-windows",
+            "ef0abc38c2ff255e767709ee8796597bfb728f3eb5715eed9041b6398ac7ed16",
+        ),
+        ("windows", "aarch64") => (
+            "arm64-windows",
+            "f623aa770cf721a94c1894ba1f856585551a3187425151ffbefd4faea9e0d5f1",
+        ),
         _ => return None,
     })
 }
@@ -58,9 +81,18 @@ pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
     let found = if runs(&on_path) {
         Ok(on_path)
     } else {
-        let root = cache_dir().join("binaryen").join(BINARYEN_VERSION);
-        let binary = format!("bin/wasm-opt{EXE_SUFFIX}");
-        cached_or_install(&root, &binary, |root| install_wasm_opt(root, reporter))
+        cache_dir().map_err(|e| e.to_string()).and_then(|cache| {
+            let root = cache.join("binaryen").join(BINARYEN_VERSION);
+            let binary = root.join(format!("bin/wasm-opt{EXE_SUFFIX}"));
+            // Installs rename into place, so an existing file is complete.
+            cached_or_install(
+                &root,
+                reporter,
+                || binary.is_file(),
+                || install_wasm_opt(&root, reporter),
+            )?;
+            Ok(binary)
+        })
     };
     match found {
         Ok(path) => {
@@ -80,7 +112,7 @@ pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
 }
 
 fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
-    let platform = binaryen_platform(OS, ARCH)
+    let (platform, sha256) = binaryen_platform(OS, ARCH)
         .ok_or_else(|| format!("no prebuilt wasm-opt for {OS}-{ARCH}"))?;
     let version = BINARYEN_VERSION
         .strip_prefix("version_")
@@ -90,10 +122,10 @@ fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
     let url = binaryen_url(BINARYEN_VERSION, platform);
     let progress = Progress::new(reporter, name);
     install(
+        &client()?,
         root,
         &url,
-        &format!("{url}.sha256"),
-        true,
+        &Checksum::Known(sha256),
         &progress,
         |rel| {
             let name = rel.file_name()?.to_str()?;
@@ -110,21 +142,52 @@ fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
     Ok(())
 }
 
-/// The path of `binary` under `root`, running `install` first when it is missing. Installs
-/// rename into place, so an existing file is complete.
+/// Runs `install` unless `root` is `complete`. One process at a time does, holding a lock on a
+/// file beside `root`; the others wait and use what it installed.
 fn cached_or_install(
     root: &Path,
-    binary: &str,
-    install: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<PathBuf, String> {
-    let path = root.join(binary);
-    if !path.is_file() {
-        install(root)?;
-        if !path.is_file() {
-            return Err(format!("{} was not installed", path.display()));
-        }
+    reporter: &Reporter,
+    complete: impl Fn() -> bool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if complete() {
+        return Ok(());
     }
-    Ok(path)
+    let _lock = lock(root, reporter)?;
+    if complete() {
+        return Ok(());
+    }
+    install()?;
+    if !complete() {
+        return Err(format!("{}: nothing usable was installed", root.display()));
+    }
+    Ok(())
+}
+
+/// Locks the installation at `root` until the file is dropped. The file stays: another process
+/// may be waiting on it.
+fn lock(root: &Path, reporter: &Reporter) -> Result<File, String> {
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let path = root.with_file_name(format!(".{name}.lock"));
+    let error = |e: io::Error| format!("{}: {e}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(error)?;
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(error)?;
+    if let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
+        reporter.emit(&Event::Info(&format!(
+            "waiting for another process to install {}",
+            root.display()
+        )));
+        file.lock().map_err(error)?;
+    }
+    // Where files can't be locked, the rename into place still keeps each install whole.
+    Ok(file)
 }
 
 /// wasm-bindgen at exactly `version`: on `PATH`, else cached, else downloaded, else
@@ -143,22 +206,20 @@ fn find_bindgen(version: &str, reporter: &Reporter) -> Result<PathBuf, String> {
     if has_version(&on_path, version) {
         return Ok(on_path);
     }
-    let root = cache_dir().join("wasm-bindgen").join(version);
+    let cache = cache_dir().map_err(|e| e.to_string())?;
+    let root = cache.join("wasm-bindgen").join(version);
     let cached = root.join(format!("bin/wasm-bindgen{EXE_SUFFIX}"));
-    if has_version(&cached, version) {
-        return Ok(cached);
-    }
-    match download_bindgen(&root, version, reporter) {
-        Ok(()) if has_version(&cached, version) => return Ok(cached),
-        Ok(()) => reporter.emit(&Event::Warning(&format!(
-            "downloaded wasm-bindgen is not version {version}"
-        ))),
-        Err(error) => reporter.emit(&Event::Warning(&error)),
-    }
-    cargo_install_bindgen(&root, version, reporter)?;
-    if !has_version(&cached, version) {
-        return Err(format!("could not install wasm-bindgen-cli {version}"));
-    }
+    let complete = || has_version(&cached, version);
+    cached_or_install(&root, reporter, complete, || {
+        match download_bindgen(&root, version, reporter) {
+            Ok(()) if complete() => return Ok(()),
+            Ok(()) => reporter.emit(&Event::Warning(&format!(
+                "downloaded wasm-bindgen is not version {version}"
+            ))),
+            Err(error) => reporter.emit(&Event::Warning(&error)),
+        }
+        cargo_install_bindgen(&root, version, reporter)
+    })?;
     Ok(cached)
 }
 
@@ -171,10 +232,10 @@ fn download_bindgen(root: &Path, version: &str, reporter: &Reporter) -> Result<(
     let binary = format!("wasm-bindgen{EXE_SUFFIX}");
     let progress = Progress::new(reporter, name);
     install(
+        &client()?,
         root,
         &url,
-        &format!("{url}.sha256sum"),
-        false,
+        &Checksum::Published(format!("{url}.sha256sum")),
         &progress,
         |rel| (rel == Path::new(&binary)).then(|| Path::new("bin").join(&binary)),
     )
@@ -232,14 +293,21 @@ fn has_version(binary: &Path, version: &str) -> bool {
         })
 }
 
-/// Downloads the tar.gz at `url`, checks it against the sha256 file at `checksum` (when one is
-/// published, or always when `required`), and extracts the files `pick` maps to a path into
-/// `root`, which replaces any previous `root` in one rename.
+/// What a download's sha256 is checked against.
+enum Checksum {
+    Known(&'static str),
+    /// The checksum file at this URL. Not every release has one, so without it there is only a
+    /// warning.
+    Published(String),
+}
+
+/// Downloads the tar.gz at `url`, checks it against `checksum`, and extracts the files `pick`
+/// maps to a path into `root`, which replaces any previous `root` in one rename.
 fn install(
+    client: &reqwest::blocking::Client,
     root: &Path,
     url: &str,
-    checksum: &str,
-    required: bool,
+    checksum: &Checksum,
     progress: &Progress<'_>,
     pick: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Result<(), String> {
@@ -251,18 +319,24 @@ fn install(
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = (|| {
-        let client = client()?;
         let archive = tmp.join("archive.tar.gz");
-        let digest = download(&client, url, &archive, progress)?;
-        match get(&client, checksum)? {
-            Some(response) => {
-                let text = response.text().map_err(|e| format!("{checksum}: {e}"))?;
-                if !checksum_matches(&text, &digest) {
-                    return Err(format!("{url}: sha256 does not match {checksum}"));
-                }
+        let digest = download(client, url, &archive, progress)?;
+        match checksum {
+            Checksum::Known(sum) if checksum_matches(sum, &digest) => {}
+            Checksum::Known(sum) => {
+                return Err(format!("{url}: its sha256 is {digest}, not {sum}"));
             }
-            None if required => return Err(format!("{checksum}: not found")),
-            None => {}
+            Checksum::Published(checksum) => match get(client, checksum)? {
+                Some(response) => {
+                    let text = response.text().map_err(|e| format!("{checksum}: {e}"))?;
+                    if !checksum_matches(&text, &digest) {
+                        return Err(format!("{url}: sha256 does not match {checksum}"));
+                    }
+                }
+                None => progress.reporter.emit(&Event::Warning(&format!(
+                    "{url} was not checked: the release publishes no sha256 for it"
+                ))),
+            },
         }
         let out = tmp.join("out");
         if extract(&archive, 1, &out, &pick)? == 0 {
@@ -282,12 +356,17 @@ fn install(
 
 /// The blocking client downloads use.
 pub(crate) fn client() -> Result<reqwest::blocking::Client, String> {
+    client_builder(STALLED).build().map_err(|e| e.to_string())
+}
+
+/// A client whose requests fail once nothing has arrived for `stalled`. The blocking client
+/// starts its timeout anew for each read of a body, so it does not limit how long a download
+/// takes.
+fn client_builder(stalled: Duration) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .user_agent(concat!("trug/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
-        .timeout(None)
-        .build()
-        .map_err(|e| e.to_string())
+        .timeout(stalled)
 }
 
 /// `None` on 404.
@@ -421,13 +500,11 @@ mod tests {
 
     #[test]
     fn asset_names_follow_the_host() {
-        assert_eq!(binaryen_platform("linux", "x86_64"), Some("x86_64-linux"));
-        assert_eq!(binaryen_platform("macos", "aarch64"), Some("arm64-macos"));
-        assert_eq!(
-            binaryen_platform("windows", "x86_64"),
-            Some("x86_64-windows")
-        );
-        assert_eq!(binaryen_platform("freebsd", "x86_64"), None);
+        let platform = |os, arch| binaryen_platform(os, arch).map(|(name, _)| name);
+        assert_eq!(platform("linux", "x86_64"), Some("x86_64-linux"));
+        assert_eq!(platform("macos", "aarch64"), Some("arm64-macos"));
+        assert_eq!(platform("windows", "x86_64"), Some("x86_64-windows"));
+        assert_eq!(platform("freebsd", "x86_64"), None);
         assert_eq!(
             binaryen_url("version_134.a", "x86_64-linux"),
             "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
@@ -499,16 +576,152 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_download_fails_but_a_slow_one_does_not() {
+        let stalled = Duration::from_millis(1500);
+        let run = |pauses: &'static [u64]| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/tool", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                write!(stream, "{head} {}\r\n\r\n", pauses.len()).unwrap();
+                for pause in pauses {
+                    std::thread::sleep(Duration::from_millis(*pause));
+                    // The client is gone once it has given up.
+                    let _ = stream.write_all(b"x");
+                }
+            });
+            let dir = temp(&format!("stall-{}", pauses.len()));
+            let client = client_builder(stalled).no_proxy().build().unwrap();
+            let reporter = Reporter::default();
+            let progress = Progress::new(&reporter, "tool");
+            let result = download(&client, &url, &dir.join("tool"), &progress);
+            server.join().unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            result
+        };
+        // Longer in all than a stall.
+        run(&[600, 600, 600, 600]).unwrap();
+        run(&[0, 3000]).unwrap_err();
+    }
+
+    /// A tar.gz of `files`, below a top directory.
+    fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("top/{path}"), *data)
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn a_download_without_a_published_checksum_is_told_of() {
+        let body = archive(&[("tool", b"tool")]);
+        let sum = hex(&Sha256::digest(&body));
+        // The result, the warnings, and whether the tool is there.
+        let run = |name: &str, checksum: Checksum, published: Option<String>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (checksum, requests) = match checksum {
+                Checksum::Published(path) => (Checksum::Published(format!("{base}{path}")), 2),
+                known => (known, 1),
+            };
+            let mut replies = vec![("200 OK", body.clone())];
+            replies.push(match published {
+                Some(text) => ("200 OK", text.into_bytes()),
+                None => ("404 Not Found", Vec::new()),
+            });
+            let server = std::thread::spawn(move || {
+                for (status, body) in replies.into_iter().take(requests) {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0; 4096];
+                    assert!(stream.read(&mut request).unwrap() > 0);
+                    let head = "Connection: close\r\nContent-Length:";
+                    write!(stream, "HTTP/1.1 {status}\r\n{head} {}\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(&body).unwrap();
+                }
+            });
+            let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = warnings.clone();
+            let reporter = Reporter::new(move |event| {
+                if let Event::Warning(text) = event {
+                    sink.lock().unwrap().push((*text).to_owned());
+                }
+            });
+            let dir = temp(name);
+            let root = dir.join("root");
+            let client = client_builder(STALLED).no_proxy().build().unwrap();
+            let progress = Progress::new(&reporter, "tool");
+            let url = format!("{base}/tool.tar.gz");
+            let result = install(&client, &root, &url, &checksum, &progress, |rel| {
+                Some(rel.to_owned())
+            });
+            server.join().unwrap();
+            let installed = root.join("tool").is_file();
+            fs::remove_dir_all(&dir).unwrap();
+            let warnings = warnings.lock().unwrap().clone();
+            (result, warnings, installed)
+        };
+        let published = || Checksum::Published("/sum".to_owned());
+
+        let (result, warnings, installed) = run("unpublished", published(), None);
+        result.unwrap();
+        assert!(installed);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("publishes no sha256"), "{warnings:?}");
+
+        let (result, warnings, installed) = run("published", published(), Some(sum));
+        result.unwrap();
+        assert!(installed && warnings.is_empty(), "{warnings:?}");
+
+        let other = "0000000000000000000000000000000000000000000000000000000000000000";
+        for (name, checksum) in [("bad", published()), ("known", Checksum::Known(other))] {
+            let (result, _, installed) = run(name, checksum, Some(other.to_owned()));
+            assert!(result.unwrap_err().contains("sha256"));
+            assert!(!installed);
+        }
+    }
+
+    #[test]
     fn cached_tool_is_used_without_installing() {
-        let root = temp("cached");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(root.join("bin/wasm-opt"), "").unwrap();
-        let path = cached_or_install(&root, "bin/wasm-opt", |_| panic!("installed")).unwrap();
-        assert_eq!(path, root.join("bin/wasm-opt"));
-        let missing = root.join("missing");
-        let err = cached_or_install(&missing, "bin/wasm-opt", |_| Ok(())).unwrap_err();
-        assert!(err.contains("was not installed"), "{err}");
-        fs::remove_dir_all(&root).unwrap();
+        let dir = temp("cached");
+        let root = dir.join("root");
+        let reporter = Reporter::default();
+        cached_or_install(&root, &reporter, || true, || panic!("installed")).unwrap();
+        let err = cached_or_install(&root, &reporter, || false, || Ok(())).unwrap_err();
+        assert!(err.contains("nothing usable"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_installs_happen_once() {
+        let dir = temp("concurrent");
+        let root = dir.join("root");
+        let installs = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let install = || {
+                        installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        fs::create_dir(&root).map_err(|e| e.to_string())
+                    };
+                    let reporter = Reporter::default();
+                    cached_or_install(&root, &reporter, || root.is_dir(), install).unwrap();
+                });
+            }
+        });
+        assert_eq!(installs.into_inner(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -523,22 +736,12 @@ mod tests {
     fn extracts_only_picked_files() {
         let dir = temp("extract");
         let archive = dir.join("a.tar.gz");
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            File::create(&archive).unwrap(),
-            flate2::Compression::fast(),
-        ));
-        for (path, data) in [
-            ("top/bin/wasm-opt", &b"opt"[..]),
-            ("top/bin/wasm-dis", b"dis"),
-            ("top/lib/libbinaryen.a", b"a"),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder.append_data(&mut header, path, data).unwrap();
-        }
-        builder.into_inner().unwrap().finish().unwrap();
+        let files: [(&str, &[u8]); 3] = [
+            ("bin/wasm-opt", b"opt"),
+            ("bin/wasm-dis", b"dis"),
+            ("lib/libbinaryen.a", b"a"),
+        ];
+        fs::write(&archive, super::tests::archive(&files)).unwrap();
         let out = dir.join("out");
         let count = extract(&archive, 1, &out, &|rel| {
             (rel == Path::new("bin/wasm-opt")).then(|| rel.to_owned())

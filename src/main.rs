@@ -383,6 +383,10 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             let (config, root) = load_config(config, dist, warn(scope))?;
             let dist = config.paths(&root).dist;
             trug::build::check_dist(&config, &root)?;
+            let cache = tools.then(trug::build::cache_dir).transpose()?;
+            if let Some(cache) = &cache {
+                trug::build::check_cache(cache, &config, &root)?;
+            }
             let mut removed = Vec::new();
             let cleaned = trug::dist::clean(&dist);
             for path in cleaned.map_err(|e| format!("{}: {e}", dist.display()))? {
@@ -416,11 +420,10 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                     Ok::<_, Box<dyn std::error::Error>>(())
                 })?;
             }
-            if tools {
-                let cache = trug::build::cache_dir();
-                if trug::dist::remove(&cache)? {
-                    removed.push(cache.display().to_string());
-                }
+            if let Some(cache) = cache
+                && trug::dist::remove(&cache)?
+            {
+                removed.push(cache.display().to_string());
             }
             if removed.is_empty() {
                 scope.result("nothing to remove");

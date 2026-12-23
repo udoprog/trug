@@ -1,6 +1,7 @@
 //! The build pipeline: hooks, cargo, wasm-bindgen, the output index.html, the dist swap.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::ops::Range;
@@ -1240,7 +1241,7 @@ fn run_modules(
         release: request.release,
         jobs: request.jobs,
         quiet: request.quiet,
-        cache: Some(cache_dir().join("modules")),
+        cache: cache_dir().ok().map(|dir| dir.join("modules")),
         reporter: &request.reporter,
     };
     crate::modules::step::run(&request.config.modules, &step, staging).map_err(Error::Modules)
@@ -2579,12 +2580,12 @@ fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
     (inputs, found)
 }
 
-/// `$CARGO_HOME`, else `~/.cargo`.
+/// `$CARGO_HOME`, else `.cargo` in the home directory, as cargo finds it.
 fn cargo_home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CARGO_HOME") {
-        return Some(dir.into());
+    match std::env::var_os("CARGO_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(absolute(Path::new(&dir))),
+        None => Some(std::env::home_dir()?.join(".cargo")).filter(|dir| dir.is_absolute()),
     }
-    std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo"))
 }
 
 fn cargo_error(message: String) -> Error {
@@ -2853,16 +2854,49 @@ fn run_bindgen(metadata: &Metadata, wasm: &Path, reporter: &Reporter) -> Result<
     Ok(Bindgen::new(dir, name))
 }
 
-/// Where trug keeps the tools it downloads: `$TRUG_CACHE_DIR`, else `$XDG_CACHE_HOME/trug`, else `~/.cache/trug`.
-pub fn cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TRUG_CACHE_DIR") {
-        return dir.into();
-    }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return Path::new(&dir).join("trug");
-    }
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    Path::new(&home).join(".cache/trug")
+/// Where trug keeps the tools it downloads: `$TRUG_CACHE_DIR`, else `$XDG_CACHE_HOME/trug`, else
+/// `~/.cache/trug`. An error when there is no home directory either.
+pub fn cache_dir() -> io::Result<PathBuf> {
+    cache_dir_from(|name| std::env::var_os(name), home_dir()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no directory to cache tools in: there is no home directory; set TRUG_CACHE_DIR",
+        )
+    })
+}
+
+/// [`cache_dir`] with the environment `var` reads. An empty variable is an unset one, and as its
+/// specification asks, a relative `XDG_CACHE_HOME` is ignored.
+fn cache_dir_from(
+    var: impl Fn(&str) -> Option<OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = |name| var(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    path("TRUG_CACHE_DIR")
+        .or_else(|| {
+            let dir = path("XDG_CACHE_HOME").filter(|dir| dir.is_absolute())?;
+            Some(dir.join("trug"))
+        })
+        .or_else(|| Some(home?.join(".cache/trug")))
+}
+
+/// The user's home directory: `$HOME`, else what the system says.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .or_else(std::env::home_dir)
+        .filter(|home| home.is_absolute())
+}
+
+/// Fails when the cache directory `cache` is or contains something a build of `config` needs, or
+/// the home directory: removing it would delete that.
+pub fn check_cache(cache: &Path, config: &Config, root: &Path) -> Result<(), Error> {
+    let paths = config.paths(root);
+    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
+    let mut keep = dist_keep(config, &paths, &html::directives(&html));
+    keep.extend(home_dir().map(|home| ("the home directory", home)));
+    crate::dist::check_as("the cache", cache, &keep).map_err(|e| Error::Io(cache.to_owned(), e))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -3305,6 +3339,36 @@ mod tests {
             app_wasm(None, bins(&[]), None)
                 .unwrap_err()
                 .contains("no wasm")
+        );
+    }
+
+    #[test]
+    fn the_cache_is_never_relative_to_the_project_by_accident() {
+        let dir = |vars: &[(&str, &str)], home: Option<&str>| {
+            let var = |name: &str| {
+                let (_, value) = vars.iter().find(|(key, _)| *key == name)?;
+                Some(OsString::from(value))
+            };
+            cache_dir_from(var, home.map(PathBuf::from))
+        };
+        let home = Some("/home/x");
+        let at = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(dir(&[], home), at("/home/x/.cache/trug"));
+        assert_eq!(dir(&[], None), None);
+        assert_eq!(dir(&[("XDG_CACHE_HOME", "")], None), None);
+        assert_eq!(
+            dir(&[("TRUG_CACHE_DIR", ""), ("XDG_CACHE_HOME", "")], home),
+            at("/home/x/.cache/trug")
+        );
+        assert_eq!(
+            dir(&[("XDG_CACHE_HOME", "cache")], home),
+            at("/home/x/.cache/trug")
+        );
+        #[cfg(unix)]
+        assert_eq!(dir(&[("XDG_CACHE_HOME", "/c")], home), at("/c/trug"));
+        assert_eq!(
+            dir(&[("TRUG_CACHE_DIR", "t"), ("XDG_CACHE_HOME", "/c")], home),
+            at("t")
         );
     }
 

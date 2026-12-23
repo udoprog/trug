@@ -133,6 +133,28 @@ fn a_dist_holding_the_project_is_refused() {
 }
 
 #[test]
+fn a_cache_holding_the_project_is_not_cleaned() {
+    let project = Project::new("cache");
+    project.write("notes.txt", "notes");
+    for cache in [".", "..", "src/.."] {
+        let before = snapshot(&project.top);
+        let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+            .current_dir(&project.app)
+            .env("TRUG_CACHE_DIR", cache)
+            .args(["clean", "--tools"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{cache}: {stderr}");
+        assert!(stderr.contains("cannot be used as the cache"), "{stderr}");
+        assert_eq!(snapshot(&project.top), before, "{cache}");
+    }
+    std::fs::create_dir(project.top.join("cache")).unwrap();
+    project.succeeds(&["clean", "--tools"]);
+    assert!(!project.top.join("cache").exists());
+}
+
+#[test]
 fn a_bad_not_found_fails_before_the_hooks() {
     let project = Project::new("not-found");
     for (path, error) in [
