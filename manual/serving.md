@@ -134,16 +134,11 @@ paths = ["/api/", "/files/", "/opensearch.xml", "/ws"]
 Any proxy also forwards WebSocket upgrades, so `/ws` above needs no entry of
 its own. `https://` and `wss://` backends work too.
 
-The client's headers, cookies included, go to the backend. trug follows the
-backend's redirects itself, so the browser never sees them, nor the cookies set
-on them. If a login which redirects does not stick, hand redirects to the
-browser:
-
-```toml
-[[proxy]]
-backend = "http://127.0.0.1:3000/api"
-no_redirect = true
-```
+The client's headers, cookies included, go to the backend. Its redirects go to
+the browser, and one to the backend itself is rewritten to stay on trug, so a
+login which sets a cookie and redirects works as in production. With
+`follow_redirects = true`, trug follows them itself instead; the browser then
+sees neither them nor the cookies set on them.
 
 For backends that check the `Origin` header, `change_origin = true` rewrites
 your page's to the backend's own. A backend that is down gives

@@ -460,10 +460,10 @@ mod proxy {
         out
     }
 
-    fn proxy(backend: String, path: Option<&str>, no_redirect: bool) -> Proxy {
+    fn proxy(backend: String, path: Option<&str>, follow_redirects: bool) -> Proxy {
         Proxy {
             path: path.map(Into::into),
-            no_redirect,
+            follow_redirects,
             ..Proxy::new(backend)
         }
     }
@@ -614,16 +614,48 @@ mod proxy {
     }
 
     #[test]
-    fn redirects_are_followed_unless_no_redirect() {
+    fn redirects_go_to_the_browser_unless_followed() {
         let b = backend();
         let addr = start(&[
-            proxy(format!("http://{b}/follow/"), None, false),
-            proxy(format!("http://{b}/keep/"), None, true),
+            proxy(format!("http://{b}/keep/"), None, false),
+            proxy(format!("http://{b}/follow/"), None, true),
         ]);
-        assert!(get(addr, "/follow/redir").ends_with("landed"));
         let out = get(addr, "/keep/redir");
         assert!(out.starts_with("HTTP/1.1 302"), "{out}");
         assert!(out.to_lowercase().contains("location: /landed"), "{out}");
+        assert!(get(addr, "/follow/redir").ends_with("landed"));
+    }
+
+    /// The backend names itself by the `Host` it is asked with, as frameworks do.
+    #[test]
+    fn redirects_to_the_backend_stay_on_the_mount() {
+        let b = backend_with(|head| {
+            let host = head.split("\r\nhost: ").nth(1).unwrap();
+            let host = host.split("\r\n").next().unwrap();
+            let location = match head.split(' ').nth(1).unwrap() {
+                "/v2/absolute" => format!("http://{host}/v2/home?a=1"),
+                "/v2/path" => "/v2/home".to_owned(),
+                "/v2/app" => format!("http://{host}/"),
+                "/v2/elsewhere" => "https://login.test/v2/home?back=/v2/".to_owned(),
+                _ => return ok(head),
+            };
+            format!(
+                "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        });
+        let addr = start(&[proxy(format!("http://{b}/v2"), Some("/api"), false)]);
+        for (path, location) in [
+            ("/api/absolute", "/api/home?a=1"),
+            ("/api/path", "/api/home"),
+            ("/api/app", "/"),
+            ("/api/elsewhere", "https://login.test/v2/home?back=/v2/"),
+        ] {
+            let out = get(addr, path);
+            assert!(out.starts_with("HTTP/1.1 303"), "{path}: {out}");
+            assert_eq!(super::header(&out, "location"), Some(location), "{out}");
+        }
+        assert!(get(addr, "/api/home?a=1").contains("get /v2/home?a=1 http/1.1"));
     }
 
     #[test]
@@ -635,17 +667,17 @@ mod proxy {
                  Connection: close\r\n\r\n"
             )
         });
-        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let addr = start(&[proxy(format!("http://{b}/api/"), None, true)]);
         let out = get(addr, "/api/x");
         assert!(out.contains("get /landed http/1.1\r\n"), "{out}");
         assert!(out.contains(&format!("\r\nhost: {other}\r\n")), "{out}");
         assert!(!out.contains(&format!("\r\nhost: {b}\r\n")), "{out}");
     }
 
-    /// A login which answers with a session cookie and a redirect works with `no_redirect`
-    /// only: the browser doesn't see a redirect which is followed, so not its cookie either.
+    /// A login which answers with a session cookie and a redirect works by default. The browser
+    /// doesn't see a redirect which is followed, so not its cookie either.
     #[test]
-    fn cookies_set_on_a_redirect_need_no_redirect() {
+    fn cookies_set_on_a_redirect_reach_the_browser() {
         let b = backend_with(|head| {
             if head.contains("/login ") {
                 "HTTP/1.1 302 Found\r\nSet-Cookie: session=abc\r\nLocation: /home\r\n\
@@ -656,8 +688,8 @@ mod proxy {
             }
         });
         let addr = start(&[
-            proxy(format!("http://{b}/keep/"), None, true),
-            proxy(format!("http://{b}/follow/"), None, false),
+            proxy(format!("http://{b}/keep/"), None, false),
+            proxy(format!("http://{b}/follow/"), None, true),
         ]);
         let out = get(addr, "/keep/login").to_ascii_lowercase();
         assert!(out.starts_with("http/1.1 302"), "{out}");
@@ -809,7 +841,7 @@ mod proxy {
     }
 
     #[test]
-    fn redirects_which_repeat_a_body_go_to_the_browser() {
+    fn followed_redirects_which_repeat_a_body_go_to_the_browser() {
         let b = backend_with(|head| {
             if head.contains("/redir ") {
                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: /landed\r\nContent-Length: 0\r\n\
@@ -819,7 +851,7 @@ mod proxy {
                 ok(head)
             }
         });
-        let addr = start(&[proxy(format!("http://{b}/api/"), None, false)]);
+        let addr = start(&[proxy(format!("http://{b}/api/"), None, true)]);
         let post = |length: &str| {
             super::raw(
                 addr,

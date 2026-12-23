@@ -253,22 +253,27 @@ the client's original host goes in `X-Forwarded-Host` alongside
 `X-Forwarded-Proto: http`. The response is streamed back with its status and
 headers. System proxy settings are not used.
 
-Redirects are followed (up to 10) unless `no_redirect` is set, and the browser
-gets the last response as the answer to its own request. It sees nothing of the
-redirects:
+Redirects go to the browser, with the cookies set on them, so a login which
+answers with a session cookie and a redirect works as it does in production. A
+`Location` on the backend is rewritten to where trug serves it. With
+`path = "/api"` and `backend = "http://127.0.0.1:3000/v2"`:
 
-- cookies set on one are lost, and are not sent to where it leads either, so a
-  login which answers with a session cookie and a redirect does not work;
+| The backend's `Location` | The browser gets |
+| --- | --- |
+| `http://127.0.0.1:3000/v2/home` or `/v2/home` | `/api/home` |
+| `http://127.0.0.1:3000/`, on the backend but under no mount | `/`, the app itself |
+| `https://login.example.com/`, on another host | the same |
+
+With `follow_redirects = true`, trug follows up to 10 redirects itself, and the
+browser gets the last response as the answer to its own request. It sees nothing
+of the redirects:
+
+- cookies set on one are lost, and are not sent to where it leads either;
 - the address stays the one it asked for, so relative links in a page it lands
   on resolve against that.
 
 A 307 or 308 answering a request with a body asks for the body to be sent again,
-which trug has not kept, so it goes to the browser instead of being followed.
-
-With `no_redirect = true` each redirect goes to the browser as the backend sent
-it, cookies included. Its `Location` is not rewritten: the browser goes to the
-backend itself where that names the backend's host, and leaves the mount where
-it is a path outside of it.
+which trug has not kept, so it goes to the browser all the same.
 
 **WebSocket** upgrades connect to the backend with the client's headers
 (cookies, `Origin`, ...) and, once it accepts, upgrade the client and pipe

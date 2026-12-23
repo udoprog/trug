@@ -161,8 +161,8 @@ pub struct Proxy {
     /// Prefixes trug serves that are forwarded as they are, below the backend's path. Not
     /// with `path`.
     pub paths: Vec<String>,
-    /// Hand backend redirects to the client instead of following them.
-    pub no_redirect: bool,
+    /// Follow backend redirects instead of handing them to the browser.
+    pub follow_redirects: bool,
     /// Rewrite the `Origin` header of requests from pages trug serves to the backend's origin.
     pub change_origin: bool,
 }
@@ -174,7 +174,7 @@ impl Proxy {
             backend: backend.into(),
             path: None,
             paths: Vec::new(),
-            no_redirect: false,
+            follow_redirects: false,
             change_origin: false,
         }
     }
@@ -189,11 +189,12 @@ struct RawProxy {
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
-    no_redirect: bool,
+    follow_redirects: bool,
     #[serde(default)]
     change_origin: bool,
     ws: Option<toml::Value>,
     rewrite: Option<toml::Value>,
+    no_redirect: Option<toml::Value>,
 }
 
 impl TryFrom<RawProxy> for Proxy {
@@ -214,6 +215,23 @@ impl TryFrom<RawProxy> for Proxy {
                     .into(),
             );
         }
+        match raw.no_redirect {
+            None => {}
+            Some(toml::Value::Boolean(false)) => {
+                return Err(
+                    "`no_redirect = false` is now `follow_redirects = true`: redirects go to \
+                     the browser unless it is set"
+                        .into(),
+                );
+            }
+            Some(_) => {
+                return Err(
+                    "`no_redirect` was removed: redirects go to the browser by default, so \
+                     delete it"
+                        .into(),
+                );
+            }
+        }
         if raw.path.is_some() && !raw.paths.is_empty() {
             return Err("`path` and `paths` cannot both be set".into());
         }
@@ -226,7 +244,7 @@ impl TryFrom<RawProxy> for Proxy {
             backend: raw.backend,
             path: raw.path,
             paths: raw.paths,
-            no_redirect: raw.no_redirect,
+            follow_redirects: raw.follow_redirects,
             change_origin: raw.change_origin,
         })
     }
@@ -608,9 +626,13 @@ fn shown(path: &Path) -> String {
 }
 
 /// Translates a `Trunk.toml` `[[proxy]]` to trug's keys: trunk's `rewrite` is trug's `path`,
-/// and `ws` is implied by a WebSocket upgrade.
+/// `ws` is implied by a WebSocket upgrade, and `no_redirect` is the default, which `false` turns
+/// off.
 fn trunk_proxy(table: &mut toml::Table) {
     table.remove("ws");
+    if let Some(toml::Value::Boolean(false)) = table.remove("no_redirect") {
+        table.insert("follow_redirects".to_owned(), true.into());
+    }
     if let Some(rewrite) = table.remove("rewrite") {
         table.insert("path".to_owned(), rewrite);
     }
@@ -868,7 +890,7 @@ root = ".."
         assert_eq!(many.paths, ["/api/", "/ws"]);
         assert_eq!(many.path, None);
         assert_eq!(one.path.as_deref(), Some("/ws"));
-        assert!(one.change_origin && !one.no_redirect);
+        assert!(one.change_origin && !one.follow_redirects);
 
         let error = |text: &str| Config::parse(text).unwrap_err().to_string();
         let e = error("[[proxy]]\nbackend = \"ws://h/ws\"\nws = true");
@@ -890,6 +912,31 @@ root = ".."
         .unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(config.proxy[0].path.as_deref(), Some("/ws"));
+        let (config, skipped) = Config::parse_trunk(
+            "[[proxy]]\nbackend = \"http://h/a\"\nno_redirect = true\n\
+             [[proxy]]\nbackend = \"http://h/b\"\nno_redirect = false\n\
+             [[proxy]]\nbackend = \"http://h/c\"\n",
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let follow: Vec<_> = config.proxy.iter().map(|p| p.follow_redirects).collect();
+        assert_eq!(follow, [false, true, false]);
+    }
+
+    #[test]
+    fn no_redirect_says_what_took_its_place() {
+        let error = |value: &str| {
+            let text = format!("[[proxy]]\nbackend = \"http://h/a\"\nno_redirect = {value}\n");
+            Config::parse(&text).unwrap_err().to_string()
+        };
+        assert!(error("true").contains("so delete it"), "{}", error("true"));
+        assert!(
+            error("false").contains("`follow_redirects = true`"),
+            "{}",
+            error("false")
+        );
+        let config = Config::parse("[[proxy]]\nbackend = \"http://h/a\"\nfollow_redirects = true");
+        assert!(config.unwrap().proxy[0].follow_redirects);
     }
 
     #[test]

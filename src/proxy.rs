@@ -6,9 +6,9 @@ use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request};
 use axum::http::header::{
-    CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT,
-    SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING,
-    UPGRADE,
+    CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue, LOCATION, ORIGIN,
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
@@ -80,6 +80,17 @@ impl Mount {
         let query = query.map(|q| format!("?{q}")).unwrap_or_default();
         Some(format!("{base}{separator}{rest}{query}"))
     }
+
+    /// The path trug serves `path` of the backend at, if it is under this mount.
+    fn above(&self, path: &str) -> Option<String> {
+        let rest = path.strip_prefix('/')?;
+        let base = self.base.trim_end_matches('/');
+        if base.is_empty() {
+            return Some(format!("{}/{rest}", self.prefix));
+        }
+        let rest = rest.strip_prefix(base)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", self.prefix))
+    }
 }
 
 #[derive(Clone)]
@@ -93,9 +104,12 @@ pub struct Proxy {
     /// it is kept out of everything that is shown or sent otherwise.
     user_info: String,
     origin: Option<HeaderValue>,
+    /// The backend's root, for telling whether a redirect leads to it.
+    root: reqwest::Url,
+    /// Follows no redirects.
     client: reqwest::Client,
-    /// Never follows redirects: browsers take one as a refusal of the WebSocket.
-    websocket_client: reqwest::Client,
+    /// Follows them, for HTTP requests with `follow_redirects`.
+    following: Option<reqwest::Client>,
 }
 
 impl Proxy {
@@ -157,12 +171,14 @@ impl Proxy {
                 .build()
                 .map_err(Error::Client)
         };
-        let websocket_client = client(Policy::none())?;
-        let client = if config.no_redirect {
-            websocket_client.clone()
+        let following = if config.follow_redirects {
+            Some(client(Policy::limited(10))?)
         } else {
-            client(Policy::limited(10))?
+            None
         };
+        let client = client(Policy::none())?;
+        let root = format!("{scheme}://{host}/");
+        let root = reqwest::Url::parse(&root).map_err(|_| bad("not a URL"))?;
         let origin = if config.change_origin {
             Some(
                 HeaderValue::try_from(format!("{scheme}://{host}"))
@@ -177,8 +193,9 @@ impl Proxy {
             host: host.to_owned(),
             user_info,
             origin,
+            root,
             client,
-            websocket_client,
+            following,
         })
     }
 
@@ -267,14 +284,9 @@ impl Proxy {
         handshake.remove(SEC_WEBSOCKET_EXTENSIONS);
         handshake.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         handshake.insert(UPGRADE, HeaderValue::from_static("websocket"));
-        let answer = self
-            .websocket_client
-            .get(url)
-            .headers(handshake)
-            .send()
-            .await?;
+        let answer = self.client.get(url).headers(handshake).send().await?;
         if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return Ok(passed_on(answer));
+            return Ok(self.passed_on(answer));
         }
         let key = headers.get(SEC_WEBSOCKET_KEY).map(HeaderValue::as_bytes);
         let accept = derive_accept_key(key.unwrap_or_default());
@@ -318,13 +330,15 @@ impl Proxy {
         };
         // The client sets `Host` itself, to the server each redirect leads to.
         let upstream = self
-            .client
+            .following
+            .as_ref()
+            .unwrap_or(&self.client)
             .request(parts.method, url)
             .headers(headers)
             .body(body)
             .send()
             .await?;
-        Ok(passed_on(upstream))
+        Ok(self.passed_on(upstream))
     }
 }
 
@@ -340,6 +354,53 @@ impl Proxy {
             out.insert(ORIGIN, origin.clone());
         }
         out
+    }
+}
+
+impl Proxy {
+    /// The backend's response as the client gets it.
+    fn passed_on(&self, upstream: reqwest::Response) -> Response {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = upstream.status();
+        for (name, value) in end_to_end(upstream.headers()) {
+            let location = (name == LOCATION)
+                .then(|| self.location(upstream.url(), value.to_str().ok()?))
+                .flatten()
+                .and_then(|location| HeaderValue::try_from(location).ok());
+            let value = location.unwrap_or_else(|| value.clone());
+            response.headers_mut().append(name.clone(), value);
+        }
+        *response.body_mut() = Body::from_stream(upstream.bytes_stream());
+        response
+    }
+
+    /// Where the browser finds what `location` names in a response from `url`, or `None` to
+    /// leave it as it is.
+    ///
+    /// What is on the backend is served under a mount. Where no mount has it, only its path is
+    /// kept: in production the app and the backend share a host, and `http://<backend>/` is
+    /// the app's own page.
+    fn location(&self, url: &reqwest::Url, location: &str) -> Option<String> {
+        let target = url.join(location).ok()?;
+        if target.origin() != self.root.origin() {
+            // Relative to the server a followed redirect led to, which the browser didn't see.
+            let relative = reqwest::Url::parse(location).is_err();
+            return relative.then(|| target.into());
+        }
+        let path = target.path();
+        let mounted = self.mounts.iter().find_map(|mount| mount.above(path));
+        let mut out = mounted.unwrap_or_else(|| path.to_owned());
+        if out.starts_with("//") {
+            // Would name another host.
+            return None;
+        }
+        for (mark, part) in [('?', target.query()), ('#', target.fragment())] {
+            if let Some(part) = part {
+                out.push(mark);
+                out.push_str(part);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -431,17 +492,6 @@ fn has_dot_segments(path: &str) -> bool {
     decoded
         .split(|b| matches!(b, b'/' | b'\\'))
         .any(|segment| matches!(segment, b"." | b".."))
-}
-
-/// The backend's response as the client gets it.
-fn passed_on(upstream: reqwest::Response) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = upstream.status();
-    for (name, value) in end_to_end(upstream.headers()) {
-        response.headers_mut().append(name.clone(), value.clone());
-    }
-    *response.body_mut() = Body::from_stream(upstream.bytes_stream());
-    response
 }
 
 async fn pipe(client: WebSocket, backend: WebSocketStream<reqwest::Upgraded>) {
@@ -599,6 +649,62 @@ mod tests {
         assert_eq!(
             p.request_url(&"/api/x?q".parse().unwrap()).unwrap(),
             "http://me:se%40cret@h:1/x?q"
+        );
+    }
+
+    #[test]
+    fn locations_on_the_backend_become_those_of_the_mount() {
+        let at = |proxy: &Proxy, from: &str, location: &str| {
+            proxy.location(&from.parse().unwrap(), location)
+        };
+        let some = |text: &str| Some(text.to_owned());
+
+        let p = proxy("http://h:1/v2/", Some("/api"));
+        let from = "http://h:1/v2/session/login";
+        for (location, expected) in [
+            ("http://h:1/v2/home?a=1#top", "/api/home?a=1#top"),
+            ("/v2/home", "/api/home"),
+            ("/v2", "/api"),
+            ("//h:1/v2/home", "/api/home"),
+            ("home", "/api/session/home"),
+            ("../home", "/api/home"),
+            ("?again", "/api/session/login?again"),
+            // Not mounted.
+            ("http://h:1/", "/"),
+            ("/v2x", "/v2x"),
+            ("http://h:1/v2/../admin", "/admin"),
+        ] {
+            assert_eq!(at(&p, from, location), some(expected), "{location}");
+        }
+        for location in [
+            "https://h:1/v2/home",
+            "http://h:2/v2/home",
+            "http://login.test/v2/home",
+            "http://h:1@login.test/v2",
+            "mailto:me@h",
+            "http://h:1//evil.test/",
+            "http://h:1/\\evil.test/",
+            "http://[",
+        ] {
+            assert_eq!(at(&p, from, location), None, "{location}");
+        }
+        // Not `None`: the browser would take the port of trug.
+        assert_eq!(at(&p, from, "//login.test/x"), some("http://login.test/x"));
+
+        // The backend's root, and default ports.
+        let p = proxy("http://h", Some("/api"));
+        assert_eq!(at(&p, "http://h/x", "/home"), some("/api/home"));
+        assert_eq!(at(&p, "http://h/x", "http://h:80/"), some("/api/"));
+        let p = many("http://h:1/v2", &["/api/", "/files"]);
+        let from = "http://h:1/v2/api/x";
+        assert_eq!(at(&p, from, "/v2/files/a"), some("/files/a"));
+        assert_eq!(at(&p, from, "/v2/api/y"), some("/api/y"));
+        assert_eq!(at(&p, from, "/login"), some("/login"));
+
+        // After a redirect which was followed to another server.
+        assert_eq!(
+            at(&p, "http://other.test/a/b", "c"),
+            some("http://other.test/a/c")
         );
     }
 

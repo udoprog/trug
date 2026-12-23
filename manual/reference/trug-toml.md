@@ -326,11 +326,12 @@ the first entry whose prefix matches a request wins. See
 | `backend` | URL | required | The backend: `http://`, `https://`, `ws://` or `wss://`. `ws://` and `wss://` mean the same as `http://` and `https://`: every proxy forwards both HTTP requests and WebSocket upgrades. Its path is the prefix trug serves, unless `path` or `paths` is set. |
 | `path` | string | the backend's path | The prefix trug serves, starting with `/`. A request's path under it is appended to the backend's path. |
 | `paths` | array of strings | `[]` | Prefixes trug serves, each starting with `/`, forwarded as they are: a request's whole path is appended to the backend's path. Not with `path`. |
-| `no_redirect` | bool | `false` | Hand backend redirects to the browser, with the cookies set on them, as a login which redirects needs. By default trug follows up to 10 itself and the cookies are lost. See [Proxies](serve.md#proxies). |
+| `follow_redirects` | bool | `false` | Follow up to 10 backend redirects instead of handing them to the browser. Cookies set on them are lost. See [Proxies](serve.md#proxies). |
 | `change_origin` | bool | `false` | Replace the `Origin` header of requests from the pages trug serves with the backend's origin. Requests from other sites keep theirs. |
 
 A prefix must not be empty: a backend without a path needs a `path` or
-`paths`. trug's earlier `rewrite` key is now `path`, and `ws` is gone; both
+`paths`. trug's earlier `rewrite` key is now `path`, and `ws` and `no_redirect`
+are gone: redirects go to the browser unless `follow_redirects` is set. All three
 are errors that say so.
 
 ```toml

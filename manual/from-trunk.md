@@ -22,11 +22,11 @@ them.
 `target` and `dist`, `[[hooks]]` with `stage = "pre_build"`, `command` and
 `command_arguments` (and trug's `inputs` and `outputs`), `[serve]` with `addresses`, `port` and `headers`
 (and trug's `allowed_hosts`),
-`[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend` and
-`no_redirect`. trunk's `rewrite` is trug's `path`, and `ws` is not needed: any
-proxy forwards WebSocket upgrades. A `Trunk.toml` is translated for you; in a
-`Trug.toml`, `rewrite` and `ws` are errors that say so. Any other key is an error,
-so trug tells you what it does not support instead of ignoring it. Once you
+`[watch]` with `watch` and `ignore`, and `[[proxy]]` with `backend`. trunk's
+`rewrite` is trug's `path`, `ws` is not needed, since any proxy forwards
+WebSocket upgrades, and neither is `no_redirect`, which is the default. A
+`Trunk.toml` is translated for you; in a `Trug.toml`, `rewrite`, `ws` and
+`no_redirect` are errors that say so. Any other key is an error, so trug tells you what it does not support instead of ignoring it. Once you
 rename the file, remove the keys trug warned about. All keys are in
 [Trug.toml](reference/trug-toml.md).
 
@@ -46,6 +46,9 @@ The directives trug supports are `rust`, `scss`, `css`, `copy-dir`,
 - **A `dist` trunk left has to go first.** trug
   [replaces only what it built](reference/dist.md#which-directories-can-be-dist),
   so delete the old `dist`, or run `trug clean`, before the first build.
+- **Proxied redirects go to the browser.** trunk follows a backend's redirects
+  unless `no_redirect` is set, which loses the cookies set on them. trug does so
+  only with [`follow_redirects = true`](reference/trug-toml.md#proxy).
 - **Sass needs no dart-sass.** trug compiles it in-process, and resolves
   `pkg:<crate>` URLs to the Sass your dependencies ship. See
   [Sass from crates](sass-from-crates.md).
