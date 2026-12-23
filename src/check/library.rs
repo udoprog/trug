@@ -11,6 +11,7 @@ use std::path::Path;
 use super::{Error, Report};
 use crate::build::{BuildRequest, WASM_TARGET};
 use crate::class_module::ClassModule;
+use crate::classes::escape;
 
 /// What the library check found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,17 +42,23 @@ impl Library {
         let mut out = Vec::new();
         for class in &self.unnamed {
             out.push(format!(
-                "unnamed: .{class} is styled and no constant in {module} names it"
+                "unnamed: .{} is styled and no constant in {module} names it",
+                escape(class)
             ));
         }
         for (name, class) in &self.unstyled {
             out.push(format!(
-                "unstyled: {name} names .{class}, which no rule styles; add it to \
-                 [package.metadata.trug] unstyled if it is a hook, else remove it"
+                "unstyled: {name} names .{}, which no rule styles; add it to \
+                 [package.metadata.trug] unstyled if it is a hook, else remove it",
+                escape(class)
             ));
         }
         for (class, names) in &self.shared {
-            out.push(format!("shared: {} all name .{class}", names.join(", ")));
+            out.push(format!(
+                "shared: {} all name .{}",
+                names.join(", "),
+                escape(class)
+            ));
         }
         for class in &self.stale {
             out.push(format!(

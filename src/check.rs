@@ -17,7 +17,7 @@ use cargo_metadata::{Metadata, Package, Target, TargetKind};
 
 use crate::build::BuildRequest;
 use crate::class_module::ClassModule;
-use crate::classes::{const_name, matches};
+use crate::classes::{const_name, escape, matches};
 use crate::config::Style;
 use crate::source::{
     arguments, block_end, closing, item_end, leading, next_attribute, plain, test_files,
@@ -98,8 +98,9 @@ impl Report {
         let mut out = Vec::new();
         for class in &self.dead {
             out.push(format!(
-                "dead: .{class} is styled and written by no source; remove it, or allow it \
-                 with [style] dynamic or foreign"
+                "dead: .{} is styled and written by no source; remove it, or allow it \
+                 with [style] dynamic or foreign",
+                escape(class)
             ));
         }
         for (word, files) in &self.unknown {
@@ -116,7 +117,7 @@ impl Report {
             ));
         }
         for undefined in &self.undefined {
-            let name = &undefined.name;
+            let name = escape(&undefined.name);
             out.push(format!(
                 "undefined: var({name}) has no fallback and no stylesheet, page or Rust \
                  source defines {name} ({}); define it, or allow it with [style] properties",
@@ -126,8 +127,9 @@ impl Report {
         let prefix = self.prefix.as_deref().unwrap_or_default();
         for class in &self.without_prefix {
             out.push(format!(
-                "prefix: .{class} does not start with [style] prefix `{prefix}`; rename it, or \
-                 list it in [style] foreign"
+                "prefix: .{} does not start with [style] prefix `{prefix}`; rename it, or \
+                 list it in [style] foreign",
+                escape(class)
             ));
         }
         for (key, pattern) in &self.stale {
@@ -155,7 +157,7 @@ impl Report {
             };
             out.push(format!(
                 "omitted: .{} ({constants}) is written ({}) and this build leaves it out: {why}",
-                omitted.class,
+                escape(&omitted.class),
                 paths(&omitted.files)
             ));
         }
@@ -595,6 +597,7 @@ pub(crate) fn analyze(
         }
         count_into(&mut idents, &identifiers(code));
         count_into(&mut words, &literals(code));
+        count_into(&mut words, &odd_words(code));
     }
 
     let mut uses = BTreeMap::new();
@@ -698,7 +701,7 @@ pub(crate) fn omitted(
             let named = paths
                 .iter()
                 .any(|path| constants.iter().any(|c| path.ends_with(c)));
-            if named || literals(code).contains(&class) {
+            if named || literals(code).contains(&class) || odd_words(code).contains(&class) {
                 writers.push(path.to_path_buf());
             }
         }
@@ -959,6 +962,17 @@ fn literals(code: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+/// The words between spaces in [`code`]'s string literals which [`literals`] splits: classes
+/// such as `sm:p-4` and `w-1/2`.
+pub(crate) fn odd_words(code: &str) -> Vec<&str> {
+    code.split(OPEN)
+        .skip(1)
+        .filter_map(|rest| rest.split(CLOSE).next())
+        .flat_map(str::split_whitespace)
+        .filter(|word| word.contains(|c: char| !(is_ident(c) || c == '-')))
+        .collect()
 }
 
 /// The source without comments and without its test code, string literals kept as

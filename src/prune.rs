@@ -557,9 +557,11 @@ fn idents(code: &str) -> BTreeSet<String> {
     out
 }
 
-/// The words inside `code`'s literals, punctuation but `-` and `_` splitting them.
+/// The words inside `code`'s literals, punctuation but `-` and `_` splitting them, and those
+/// between spaces.
 fn literals(code: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    let odd = crate::check::odd_words(code);
+    let mut out: BTreeSet<String> = odd.into_iter().map(str::to_owned).collect();
     let mut word = String::new();
     let mut inside = false;
     for c in code.chars() {

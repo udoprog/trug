@@ -534,7 +534,7 @@ fn check(
                 (false, false) => "",
             };
             table.row([
-                Cell::from(format!(".{class}")),
+                Cell::from(format!(".{}", trug::classes::escape(class))),
                 Cell::from(*uses),
                 Cell::from(note),
             ]);
@@ -545,7 +545,7 @@ fn check(
             .filter(|c| !report.uses.contains_key(*c))
         {
             table.row([
-                Cell::from(format!(".{class}")),
+                Cell::from(format!(".{}", trug::classes::escape(class))),
                 Cell::from(0usize),
                 Cell::from("pruned"),
             ]);

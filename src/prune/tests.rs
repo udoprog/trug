@@ -409,6 +409,19 @@ fn finds_the_crates_between_the_app_and_a_library() {
 }
 
 #[test]
+fn a_class_with_escapes_is_written_by_its_name() {
+    let consts = [("HALF", "lib-w-1/2"), ("THIRD", "lib-w-1/3")];
+    let files = [(
+        Role::Module,
+        "pub struct W;\nfn w() { class::HALF; class::THIRD; }\n",
+    )];
+    let unreached = dropped(&consts, &files, "let class = \"a lib-w-1/2\";");
+    assert_eq!(unreached, set(&["lib-w-1/3"]));
+    let css = ".lib-w-1\\/2 { a: b }\n.lib-w-1\\/3 { a: b }";
+    assert_eq!(prune(css, &unreached).0, ".lib-w-1\\/2 { a: b }");
+}
+
+#[test]
 fn stems() {
     assert_eq!(common_stem(["sockel-a", "sockel-b-c"].into_iter()), 7);
     assert_eq!(common_stem(["sockel-a"].into_iter()), 7);

@@ -4,6 +4,8 @@
 //! A class is the app's when the compiled CSS names it in a selector and no package's
 //! stylesheet the importer loaded spells it as `.name` or by `&-suffix` (see
 //! [`sass_classes`]); the packages' classes stay with their constants in the packages.
+//!
+//! A class is its name, as Rust and HTML write it: `sm:p-4` for the selector `.sm\:p-4`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -27,16 +29,19 @@ impl fmt::Display for Error {
         match self {
             Error::Name(class) => write!(
                 f,
-                "class .{class} has no Rust constant name: only ASCII letters, digits, `-` and \
-                 `_` are allowed, not starting with a digit; leave it out with [style] foreign"
+                "class .{} has no Rust constant name: only ASCII letters, digits, `-` and \
+                 `_` are allowed, not starting with a digit; leave it out with [style] foreign",
+                escape(class)
             ),
             Error::Collision(a, b) => {
+                let (a, b) = (escape(a), escape(b));
                 write!(f, "classes .{a} and .{b} have the same Rust constant name")
             }
             Error::Unprefixed { class, prefix } => write!(
                 f,
-                "class .{class} does not start with [style] prefix `{prefix}`; rename it or \
-                 leave it out with [style] foreign"
+                "class .{} does not start with [style] prefix `{prefix}`; rename it or \
+                 leave it out with [style] foreign",
+                escape(class)
             ),
         }
     }
@@ -105,7 +110,7 @@ pub fn render<'c>(
     }
     let mut out = String::from(HEADER);
     for (name, class) in consts {
-        out.push_str(&format!("\n/// `.{class}`\n"));
+        out.push_str(&format!("\n/// `.{}`\n", escape(class)));
         out.push_str(&const_item(&name, class));
     }
     Ok(out)
@@ -189,6 +194,61 @@ pub fn is_fresh(path: &Path, contents: &str) -> bool {
 /// Where `[style] classes = true` writes, relative to the app's package directory.
 pub const DEFAULT_PATH: &str = "src/style.rs";
 
+/// `name`, a class or custom property, as CSS writes it: `sm:p-4` is `sm\:p-4`.
+pub fn escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last = None;
+    for (i, c) in name.chars().enumerate() {
+        // A digit starting the name, or following its first `-`.
+        let digit = c.is_ascii_digit() && (i == 0 || (i == 1 && last == Some('-')));
+        if digit || c.is_ascii_control() {
+            out.push_str(&format!("\\{:x} ", u32::from(c)));
+        } else {
+            if !is_name_char(c) || name == "-" {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        last = Some(c);
+    }
+    out
+}
+
+/// `name` as CSS writes it, its escapes replaced by what they stand for.
+pub(crate) fn unescape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(read_escape(&mut chars)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// What the escape `chars` go on with, after its `\`, stands for: up to six hex digits and a
+/// space, or any other character for itself.
+fn read_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let mut code = 0u32;
+    let mut digits = 0usize;
+    while digits < 6
+        && let Some(digit) = chars.peek().and_then(|c| c.to_digit(16))
+    {
+        chars.next();
+        code = code.saturating_mul(16).saturating_add(digit);
+        digits = digits.saturating_add(1);
+    }
+    if digits == 0 {
+        return chars.next();
+    }
+    if chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+        chars.next();
+    }
+    let c = char::from_u32(code).filter(|c| *c != '\0');
+    Some(c.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
 /// The classes the selectors of compiled `css` name, each once. At-rule preludes,
 /// declarations, strings and comments are skipped.
 pub fn css_classes(css: &str) -> BTreeSet<String> {
@@ -267,6 +327,9 @@ fn plain_sass(text: &str) -> String {
 
     let mut out = String::with_capacity(text.len());
     let mut stack: Vec<Inside> = Vec::new();
+    // Whether it is in an unquoted `url(..)`, where `//` starts no comment.
+    let mut url = false;
+    let mut word = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let next = chars.peek().copied();
@@ -284,12 +347,22 @@ fn plain_sass(text: &str) -> String {
             continue;
         }
         match c {
-            '/' if next == Some('*') => {
+            '(' if word.eq_ignore_ascii_case("url") => url = starts_unquoted(chars.clone()),
+            ')' | '\n' => url = false,
+            _ => {}
+        }
+        if is_name_char(c) {
+            word.push(c);
+        } else {
+            word.clear();
+        }
+        match c {
+            '/' if next == Some('*') && !url => {
                 chars.next();
                 skip_block_comment(&mut chars);
                 push(&mut stack, &mut out, ' ');
             }
-            '/' if next == Some('/') => {
+            '/' if next == Some('/') && !url => {
                 for c in chars.by_ref() {
                     if c == '\n' {
                         break;
@@ -317,6 +390,11 @@ fn plain_sass(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether what a `url(` holds, `chars`, is no string.
+pub(crate) fn starts_unquoted(mut chars: impl Iterator<Item = char>) -> bool {
+    !matches!(chars.find(|c| !c.is_whitespace()), Some('"' | '\''))
 }
 
 /// Adds the class of each `&-suffix` in the selectors of `plain`, as [`plain_sass`] gives it:
@@ -476,16 +554,13 @@ pub(crate) fn selector_class_set(selector: &str) -> BTreeSet<String> {
     classes
 }
 
-/// The name `chars` go on with, its escapes as written.
+/// The name `chars` go on with, its escapes replaced by what they stand for.
 fn read_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut name = String::new();
     while let Some(&next) = chars.peek() {
         if next == '\\' {
             chars.next();
-            name.push(next);
-            if let Some(escaped) = chars.next() {
-                name.push(escaped);
-            }
+            name.extend(read_escape(chars));
         } else if is_name_char(next) {
             chars.next();
             name.push(next);
@@ -506,12 +581,11 @@ fn selector_classes(text: &str, after_space: bool, classes: &mut BTreeSet<String
             && chars.peek().copied().is_some_and(is_name_start)
             && !(after_space && (is_name_char(last) || last == '$' || last == '.'))
         {
-            let name = read_name(&mut chars);
             // `.-5` and the like are numbers, not classes.
-            let digit = name
-                .strip_prefix('-')
-                .and_then(|rest| rest.chars().next())
-                .is_some_and(|c| c.is_ascii_digit());
+            let mut ahead = chars.clone();
+            let digit =
+                ahead.next() == Some('-') && ahead.next().is_some_and(|c| c.is_ascii_digit());
+            let name = read_name(&mut chars);
             last = ' ';
             // One going on with an interpolation is no whole name.
             if !digit && name != "-" && chars.peek() != Some(&UNKNOWN) {
@@ -591,8 +665,8 @@ mod tests {
             render(["a-b", "a_b"], &Naming::default()),
             Err(Error::Collision("a-b".into(), "a_b".into()))
         );
-        let error = render(["sm\\:p-4"], &Naming::default()).unwrap_err();
-        assert_eq!(error, Error::Name("sm\\:p-4".into()));
+        let error = render(["sm:p-4"], &Naming::default()).unwrap_err();
+        assert_eq!(error, Error::Name("sm:p-4".into()));
         assert!(error.to_string().contains(".sm\\:p-4"));
     }
 
@@ -617,10 +691,14 @@ mod tests {
 [title=".no"] .h:not(.i) { content: ".nope"; }
 @font-face { src: url(a.woff); }
 .sm\:p-4 { x: 1.5em; }
+.\32 xl, .w-1\/2:hover, .\000041bc, .-\35 , .x\2c y { x: y }
 "#;
         assert_eq!(
             css_classes(css),
-            set(&["a-b", "d", "c", "e", "f", "g", "h", "i", "sm\\:p-4"])
+            set(&[
+                "a-b", "d", "c", "e", "f", "g", "h", "i", "sm:p-4", "2xl", "w-1/2", "Abc", "-5",
+                "x,y"
+            ])
         );
     }
 
@@ -641,6 +719,36 @@ $m: map.get($x, "a.b");
             &mut found,
         );
         assert_eq!(found, set(&["active", "lib-x", "lib-y", "lib-z", "off"]));
+    }
+
+    #[test]
+    fn names_are_escaped_as_css_writes_them() {
+        for (name, escaped) in [
+            ("a-b_1", "a-b_1"),
+            ("sm:p-4", "sm\\:p-4"),
+            ("w-1/2", "w-1\\/2"),
+            ("2xl", "\\32 xl"),
+            ("-5", "-\\35 "),
+            ("--gap-1.5", "--gap-1\\.5"),
+            ("-", "\\-"),
+            ("é", "é"),
+            ("a\tb", "a\\9 b"),
+        ] {
+            assert_eq!(escape(name), escaped);
+            assert_eq!(unescape(escaped), name);
+        }
+        assert_eq!(unescape("\\0 a\\d800 b\\"), "\u{fffd}a\u{fffd}b");
+    }
+
+    #[test]
+    fn a_url_holds_no_comment() {
+        assert_eq!(
+            sass(
+                ".a { b: url(//cdn/x.png); c: URL( https://x/*y); } .b { b: url( \"//x\") } // .c"
+            ),
+            set(&["a", "b"])
+        );
+        assert_eq!(sass(".sm\\:a { &\\:b { c: d } }"), set(&["sm:a", "sm:a:b"]));
     }
 
     fn sass(text: &str) -> BTreeSet<String> {

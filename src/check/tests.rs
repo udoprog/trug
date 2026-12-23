@@ -323,6 +323,20 @@ fn flags_an_allowance_that_matches_nothing() {
 }
 
 #[test]
+fn classes_with_escapes_are_written_by_their_names() {
+    let classes = crate::classes::css_classes(".sm\\:p-4, .w-1\\/2, .\\32 xl, .w-1\\/3 { a: b }");
+    let report = analyze(
+        &classes,
+        &file("let class = \"sm:p-4 w-1/2\"; f(\"2xl\")"),
+        &Style::default(),
+    );
+    assert_eq!(report.dead, ["w-1/3"]);
+    assert_eq!(report.uses.get("sm:p-4"), Some(&1));
+    let findings = report.findings();
+    assert!(findings[0].starts_with("dead: .w-1\\/3 is"), "{findings:?}");
+}
+
+#[test]
 fn a_librarys_classes_are_known() {
     let style = Style {
         dynamic: strings(&["lib-*"]),

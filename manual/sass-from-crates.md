@@ -196,6 +196,9 @@ unprefixed = ["button"]    # type="button" style words that are no class
 crates = ["app-widgets"]   # read this crate's Rust too
 ```
 
+A class with escapes in its selector is written by its name: `"w-1/2"` for
+`.w-1\/2`.
+
 The app's sources are its package's library and binary directories. Comments
 and items under `#[cfg(test)]` (or another `cfg` which requires `test`, such
 as `all(test, ..)`) do not count, and neither does the file of a
