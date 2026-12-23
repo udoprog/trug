@@ -310,7 +310,11 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
          /// `--icon` custom property is `url(<url>)`.\n",
     );
     section.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n");
-    section.push_str("pub(crate) enum Icon {\n");
+    // Without icons, the empty enum and match are `{}`, as rustfmt writes them.
+    section.push_str("pub(crate) enum Icon {");
+    if !variants.is_empty() {
+        section.push('\n');
+    }
     for (name, (svg, _)) in &variants {
         let _ = writeln!(section, "    /// `{}`", svg.path);
         let _ = writeln!(section, "    {name},");
@@ -318,7 +322,10 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
     section.push_str("}\n\nimpl Icon {\n");
     section.push_str("    /// The icon's URL, relative to the app's public URL.\n");
     section.push_str("    pub(crate) const fn url(self) -> &'static str {\n");
-    section.push_str("        match self {\n");
+    section.push_str("        match self {");
+    if !variants.is_empty() {
+        section.push('\n');
+    }
     for (name, (_, file)) in &variants {
         arm(
             &mut section,
@@ -327,7 +334,11 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
             None,
         );
     }
-    section.push_str("        }\n    }\n");
+    section.push_str(if variants.is_empty() {
+        "}\n    }\n"
+    } else {
+        "        }\n    }\n"
+    });
 
     let dynamic: Vec<_> = variants
         .iter()

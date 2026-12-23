@@ -231,9 +231,32 @@ impl Icon {{
 
 #[test]
 fn no_icons_is_an_empty_enum() {
-    let planned = plan(Vec::new(), &options(&[])).unwrap();
+    let dynamic = ["flag-*".to_owned()];
+    let planned = plan(Vec::new(), &options(&dynamic)).unwrap();
     assert!(planned.files.is_empty());
-    assert!(planned.section.contains("pub(crate) enum Icon {\n}"));
+    // As rustfmt lays it out, so that formatting the app does not make it stale.
+    assert_eq!(
+        planned.section,
+        r#"/// The project's icons, each a file in `dist`: render one as an element whose
+/// `--icon` custom property is `url(<url>)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Icon {}
+
+impl Icon {
+    /// The icon's URL, relative to the app's public URL.
+    pub(crate) const fn url(self) -> &'static str {
+        match self {}
+    }
+
+    /// The icon whose file stem is `name`, among those listed in `dynamic`.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            _ => None,
+        }
+    }
+}
+"#
+    );
 }
 
 #[test]
