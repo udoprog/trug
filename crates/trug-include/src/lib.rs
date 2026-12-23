@@ -8,7 +8,7 @@
 //! A module adds files to its *include set* with `Context::include` (module ABI
 //! 1.1). trug writes the set to `<target>/trug/include/<app>/` before it runs cargo,
 //! and passes that directory to the build as `TRUG_INCLUDE_DIR`. From the app's
-//! `build.rs`, [`include`] copies one file from there into `OUT_DIR`, where the
+//! `build.rs`, [`include()`] copies one file from there into `OUT_DIR`, where the
 //! app compiles it in:
 //!
 //! ```toml
@@ -29,7 +29,7 @@
 //! static MANUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manual.json"));
 //! ```
 //!
-//! [`include`] tells cargo to rerun the build script when `TRUG_INCLUDE_DIR`
+//! [`include()`] tells cargo to rerun the build script when `TRUG_INCLUDE_DIR`
 //! or the included file changes, so `trug build` and `trug serve` rebuild the
 //! app when a module includes something new. Printing a `rerun-if` line also
 //! turns off cargo's default of rerunning the script on any change in the
@@ -37,9 +37,9 @@
 //! `cargo::rerun-if-changed` lines.
 //!
 //! Outside trug (`cargo build`, `cargo test`, clippy, rust-analyzer)
-//! `TRUG_INCLUDE_DIR` is unset. [`include`] then quietly writes the `fallback`
+//! `TRUG_INCLUDE_DIR` is unset. [`include()`] then quietly writes the `fallback`
 //! you give, so those builds still compile. When it is set
-//! but holds no such file, no module included it, and [`include`] fails with
+//! but holds no such file, no module included it, and [`include()`] fails with
 //! an error that says so.
 //!
 //! [trug]: https://crates.io/crates/trug
@@ -55,13 +55,13 @@ use std::path::{Component, Path, PathBuf};
 /// The environment variable trug names the include dir with.
 pub const INCLUDE_DIR: &str = "TRUG_INCLUDE_DIR";
 
-/// Why [`include`] failed.
+/// Why [`include()`] failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The path is not relative, `/`-separated and without `..`.
     InvalidPath(String),
-    /// `OUT_DIR` is unset: [`include`] runs only from a build script.
+    /// `OUT_DIR` is unset: [`include()`] runs only from a build script.
     NoOutDir,
     /// trug passed an include dir that does not hold the file: no module included it.
     Missing {
@@ -116,7 +116,7 @@ pub fn include(path: &str, fallback: &[u8]) -> Result<PathBuf, Error> {
     )
 }
 
-/// [`include`] with the environment and cargo's stdout given.
+/// [`include()`] with the environment and cargo's stdout given.
 fn include_with(
     include_dir: Option<&OsStr>,
     out_dir: &Path,

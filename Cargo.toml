@@ -62,8 +62,6 @@ wat = "1.264.0"
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
 
-# Full debug info makes builds several times larger. A backtrace still has its
-# lines in these crates, and function names elsewhere.
 [profile.dev]
 debug = "line-tables-only"
 

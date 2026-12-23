@@ -9,8 +9,8 @@ it leaves in `dist`.
 | --- | --- | --- |
 | `hooks` | `Trug.toml` has `[[hooks]]` | Each hook, in order, in the project root. A hook with `inputs` is skipped when they and its outputs are unchanged. |
 | `styles` | the page has `scss` or `css` directives | Compiles or copies each stylesheet into staging. |
-| classes | `[style] classes` is on | Writes the app's class constants when they changed (fails under `--locked` instead). See [`[style]`](trug-toml.md#style). |
 | `modules` | `Trug.toml` has `[[module]]` | Resolves, obtains and runs each module; writes their files. See [Modules](modules.md). |
+| classes | `[style] classes` is on, or a module sends a [style section](../modules.md#rust-items-in-the-apps-style-module) | Writes the app's class constants and the modules' sections when they changed (fails under `--locked` instead). See [`[style]`](trug-toml.md#style). |
 | `cargo` | the page is an app | `cargo build --target wasm32-unknown-unknown` with the app's flags (`--release`, `--jobs`, features, `--locked`, `--offline`). |
 | `wasm-bindgen` | the page is an app | `wasm-bindgen --target web --no-typescript` on the wasm cargo built. |
 | `wasm-opt` | an app, `--release`, and `[build] wasm_opt` is not `false` | Runs `wasm-opt -Oz` on `wasm-bindgen`'s output. If `wasm-opt` is unavailable, trug prints a warning and stages the unoptimized `.wasm`. |
@@ -21,10 +21,11 @@ The page is an app when it has a `rel="rust"` directive or a `Cargo.toml`
 beside it. Before any step runs, trug reads the page and checks its
 directives, so a bad directive fails before the hooks.
 
-The terminal shows each step with its time as it finishes; a failed step is
-named, with the command that failed. The build ends with a list of the files
-written, with sizes plain and gzipped, whether wasm-opt ran (and the sizes
-before and after), each module's run, and the total time.
+The terminal shows the step that is running, and keeps a line with the time of
+those that took a while (every step with `-v`); a failed step is named, with
+the command that failed. The build ends with a table of the files written, with
+their sizes plain and gzipped and the wasm's before wasm-opt, one of the
+stylesheets and one of each module's run.
 
 ## Staging and the swap
 

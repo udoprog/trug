@@ -13,7 +13,7 @@ Put your icons in an `icons` folder beside `Trug.toml`, then add the module:
 ```toml
 [[module]]
 package = "trug-icons"
-version = "0.1"
+version = "0.2"
 read = ["icons/*.svg"]
 ```
 
@@ -119,7 +119,7 @@ names in `dynamic`:
 ```toml
 [[module]]
 package = "trug-icons"
-version = "0.1"
+version = "0.2"
 read = ["icons/*.svg"]
 config = { dynamic = ["flag-*"] }
 ```
@@ -152,7 +152,7 @@ grants the module the crate's folder with a `pkg:` read grant:
 ```toml
 [[module]]
 package = "trug-icons"
-version = "0.1"
+version = "0.2"
 read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
 config = { sets = { sockel = ["x-mark", "chevron-*"] } }
 ```

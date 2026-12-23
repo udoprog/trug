@@ -424,10 +424,9 @@ before cargo, so trug hands their include sets to the app's build:
   emits `cargo::rerun-if-env-changed=TRUG_INCLUDE_DIR` and
   `cargo::rerun-if-changed=<file>`, and returns where it went. With the
   variable unset (`cargo test`, clippy, rust-analyzer) it writes the caller's
-  fallback and emits a `cargo::warning`; set but without the file, it fails,
-  since no module included it. A separate crate rather than a feature of
-  `trug-module`: build scripts are host code and need nothing of the guest
-  crate or musli.
+  fallback; set but without the file, it fails, since no module included it.
+  A separate crate rather than a feature of `trug-module`: build scripts are
+  host code and need nothing of the guest crate or musli.
 
 Alternatives: a `data-trug` directive inlining the file into index.html (the
 app would still decode it at run time, and the html grows with every page);
@@ -494,9 +493,9 @@ without breaking anything.
 - **Compiled code:** `Module::serialize`, keyed by the wasm's sha256, under
   `$TRUG_CACHE_DIR/modules/compiled/`.
 - **Outputs: a verified trace.** A run is keyed by the sha256 of the ABI
-  version, the wasm's sha256 and the canonical input JSON (config, package,
-  release, and the module's grants). While the module runs, the context
-  records every observation in order:
+  version, the wasm's sha256, the canonical input JSON (config, package,
+  release), and the module's grants and limits. While the module runs, the
+  context records every observation in order:
 
   | call | recorded |
   |---|---|
@@ -624,7 +623,7 @@ module's own workspace, as cargo does for any path dependency.
 
 ## 7. Sites without a Rust app
 
-trug's own `site/` and the sites of jpv, kick, livemix and the rest are
+trug's own `site/` and the sites of jpv, kick, livemix and the rest were
 static pages deployed as checked in. Before modules, `trug build` always
 built a crate. Rather than keep generated files like `install.sh` checked in
 by hand, or give each static site a placeholder crate, trug builds a page
@@ -640,13 +639,8 @@ with no Rust app and runs only its modules.
   site has `package = null` in its module input. A module that needs a name
   or repository takes it from `config`. A module that wants more can read
   `Cargo.toml` through a grant.
-- `pages.yml` then builds trug from the checkout (`cargo build --release`),
-  runs `trug build --release --locked` in `site/`, and uploads `site/dist`.
-  `Trug.toml` and `Trug.lock` live in `site/`, so its `site/**` paths filter
-  already covers them. A `pre_build` hook copies `manual.html` and
-  `style.css` into the staging dir, because a Rust-less build only emits
-  `index.html` and module outputs. The hand-written `site/install.sh` is
-  deleted in phase 3.
+- A Rust-less build emits only `index.html`, what its directives name and the
+  modules' outputs. A hook writes anything else into the staging dir.
 
 ## 8. The first module: install.sh
 
@@ -715,7 +709,7 @@ No existing `Trug.toml` key, `data-trug` directive, `pkg:` form, CLI flag or
 style opt-in that works today changes. New surface:
 
 - `Trug.toml`: `[[module]]`, with `package`, `version`/`path`, `build`,
-  `dir`, `read`, `env`, `limits` and `config`.
+  `dir`, `root`, `read`, `env`, `limits` and `config`.
 - A new committed file beside `Trug.toml`: `Trug.lock`.
 - Module crate metadata: `[package.metadata.trug.module]`, with `abi`,
   `wasm` and `capabilities`.
@@ -724,10 +718,10 @@ style opt-in that works today changes. New surface:
 - ABI 1.1, additive: the `include` import (`ctx.include` in `trug-module`),
   `TRUG_INCLUDE_DIR` in the app's cargo environment, and the `trug-include`
   build-script crate. 1.0 modules load and run unchanged. A module importing
-  `include` must declare `abi = "1.1"`. `trug-module`'s `ABI` is now 1.1, so
-  `export!(run)` exports 1.1: a module whose metadata still says `"1.0"` and
-  that calls `export!(run)` without `abi = (1, 0)` is refused after it
-  upgrades `trug-module`, until it declares one or the other.
+  `include` must declare `abi = "1.1"`. `export!(run)` exports `trug-module`'s
+  newest ABI: a module whose metadata still says `"1.0"` and that calls
+  `export!(run)` without `abi = (1, 0)` is refused after it upgrades
+  `trug-module`, until it declares one or the other. The same goes for 1.2.
 - ABI 1.2, additive: the `style` import (`ctx.style_section`), `pkg:<crate>/...`
   read paths and grants, and the input's `dir` and `packages`. Older modules
   load and run unchanged. A module importing `style` must declare

@@ -96,10 +96,10 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-trug-module = "0.2"
+trug-module = "0.4"
 
 [package.metadata.trug.module]
-abi = "1.1"
+abi = "1.2"
 ```
 
 ```rust
@@ -185,7 +185,7 @@ static MANUAL: &str = include_str!(concat!(env!("OUT_DIR"), "/manual.json"));
 
 When an include changes, `trug build` and `trug serve` rebuild the app. Under
 plain `cargo build`, `cargo test` or rust-analyzer `TRUG_INCLUDE_DIR` is unset;
-the build script then uses the fallback you gave and prints a warning.
+the build script then uses the fallback you gave.
 
 ### Rust items in the app's style module
 
@@ -245,7 +245,7 @@ instead:
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.1"
+abi = "1.2"
 wasm = "trug/module.wasm"
 ```
 

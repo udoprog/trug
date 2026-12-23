@@ -64,7 +64,8 @@ for. `trug packages` lists what it finds:
 
 ```sh
 $ trug packages
-widgets 0.3.0 /home/me/.cargo/registry/src/.../widgets-0.3.0/style [default, table]
+PACKAGE  VERSION  FEATURES        DIRECTORY
+widgets  0.3.0    default, table  /home/me/.cargo/registry/src/.../widgets-0.3.0/style
 ```
 
 ## Styles that follow Cargo features

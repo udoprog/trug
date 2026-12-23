@@ -246,7 +246,8 @@ stylesheet styles every component, of which an app renders a few.
 `trug build` prints what it dropped beside each stylesheet:
 
 ```text
-  stylesheet style/app.scss 14.2 KiB (pruned 31 classes, 58 rules, 9.6 KiB)
+STYLESHEET          SIZE  PRUNED
+style/app.scss  14.2 KiB  31 classes, 58 rules, 9.6 KiB
 ```
 
 `budget` measures the pruned stylesheet. `trug check` checks the pruned CSS:

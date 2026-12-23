@@ -14,7 +14,7 @@ trug modules outdated [-c FILE]
 trug update
 ```
 
-`trug --help` and `trug <COMMAND> --help` print the same, and `trug --version`
+`trug --help` and `trug <COMMAND> --help` print a summary, and `trug --version`
 the version.
 
 ## Output flags
@@ -179,12 +179,13 @@ trug css style/app.scss -o dist/app.css -I vendor --style compressed -F table
 
 ## trug packages
 
-Lists the crates in the app's dependency graph that ship styles, one per line
-and one line per version: name, version, style directory and enabled features.
+Lists the crates in the app's dependency graph that ship styles, a row for
+each version: its name, version, enabled features and style directory.
 
 ```text
 $ trug packages
-widgets 0.3.0 /home/me/.cargo/registry/src/.../widgets-0.3.0/style [default, table]
+PACKAGE  VERSION  FEATURES        DIRECTORY
+widgets  0.3.0    default, table  /home/me/.cargo/registry/src/.../widgets-0.3.0/style
 ```
 
 Takes the [cargo flags](#cargo-flags).
@@ -213,9 +214,10 @@ the newest release is outside it.
 
 ```text
 $ trug modules outdated
-Package           Requirement  Locked  Compatible  Latest
-reinstallme-trug  0.1.0        0.1.0   0.1.3       0.1.3
-warning: 1 module(s) can move to a newer compatible version: run `trug modules update`
+!   warn 1 module(s) can move to a newer compatible version
+Hint: run `trug modules update`
+PACKAGE           REQUIREMENT  LOCKED  COMPATIBLE  LATEST
+reinstallme-trug  0.1          0.1.0   0.1.3       0.1.3
 ```
 
 | Column | Is |

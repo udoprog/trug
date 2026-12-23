@@ -11,7 +11,7 @@ Compile files that [trug] build modules include into an app.
 A module adds files to its *include set* with `Context::include` (module ABI
 1.1). trug writes the set to `<target>/trug/include/<app>/` before it runs cargo,
 and passes that directory to the build as `TRUG_INCLUDE_DIR`. From the app's
-`build.rs`, [`include`] copies one file from there into `OUT_DIR`, where the
+`build.rs`, [`include()`] copies one file from there into `OUT_DIR`, where the
 app compiles it in:
 
 ```toml
@@ -32,7 +32,7 @@ fn main() -> Result<(), trug_include::Error> {
 static MANUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manual.json"));
 ```
 
-[`include`] tells cargo to rerun the build script when `TRUG_INCLUDE_DIR`
+[`include()`] tells cargo to rerun the build script when `TRUG_INCLUDE_DIR`
 or the included file changes, so `trug build` and `trug serve` rebuild the
 app when a module includes something new. Printing a `rerun-if` line also
 turns off cargo's default of rerunning the script on any change in the
@@ -40,10 +40,10 @@ package; a build script that relies on that prints its own
 `cargo::rerun-if-changed` lines.
 
 Outside trug (`cargo build`, `cargo test`, clippy, rust-analyzer)
-`TRUG_INCLUDE_DIR` is unset. [`include`] then quietly writes the `fallback`
+`TRUG_INCLUDE_DIR` is unset. [`include()`] then quietly writes the `fallback`
 you give, so those builds still compile. When it is set
-but holds no such file, no module included it, and [`include`] fails with
+but holds no such file, no module included it, and [`include()`] fails with
 an error that says so.
 
-[`include`]: https://docs.rs/trug-include/latest/trug_include/fn.include.html
+[`include()`]: https://docs.rs/trug-include/latest/trug_include/fn.include.html
 [trug]: https://crates.io/crates/trug

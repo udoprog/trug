@@ -156,7 +156,7 @@ pub(crate) fn matches(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// The line before each module's section of the generated file: `// trug module `<label>``.
+/// The line before each module's section of the generated file: ``// trug module `<label>` ``.
 pub const SECTION: &str = "\n// trug module `";
 
 /// Appends the modules' style sections, each `(label, source)` under its [`SECTION`] line, to

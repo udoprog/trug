@@ -2,8 +2,8 @@
 
 trug needs two external tools for a Rust app, wasm-bindgen and wasm-opt, and
 finds or fetches them itself. Downloads are checked against their published
-sha256 and cached, so later builds need no network. `-v` prints the path of
-each tool a build uses.
+sha256 and cached, so later builds need no network. `--debug` prints the path
+of each tool a build uses.
 
 ## wasm-bindgen
 

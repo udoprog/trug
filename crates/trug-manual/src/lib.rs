@@ -34,7 +34,7 @@
 //! ```toml
 //! [[module]]
 //! package = "trug-manual"
-//! version = "0.3"
+//! version = "0.4"
 //! root = ".."
 //! read = ["manual/**/*.md", "images/**"]
 //! config = { source = "manual" }
@@ -136,7 +136,7 @@
 //! ```toml
 //! [[module]]
 //! package = "trug-manual"
-//! version = "0.3"
+//! version = "0.4"
 //! root = ".."
 //! read = ["app/help/**", "app/icons/**"]
 //!
@@ -191,7 +191,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! trug-manual = { version = "0.3", default-features = false }
+//! trug-manual = { version = "0.4", default-features = false }
 //!
 //! [build-dependencies]
 //! trug-include = "0.2"
@@ -219,7 +219,7 @@
 //! requests and decodes `manual.json` in the browser instead:
 //!
 //! ```toml
-//! trug-manual = { version = "0.3", default-features = false, features = ["client"] }
+//! trug-manual = { version = "0.4", default-features = false, features = ["client"] }
 //! ```
 //!
 //! Elsewhere, [`Manual::from_json`] decodes it, with the `json` feature
@@ -371,7 +371,8 @@ pub struct Page {
     pub route: String,
     /// The markdown file, relative to the manual's directory.
     pub path: String,
-    /// The page's first top-level heading, else the text of a link to it.
+    /// The title in the page's header, else its first top-level heading, else
+    /// the text of a link to it.
     pub title: String,
     /// Whether `html` has the title as its own heading.
     pub heading: bool,
@@ -380,7 +381,8 @@ pub struct Page {
     pub blob: Option<String>,
 }
 
-/// A heading of the contents page and the pages it lists.
+/// A group of the navigation: a heading of the contents page and the pages it
+/// lists, or one of the header's groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(Encode, Decode))]
 pub struct Group {

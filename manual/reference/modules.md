@@ -209,7 +209,7 @@ that prints its own `rerun-if-changed` lines.
 | --- | --- |
 | set, file present | copies it |
 | set, file missing | fails: no module included it |
-| unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` and prints a `cargo::warning` |
+| unset (`cargo build`, `cargo test`, clippy, rust-analyzer) | writes `fallback` |
 
 [`trug-manual`](https://docs.rs/trug-manual) delivers its manual this way by
 default (`deliver = "include"`), emitting a `manual.rs` of Rust statics so the

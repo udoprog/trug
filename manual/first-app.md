@@ -6,7 +6,7 @@ This chapter walks through a minimal browser app from scratch: a Rust crate, an
 ## The crate
 
 trug works with any Rust crate that compiles to WebAssembly and uses
-[`wasm-bindgen`](https://rustwasm.github.io/wasm-bindgen/) (the bridge between
+[`wasm-bindgen`](https://wasm-bindgen.github.io/wasm-bindgen/) (the bridge between
 Rust and browser APIs). Start by creating a library crate with
 `crate-type = ["cdylib"]` so Cargo emits a WebAssembly module:
 

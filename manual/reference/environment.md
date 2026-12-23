@@ -7,10 +7,14 @@
 | `TRUG_CACHE_DIR` | every build, `trug clean --tools` | The cache of downloaded tools and module runs. See [the cache directory](tools.md#the-cache-directory). |
 | `XDG_CACHE_HOME` | the same | Without `TRUG_CACHE_DIR`, the cache is `$XDG_CACHE_HOME/trug`. |
 | `HOME` | the same | Without either, the cache is `$HOME/.cache/trug`. |
-| `NO_COLOR` | output | Set and not empty: no colour without `--color`. |
 | `TRUG_COLOR` | output | `auto`, `always` or `never`: as `--color`, when it is not given. |
-| `TRUG_PLAIN` | output | `1`: as `--plain`. |
+| `NO_COLOR` | output | Set and not empty: no colour without `--color` or `TRUG_COLOR`. |
+| `CLICOLOR_FORCE`, `FORCE_COLOR` | output | Set to anything but `0` or `false`: colour without any of the above. |
+| `TRUG_PLAIN` | output | Set to anything but `0` or `false`: as `--plain`. |
+| `TERM` | output | `dumb`: as `--plain`, and no colour without any of the above. |
 | `RUST_LOG` | output | Which logs to show, such as `debug`. |
+| `BROWSER` | `trug serve --open` | The browser to open, on Linux and the BSDs. |
+| `CARGO_HOME` | builds | Cargo's directory, `$HOME/.cargo` without it: trug doesn't watch the files in it. |
 | `PATH` | builds | Where `cargo`, hook commands, `wasm-bindgen` and `wasm-opt` are looked up. |
 
 cargo itself reads its own variables (`CARGO_TARGET_DIR`, `RUSTFLAGS`,
@@ -23,7 +27,8 @@ workspace alike.
 | --- | --- | --- |
 | `TRUG_STAGING_DIR` | `[[hooks]]` commands | The staging directory that becomes `dist` if the build succeeds. A hook may write files into it. |
 | `TRUG_INCLUDE_DIR` | the app's `cargo build` | Directory (`<target>/trug/include/<app>`, `<app>` a hash of the app's manifest path) holding files emitted via `ctx.include` by build modules, read from `build.rs` with [`trug-include`](https://docs.rs/trug-include). See [Includes](modules.md#includes). |
-| `CARGO_TERM_PROGRESS_WHEN`, `CARGO_TERM_PROGRESS_WIDTH` | the app's `cargo build`, when stderr is a terminal | `always` and the terminal's width, so Cargo's progress bar shows through trug. |
+| `CARGO_TERM_PROGRESS_WHEN`, `CARGO_TERM_PROGRESS_WIDTH` | the app's `cargo build`, when stderr is a terminal or with `--message-format json` | `always` and the terminal's width (80 without one), so Cargo's progress bar shows through trug, or gives the [`cargo_progress`](messages.md#cargos-progress) messages their total. |
+| `CARGO_TERM_PROGRESS_TERM_INTEGRATION` | the app's `cargo build`, with `--message-format json` when stderr is not a terminal | `false` |
 
 ## Read by modules
 

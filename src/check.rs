@@ -6,7 +6,7 @@
 //! literal. Comments, and each item marked `#[cfg(test)]` (a test module, function or `use`),
 //! are not read.
 //!
-//! The reading is lexical, not a parse: see [`code`] and [`class_position`] for its limits.
+//! The reading is lexical, not a parse: see `code` and `class_position` for its limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -46,7 +46,7 @@ The module crate opts in with `crate-type = ["cdylib", "rlib"]` and:
 
 ```toml
 [package.metadata.trug.module]
-abi = "1.1"
+abi = "1.2"
 ```
 
 The `abi` is the module ABI version, `major.minor`, and must equal what the

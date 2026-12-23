@@ -40,7 +40,7 @@ exact options in the reference.
 7. [Icons](icons.md): bundle your SVG icons, and those you pick from your
    dependencies' sets, with the `trug-icons` module, and name them in Rust
    through a generated `Icon` enum.
-8. [Moving from trunk](from-trunk.md): the three renames to start, what carries
+8. [Moving from trunk](from-trunk.md): the two renames to start, what carries
    over, and how trug's output differs.
 
 ## Reference

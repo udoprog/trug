@@ -18,10 +18,12 @@ A release build differs from a development build in three ways:
   builds embed inline source maps so the browser inspector can point back to
   your original `.scss` lines.
 
-As each step finishes, trug prints its elapsed time, followed by a summary of
-every file written (plain and gzipped sizes), whether `wasm-opt` ran, and the
-total build time. Pass `-q` to print only warnings and errors, or `-v` to also
-print every command trug runs and the path of each tool it uses.
+While it builds, trug shows the step that is running, and keeps a line with the
+time of those that took a while. It ends with tables of the files written
+(with their plain and gzipped sizes, and the wasm's size before `wasm-opt`),
+the stylesheets and the modules. Pass `-q` to leave out the progress, `-v` to
+see every step, or `--debug` to also see every command trug runs and the path
+of each tool it uses.
 
 ## dist is replaced, not patched
 

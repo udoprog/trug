@@ -84,7 +84,7 @@ not.
 
 ```json
 {"reason":"command","command":"cargo build --target wasm32-unknown-unknown"}
-{"reason":"tool","name":"wasm-bindgen","path":"/home/me/.cache/trug/wasm-bindgen-0.2.100/wasm-bindgen"}
+{"reason":"tool","name":"wasm-bindgen","path":"/home/me/.cache/trug/wasm-bindgen/0.2.100/bin/wasm-bindgen"}
 ```
 
 `command` is a program about to run, quoted as a shell would need it. `tool`
@@ -203,7 +203,7 @@ failure, cargo's own diagnostics went to stderr as it ran, and rustc's came as
 ### trug check
 
 ```json
-{"reason":"finding","message":"dead class .a-unused: no Rust source writes it"}
+{"reason":"finding","message":"dead: .a-unused is styled and written by no source; remove it, or allow it with [style] dynamic or foreign"}
 {"reason":"check_finished","success":true,"classes":42,"message":"42 classes against 7 Rust files, 3 single-use"}
 ```
 

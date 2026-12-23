@@ -19,7 +19,7 @@ use trug::{CssRequest, OutputStyle, Query};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Builds an app's CSS from its Sass and the Sass its crates ship"
+    about = "Builds and serves Rust WebAssembly apps, with the Sass their crates ship"
 )]
 struct Cli {
     #[command(flatten)]
@@ -40,6 +40,7 @@ enum Command {
         /// Extra directories plain `@use` URLs resolve against.
         #[arg(short = 'I', long = "load-path")]
         load_paths: Vec<PathBuf>,
+        /// The output style.
         #[arg(long, value_enum, default_value_t = Style::Expanded)]
         style: Style,
         /// Append an inline source map with the sources embedded.
@@ -57,6 +58,7 @@ enum Command {
         /// The output directory, relative to the current directory; overrides `[build] dist`.
         #[arg(short, long)]
         dist: Option<PathBuf>,
+        /// Build with cargo's release profile, run wasm-opt and leave out Sass source maps.
         #[arg(long)]
         release: bool,
         /// Passed to cargo as `--jobs`.
@@ -82,14 +84,20 @@ enum Command {
         /// `[watch] ignore`.
         #[arg(long = "ignore", value_name = "GLOB")]
         ignore: Vec<String>,
+        /// The Trug.toml to build with, as for `build`.
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// The output directory, relative to the current directory; overrides `[build] dist`.
         #[arg(short, long)]
         dist: Option<PathBuf>,
+        /// Build with cargo's release profile, run wasm-opt and leave out Sass source maps.
         #[arg(long)]
         release: bool,
+        /// Passed to cargo as `--jobs`.
         #[arg(short, long)]
         jobs: Option<u32>,
+        /// Prefix of every URL in the output index.html; overrides `<base data-trug-public-url>`
+        /// (default `/`).
         #[arg(long)]
         public_url: Option<String>,
         /// Address to listen on; repeatable. Overrides `[serve] addresses`.
@@ -113,6 +121,7 @@ enum Command {
     /// entries. In a library with a class module and no page, checks the module against the
     /// library's stylesheets instead.
     Check {
+        /// The Trug.toml to check with, as for `build`.
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Write `class<TAB>uses` lines for every app class to this file.
@@ -164,16 +173,19 @@ enum ModulesCommand {
     Update {
         /// Only this module package.
         package: Option<String>,
+        /// The Trug.toml whose modules to update, as for `build`.
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// The app's Cargo.toml, whose target dir holds the hidden workspace.
         #[arg(long)]
         manifest_path: Option<PathBuf>,
+        /// Passed to `cargo update`.
         #[arg(long)]
         offline: bool,
     },
     /// List the crates.io modules whose locked version is behind the newest release.
     Outdated {
+        /// The Trug.toml whose modules to check, as for `build`.
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
@@ -182,18 +194,28 @@ enum ModulesCommand {
 /// The flags the app is built with, so features resolve the same way.
 #[derive(Args)]
 struct CargoArgs {
+    /// The app's Cargo.toml; `build` and `serve` take the page's `rel="rust"` link, or the
+    /// Cargo.toml beside it, instead.
     #[arg(long)]
     manifest_path: Option<PathBuf>,
+    /// The platform to find the crates that ship styles for; the app is always built for
+    /// wasm32-unknown-unknown.
     #[arg(long, default_value = "wasm32-unknown-unknown")]
     target: String,
+    /// Features to enable; comma-separated, repeatable.
     #[arg(short = 'F', long, value_delimiter = ',')]
     features: Vec<String>,
+    /// Enable every feature.
     #[arg(long)]
     all_features: bool,
+    /// Leave out the `default` feature.
     #[arg(long)]
     no_default_features: bool,
+    /// Fail if Cargo.lock would change; for `build` and `serve`, Trug.lock and the
+    /// `[style] classes` file too.
     #[arg(long)]
     locked: bool,
+    /// Run cargo without network access.
     #[arg(long)]
     offline: bool,
 }

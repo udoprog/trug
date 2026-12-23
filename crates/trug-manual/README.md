@@ -37,7 +37,7 @@ documents:
 ```toml
 [[module]]
 package = "trug-manual"
-version = "0.3"
+version = "0.4"
 root = ".."
 read = ["manual/**/*.md", "images/**"]
 config = { source = "manual" }
@@ -139,7 +139,7 @@ The mixer has a strip for each input. See [concepts](concepts).
 ```toml
 [[module]]
 package = "trug-manual"
-version = "0.3"
+version = "0.4"
 root = ".."
 read = ["app/help/**", "app/icons/**"]
 
@@ -194,7 +194,7 @@ app's `build.rs` picks it up with
 
 ```toml
 [dependencies]
-trug-manual = { version = "0.3", default-features = false }
+trug-manual = { version = "0.4", default-features = false }
 
 [build-dependencies]
 trug-include = "0.2"
@@ -222,7 +222,7 @@ With `deliver = "dist"`, the `client` feature's `trug_manual::fetch(url)`
 requests and decodes `manual.json` in the browser instead:
 
 ```toml
-trug-manual = { version = "0.3", default-features = false, features = ["client"] }
+trug-manual = { version = "0.4", default-features = false, features = ["client"] }
 ```
 
 Elsewhere, [`Manual::from_json`] decodes it, with the `json` feature

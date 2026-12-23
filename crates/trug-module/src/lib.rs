@@ -43,7 +43,7 @@
 //!
 //! ```toml
 //! [package.metadata.trug.module]
-//! abi = "1.1"
+//! abi = "1.2"
 //! ```
 //!
 //! The `abi` is the module ABI version, `major.minor`, and must equal what the
@@ -384,7 +384,9 @@ pub struct Context {
 }
 
 impl Context {
-    /// The bytes of a file, relative to the directory of `Trug.toml`.
+    /// The bytes of a file, relative to the module's root: the directory of
+    /// `Trug.toml`, or the `[[module]]` entry's `root`. `pkg:<crate>/<path>` is
+    /// a file of a crate in the app's graph.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
         take(unsafe { sys::read(path.as_ptr(), path.len()) })
     }

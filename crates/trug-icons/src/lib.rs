@@ -17,7 +17,7 @@
 //! ```toml
 //! [[module]]
 //! package = "trug-icons"
-//! version = "0.1"
+//! version = "0.2"
 //! read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
 //!
 //! [module.config]
