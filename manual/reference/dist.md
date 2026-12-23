@@ -85,7 +85,8 @@ in it.
 - `<name>` is the stem of the wasm cargo built: for a `cdylib`, the library
   name with `-` written as `_`.
 - `<hash>` is the first 16 hex digits of the file's SHA-256 hash, so a filename
-  changes whenever its contents change.
+  changes whenever its contents change. In the page's URLs, what is special in a
+  URL is percent-encoded: `a b.css` is linked as `a%20b-<hash>.css`.
 - A module writing a file another step also writes is an error, and so is
   any step writing the `not_found` path or anything under `.trug`.
 

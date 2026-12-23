@@ -7,8 +7,11 @@ was.
 
 - A directive is a `<link>` with a `data-trug` attribute. Tag and attribute
   names are matched case-insensitively; values may be double-quoted,
-  single-quoted or bare.
-- Links inside comments, `<script>` and `<style>` are not directives.
+  single-quoted or bare. In a value, `&amp;`, `&lt;`, `&gt;`, `&quot;`,
+  `&apos;` and numeric references such as `&#38;` are decoded.
+- Links inside comments, `<script>` and `<style>` are not directives. One a
+  browser would not read as a link either, in a `<title>` or `<textarea>`,
+  or after a tag or quote that is never closed, is an error.
 - `rel` picks what the directive does. A missing or unknown `rel` is an error.
 - `href` is relative to the page's directory.
 
@@ -41,7 +44,8 @@ initializes the WebAssembly:
 ```
 
 A page without a `rel="rust"` link is still an app when there is a
-`Cargo.toml` beside it; the loader then goes before `</head>`. A page with
+`Cargo.toml` beside it; the loader then goes before `</head>`, or where the
+body starts when the page leaves that tag out. A page with
 neither is a static site: the cargo, wasm-bindgen and wasm-opt steps are
 skipped and no loader is written.
 

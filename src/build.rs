@@ -508,6 +508,14 @@ impl Pipeline {
         records.plan.files.insert(absolute(&paths.target));
         let html = std::fs::read_to_string(&paths.target)
             .map_err(|e| Error::Io(paths.target.clone(), e))?;
+        if let Some(line) = html::missed_directive(&html) {
+            return Err(Error::Html(format!(
+                "{}:{line}: this `<link data-trug>` is no link to a browser: it is in the text of \
+                 an element such as <title>, or a tag or quote before it is never closed; write \
+                 `&lt;link` where text is meant",
+                paths.target.display()
+            )));
+        }
         let directives = html::directives(&html);
         let base = html::public_url_base(&html);
         let public_url = public_url_of(request, base.as_ref());
@@ -1115,7 +1123,7 @@ fn dist_keep(
     keep.push(("the page", paths.target.clone()));
     let mut manifest = dir.join("Cargo.toml");
     for directive in directives {
-        let Some(href) = directive.attr("href") else {
+        let Some(href) = directive.value("href") else {
             continue;
         };
         if directive.attr("rel") == Some("rust") {
@@ -1393,7 +1401,7 @@ fn static_outputs(
                 "link",
                 &directive.attrs,
                 &["data-trug"],
-                ("href", &format!("{public_url}{name}")),
+                ("href", &format!("{public_url}{}", html::encode_name(&name))),
             );
             let mut outputs = outputs.file(name, Blob::Bytes(bytes.into()), OutputKind::Icon);
             outputs.links.push((at, tag));
@@ -1521,7 +1529,7 @@ impl Plan {
                     "data-cargo-package needs data-cargo-out, the file to link".into(),
                 ));
             }
-            if let Some(out) = directive.attr("data-cargo-out") {
+            if let Some(out) = directive.value("data-cargo-out") {
                 if directive.attr("href").is_some() {
                     return Err(Error::Html(
                         "rel=\"css\" link has both href and data-cargo-out; keep one".into(),
@@ -1529,8 +1537,8 @@ impl Plan {
                 }
                 cargo_styles.push(CargoStyle {
                     at,
-                    package: directive.attr("data-cargo-package").map(str::to_owned),
-                    path: relative_out(out)?,
+                    package: directive.value("data-cargo-package"),
+                    path: relative_out(&out)?,
                 });
                 continue;
             }
@@ -1542,22 +1550,22 @@ impl Plan {
                 }
                 Some(rel @ ("scss" | "css")) => {
                     let href = directive
-                        .attr("href")
+                        .value("href")
                         .ok_or_else(|| Error::Html(format!("rel=\"{rel}\" link has no href")))?;
                     styles.push(Style {
                         at,
                         scss: rel == "scss",
-                        path: dir.join(href),
+                        path: dir.join(&href),
                     });
                 }
                 Some("copy-dir") => {
                     let href = directive
-                        .attr("href")
+                        .value("href")
                         .ok_or_else(|| Error::Html("rel=\"copy-dir\" link without href".into()))?;
-                    let to = match directive.attr("data-target-path") {
-                        Some(path) => relative_target(path)?,
+                    let to = match directive.value("data-target-path") {
+                        Some(path) => relative_target(&path)?,
                         None => {
-                            PathBuf::from(Path::new(href).file_name().ok_or_else(|| {
+                            PathBuf::from(Path::new(&href).file_name().ok_or_else(|| {
                                 Error::Html(format!("bad copy-dir href {href:?}"))
                             })?)
                         }
@@ -1565,35 +1573,35 @@ impl Plan {
                     statics.push((
                         at,
                         Static::CopyDir {
-                            from: dir.join(href),
+                            from: dir.join(&href),
                             to,
                         },
                     ));
                 }
                 Some("copy-file") => {
                     let href = directive
-                        .attr("href")
+                        .value("href")
                         .ok_or_else(|| Error::Html("rel=\"copy-file\" link without href".into()))?;
-                    let to = match directive.attr("data-target-path") {
-                        Some(path) => relative_target(path)?,
-                        None => copy_file_target(href)?,
+                    let to = match directive.value("data-target-path") {
+                        Some(path) => relative_target(&path)?,
+                        None => copy_file_target(&href)?,
                     };
                     statics.push((
                         at,
                         Static::CopyFile {
-                            from: dir.join(href),
+                            from: dir.join(&href),
                             to,
                         },
                     ));
                 }
                 Some("icon") => {
                     let href = directive
-                        .attr("href")
+                        .value("href")
                         .ok_or_else(|| Error::Html("rel=\"icon\" link without href".into()))?;
                     statics.push((
                         at,
                         Static::Icon {
-                            from: dir.join(href),
+                            from: dir.join(&href),
                         },
                     ));
                 }
@@ -1606,8 +1614,8 @@ impl Plan {
             }
         }
         let href = rust
-            .and_then(|at| directives.get(at)?.attr("href"))
-            .unwrap_or("Cargo.toml");
+            .and_then(|at| directives.get(at)?.value("href"))
+            .unwrap_or_else(|| "Cargo.toml".to_owned());
         let manifest = manifest_at(dir.join(href));
         let rust_app = rust.is_some() || manifest.is_file();
         if !rust_app && !cargo_styles.is_empty() {
@@ -1671,7 +1679,7 @@ fn run_style(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let name = hashed_name(&stem, "css", contents.as_bytes());
-        let link = format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">");
+        let link = stylesheet_link(public_url, &name);
         let mut outputs = Outputs::default().file(
             name,
             Blob::Bytes(contents.into_bytes().into()),
@@ -1685,6 +1693,11 @@ fn run_style(
         };
         Ok(outputs)
     }
+}
+
+fn stylesheet_link(public_url: &str, name: &str) -> String {
+    let name = html::encode_name(name);
+    format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">")
 }
 
 /// A compiled stylesheet and its classes.
@@ -2491,7 +2504,7 @@ fn cargo_style_outputs(style: &CargoStyle, dir: &Path, public_url: &str) -> Resu
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let name = hashed_name(&stem, "css", &bytes);
-    let link = format!("<link rel=\"stylesheet\" href=\"{public_url}{name}\">");
+    let link = stylesheet_link(public_url, &name);
     let mut outputs = Outputs::default().file(name, Blob::Bytes(bytes.into()), OutputKind::Style);
     outputs.links.push((style.at, link));
     Ok(outputs)
@@ -2837,8 +2850,8 @@ pub struct Assets {
 }
 
 fn loader(assets: &Assets, public_url: &str) -> String {
-    let js = format!("{public_url}{}", assets.js);
-    let wasm = format!("{public_url}{}", assets.wasm);
+    let js = format!("{public_url}{}", html::encode_name(&assets.js));
+    let wasm = format!("{public_url}{}", html::encode_name(&assets.wasm));
     format!(
         "<link rel=\"modulepreload\" href=\"{js}\" crossorigin>\
 <link rel=\"preload\" href=\"{wasm}\" as=\"fetch\" type=\"application/wasm\" crossorigin>\
