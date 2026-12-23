@@ -146,7 +146,7 @@ count and the classes used once. Findings go to stderr.
 ## trug clean
 
 Removes `dist` (found as `trug build` finds it), the staging directories
-builds leave beside it, and the modules' workspace (`<target>/trug/modules`).
+killed builds left beside it, and the modules' workspace (`<target>/trug/modules`).
 A missing `dist` is not an error. A `dist` trug did not build is removed too,
 but not one that is or contains
 [something the build needs](dist.md#which-directories-can-be-dist). When `dist`

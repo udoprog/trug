@@ -2,7 +2,14 @@
 //!
 //! Replacing dist deletes what was there, so only a dist trug built, or an empty directory, is
 //! ever replaced, and never one that is or contains what the build needs: see [`check`].
+//!
+//! Several builds may share a dist. Each has staging of its own and holds a lock on a file
+//! beside it while it runs, which tells its directories from those a killed build left. A lock
+//! rather than a process id: ids are reused, and containers sharing a directory each have their
+//! own.
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -15,16 +22,129 @@ pub struct Staging {
     /// Where it is, symbolic links resolved: what is replaced.
     real: PathBuf,
     done: bool,
+    /// Released once the directories are gone.
+    lock: Lock,
 }
+
+/// The locked file of a running build, `<prefix>lock-<id>` beside its `<prefix>staging-<id>`
+/// and `<prefix>old-<id>`. Removed on drop.
+struct Lock {
+    path: PathBuf,
+    /// Names this build's directories.
+    id: String,
+    _file: File,
+}
+
+impl Lock {
+    /// Takes the lock of this process's id number `n`, or `None` when that is in use, or when
+    /// another build took the file for a leftover and removed it before it was locked.
+    fn take(parent: &Path, prefix: &str, n: usize) -> io::Result<Option<Self>> {
+        let id = format!("{}-{n}", std::process::id());
+        let path = parent.join(format!("{prefix}lock-{id}"));
+        let file = match File::options().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Where files can't be locked, trying to fails for the other builds too, and they
+        // leave these directories alone.
+        let _ = file.lock();
+        // Not made before it is known to be this build's: dropping it removes the file.
+        Ok(is_at(&file, &path)?.then(|| Self {
+            path,
+            id,
+            _file: file,
+        }))
+    }
+}
+
+/// Whether `file` is still what is at `path`, not removed or replaced.
+fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    let there = match path.metadata() {
+        Ok(there) => there,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let ours = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
+    }
+    // Elsewhere the name of an open file is not free to be used again.
+    #[cfg(not(unix))]
+    {
+        let _ = (ours, there);
+        Ok(true)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Removes the directories in `parent` that builds which no longer run left; returns what was
+/// removed. One without a lock file is from a trug that made none.
+fn sweep(parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut builds: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((kind, id)) = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        match kind {
+            "staging" | "old" => builds.entry(id.to_owned()).or_default().push(entry.path()),
+            "lock" => {
+                builds.entry(id.to_owned()).or_default();
+            }
+            _ => {}
+        }
+    }
+    let mut removed = Vec::new();
+    for (id, dirs) in builds {
+        let path = parent.join(format!("{prefix}lock-{id}"));
+        // Held while removing, so that a build which has made the file but not yet locked it
+        // waits, and then sees it gone.
+        let lock = match File::options().write(true).open(&path) {
+            // Another build may have removed it, and a new one taken its place, meanwhile.
+            Ok(file) if file.try_lock().is_ok() && is_at(&file, &path)? => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            // In use, or no telling.
+            _ => continue,
+        };
+        for dir in dirs {
+            if remove(&dir)? {
+                removed.push(dir);
+            }
+        }
+        if lock.is_some() {
+            remove(&path)?;
+        }
+    }
+    Ok(removed)
+}
+
+/// How often to try again what another build got in the way of.
+const ATTEMPTS: usize = 16;
+
+/// How many builds of one process may share a dist.
+const MAX_BUILDS: usize = 1000;
 
 /// The name prefix of every temporary directory made beside `dist`.
 pub fn sibling_prefix(dist: &Path) -> String {
     let name = dist.file_name().unwrap_or_default().to_string_lossy();
     format!(".{name}.trug-")
-}
-
-fn sibling_name(dist: &Path, kind: &str) -> String {
-    format!("{}{kind}-{}", sibling_prefix(dist), std::process::id())
 }
 
 /// Where `dist` is on disk, symbolic links resolved; as it is written when that can't be told.
@@ -183,7 +303,8 @@ fn replaceable(dist: &Path, real: &Path) -> io::Result<()> {
     }))
 }
 
-/// Removes `dist` and the staging and old directories beside it; returns what was removed.
+/// Removes `dist` and the staging and old directories beside it, but those of running builds;
+/// returns what was removed.
 ///
 /// A `dist` which is a symbolic link stays, and the directory it points at is emptied, but only
 /// when trug built what is there. Does not check what `dist` contains: see [`check`].
@@ -212,26 +333,8 @@ pub fn clean(dist: &Path) -> io::Result<Vec<PathBuf>> {
     let given = absolute(dist);
     let mut parents: Vec<&Path> = given.parent().into_iter().chain(real.parent()).collect();
     parents.dedup();
-    let mut siblings = Vec::new();
     for parent in parents {
-        match std::fs::read_dir(parent) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                        siblings.push(entry.path());
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    siblings.sort();
-    for path in siblings {
-        if remove(&path)? {
-            removed.push(path);
-        }
+        removed.extend(sweep(parent, &prefix)?);
     }
     Ok(removed)
 }
@@ -260,7 +363,7 @@ pub fn remove(path: &Path) -> io::Result<bool> {
 }
 
 impl Staging {
-    /// Removes staging directories left by earlier runs and makes a fresh one, beside the
+    /// Removes staging directories left by killed builds and makes a fresh one, beside the
     /// directory `dist` points at when it is a symbolic link. Fails when `dist` holds something
     /// trug did not build.
     pub fn create(dist: &Path) -> io::Result<Self> {
@@ -269,20 +372,28 @@ impl Staging {
         replaceable(dist, &real)?;
         let parent = real.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
-        for entry in std::fs::read_dir(parent)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_dir_all(entry.path());
+        let _ = sweep(parent, &prefix);
+        // The first free id, so that the builds of one process, which run one after another, all
+        // use the same: a step that listed the directory sees no change between them.
+        for n in 0..MAX_BUILDS {
+            let Some(lock) = Lock::take(parent, &prefix, n)? else {
+                continue;
+            };
+            let path = parent.join(format!("{prefix}staging-{}", lock.id));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
             }
+            return Ok(Self {
+                path,
+                dist: dist.to_owned(),
+                real,
+                done: false,
+                lock,
+            });
         }
-        let path = parent.join(sibling_name(dist, "staging"));
-        std::fs::create_dir(&path)?;
-        Ok(Self {
-            path,
-            dist: dist.to_owned(),
-            real,
-            done: false,
-        })
+        Err(io::ErrorKind::AlreadyExists.into())
     }
 
     pub fn path(&self) -> &Path {
@@ -293,25 +404,48 @@ impl Staging {
     /// the platform allows, so there is no moment without a complete dist. Fails when something
     /// trug did not build has appeared there since [`Staging::create`].
     pub fn swap(mut self) -> io::Result<()> {
-        replaceable(&self.dist, &self.real)?;
-        if self.real.exists() {
-            if exchange(&self.path, &self.real).is_err() {
-                let old = self.real.with_file_name(sibling_name(&self.dist, "old"));
-                std::fs::rename(&self.real, &old)?;
-                if let Err(error) = std::fs::rename(&self.path, &self.real) {
+        let old = self.real.with_file_name(format!(
+            "{}old-{}",
+            sibling_prefix(&self.dist),
+            self.lock.id
+        ));
+        // Another build may put its dist there, or move one away, between any two steps.
+        for _ in 0..ATTEMPTS {
+            replaceable(&self.dist, &self.real)?;
+            if !self.path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the staging directory was removed while the build ran",
+                ));
+            }
+            if self.real.exists() {
+                if exchange(&self.path, &self.real).is_ok() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                    self.done = true;
+                    return Ok(());
+                }
+                match std::fs::rename(&self.real, &old) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            match std::fs::rename(&self.path, &self.real) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir_all(&old);
+                    self.done = true;
+                    return Ok(());
+                }
+                Err(_) if self.path.is_dir() && self.real.exists() => {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+                Err(error) => {
                     let _ = std::fs::rename(&old, &self.real);
                     return Err(error);
                 }
-                let _ = std::fs::remove_dir_all(&old);
-                self.done = true;
-                return Ok(());
             }
-            let _ = std::fs::remove_dir_all(&self.path);
-        } else {
-            std::fs::rename(&self.path, &self.real)?;
         }
-        self.done = true;
-        Ok(())
+        Err(io::Error::other("other builds keep replacing it"))
     }
 }
 
@@ -456,8 +590,73 @@ mod tests {
         let stale = root.join(".dist.trug-staging-1");
         std::fs::create_dir(&stale).unwrap();
         std::fs::write(stale.join("x"), "x").unwrap();
-        let _staging = Staging::create(&dist).unwrap();
+        // One whose build made a lock file, which nothing holds any more.
+        std::fs::create_dir(root.join(".dist.trug-old-1-0")).unwrap();
+        std::fs::write(root.join(".dist.trug-lock-1-0"), "").unwrap();
+        std::fs::write(root.join(".dist.trug-lock-2-0"), "").unwrap();
+        let staging = Staging::create(&dist).unwrap();
         assert!(!stale.exists());
+        assert_eq!(names(&root).len(), 2, "{:?}", names(&root));
+        drop(staging);
+        assert!(names(&root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_builds_leave_each_others_staging() {
+        let root = temp("overlap");
+        let dist = root.join("dist");
+        let fill = |staging: &Staging, text: &str| {
+            built(staging.path());
+            std::fs::write(staging.path().join("page"), text).unwrap();
+        };
+        let page = || std::fs::read_to_string(dist.join("page")).unwrap();
+        let first = Staging::create(&dist).unwrap();
+        fill(&first, "first");
+        let second = Staging::create(&dist).unwrap();
+        fill(&second, "second");
+        assert_ne!(first.path(), second.path());
+        // Nor does cleaning take what a running build is writing.
+        assert!(clean(&dist).unwrap().is_empty());
+        assert!(first.path().join("page").exists());
+
+        second.swap().unwrap();
+        assert_eq!(page(), "second");
+        let third = Staging::create(&dist).unwrap();
+        assert!(first.path().join("page").exists());
+        first.swap().unwrap();
+        assert_eq!(page(), "first");
+        drop(third);
+        assert_eq!(names(&root), ["dist"]);
+        // One after another, they use the same name.
+        let path = |staging: Staging| staging.path().to_owned();
+        assert_eq!(
+            path(Staging::create(&dist).unwrap()),
+            path(Staging::create(&dist).unwrap())
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn many_builds_at_once_all_finish() {
+        let root = temp("many");
+        let dist = root.join("dist");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let dist = &dist;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        let staging = Staging::create(dist).unwrap();
+                        built(staging.path());
+                        std::fs::write(staging.path().join("page"), n.to_string()).unwrap();
+                        staging.swap().unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(names(&dist), [".trug", "page"]);
+        assert_eq!(names(&root), ["dist"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

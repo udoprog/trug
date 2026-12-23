@@ -21,7 +21,7 @@ use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
 use crate::packages::{Packages, Query};
 use crate::report::{Event, Reporter, SourceLocation, command_line};
-use crate::stage::{Blob, Outputs, Value, stage};
+use crate::stage::{Blob, Outputs, Value, in_staging, stage};
 use crate::stamp::{Hash, Key, Seen, Slot, Walk};
 
 pub use crate::stage::StepId;
@@ -553,9 +553,7 @@ impl Pipeline {
             let restore = |run: &HookRun| -> Result<(), Error> {
                 for (path, bytes) in run.iter() {
                     let to = staging.path().join(path);
-                    if let Some(parent) = to.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| Error::Io(to.clone(), e))?;
-                    }
+                    crate::stage::create_parent_in(staging.path(), path)?;
                     std::fs::write(&to, bytes).map_err(|e| Error::Io(to.clone(), e))?;
                 }
                 Ok(())
@@ -563,7 +561,7 @@ impl Pipeline {
             if planned.iter().all(|(.., reused)| reused.is_some()) {
                 for (.., reused) in &planned {
                     if let Some(run) = reused {
-                        restore(run)?;
+                        in_staging(staging.path(), restore(run))?;
                     }
                 }
                 timer.report.reused.push(StepId::Hooks);
@@ -571,7 +569,7 @@ impl Pipeline {
                 timer.step("hooks", true, || {
                     for (hook, files, slot, key, reused) in &mut planned {
                         if let Some(run) = reused {
-                            restore(run)?;
+                            in_staging(staging.path(), restore(run))?;
                             continue;
                         }
                         slot.run(
@@ -582,7 +580,8 @@ impl Pipeline {
                                     Some(files) => seen.inputs.files.extend(files.iter().cloned()),
                                     None => seen.unknown = true,
                                 }
-                                run_hook(hook, &paths, staging.path(), reporter)
+                                let run = run_hook(hook, &paths, staging.path(), reporter);
+                                in_staging(staging.path(), run)
                             },
                             |_| [0; 32],
                         )?;
@@ -596,7 +595,8 @@ impl Pipeline {
                     std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
                 }
             }
-            steps.push((StepId::Hooks, hook_outputs(staging.path())?));
+            let outputs = in_staging(staging.path(), hook_outputs(staging.path()))?;
+            steps.push((StepId::Hooks, outputs));
         }
 
         let mut query = request.query.clone();
@@ -1058,7 +1058,7 @@ impl Pipeline {
             steps.push((StepId::Output, output));
             let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
             let files = stage(&steps, staging.path())?;
-            crate::manifest::write(
+            let manifest = crate::manifest::write(
                 staging.path(),
                 &crate::manifest::Input {
                     public_url: &public_url,
@@ -1067,7 +1067,8 @@ impl Pipeline {
                     assets: assets.as_ref(),
                     outputs: &files,
                 },
-            )?;
+            );
+            in_staging(staging.path(), manifest)?;
             Ok(files)
         })?;
 
@@ -1386,7 +1387,7 @@ fn static_outputs(
 
 /// Copies `from` into `to`; returns how many files and bytes it copied.
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
-    std::fs::create_dir_all(to).map_err(|e| Error::Io(to.to_owned(), e))?;
+    crate::stage::create_dir(to)?;
     let entries = std::fs::read_dir(from).map_err(|e| Error::Io(from.to_owned(), e))?;
     let (mut count, mut size) = (0usize, 0u64);
     for entry in entries {

@@ -154,12 +154,30 @@ pub(crate) fn stage(steps: &[(StepId, &Outputs)], staging: &Path) -> Result<Vec<
     let mut out = Vec::new();
     for (_, outputs) in &steps {
         for file in &outputs.files {
-            if let Some(output) = write(file, staging)? {
+            if let Some(output) = in_staging(staging, write(file, staging))? {
                 out.push(output);
             }
         }
     }
     Ok(out)
+}
+
+/// `result`, its error replaced by one that says so when `staging` is gone.
+pub(crate) fn in_staging<T>(staging: &Path, result: Result<T, Error>) -> Result<T, Error> {
+    result.map_err(|error| {
+        if staging.is_dir() {
+            return error;
+        }
+        gone(
+            staging,
+            "the staging directory was removed while the build ran",
+        )
+    })
+}
+
+fn gone(path: &Path, why: &str) -> Error {
+    let error = std::io::Error::new(std::io::ErrorKind::NotFound, why);
+    Error::Io(path.to_owned(), error)
 }
 
 fn check(steps: &[(StepId, &Outputs)]) -> Result<(), Error> {
@@ -292,9 +310,12 @@ fn modules_error(message: String) -> Error {
 fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
     let to = staging.join(&file.path);
     let from = match &file.blob {
-        Blob::Staged => return Ok(None),
+        Blob::Staged if to.symlink_metadata().is_ok() => return Ok(None),
+        Blob::Staged => {
+            return Err(gone(&to, "a hook wrote it, but it is no longer in staging"));
+        }
         Blob::Bytes(bytes) => {
-            create_parent(&to)?;
+            create_parent_in(staging, &file.path)?;
             std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
             return Ok(Some(Output {
                 kind: file.kind,
@@ -305,10 +326,11 @@ fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
         Blob::Cached(from) | Blob::Source(from) => from,
     };
     let (kind, size) = if let OutputKind::Assets(_) = file.kind {
+        create_parent_in(staging, &file.path)?;
         let (count, size) = copy_dir(from, &to)?;
         (OutputKind::Assets(count), size)
     } else {
-        create_parent(&to)?;
+        create_parent_in(staging, &file.path)?;
         let size = std::fs::copy(from, &to).map_err(|e| Error::Io(from.clone(), e))?;
         (file.kind, size)
     };
@@ -317,6 +339,25 @@ fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
         path: file.path.clone(),
         size,
     }))
+}
+
+/// Creates the directories above `path` below `staging`, never `staging` itself: made again, it
+/// would lack what was in it.
+pub(crate) fn create_parent_in(staging: &Path, path: &Path) -> Result<(), Error> {
+    let mut at = staging.to_owned();
+    for name in path.parent().into_iter().flat_map(Path::components) {
+        at.push(name);
+        create_dir(&at)?;
+    }
+    Ok(())
+}
+
+/// Creates the directory `path` unless it exists, but none above it.
+pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
+    match std::fs::create_dir(path) {
+        Err(error) if !path.is_dir() => Err(Error::Io(path.to_owned(), error)),
+        _ => Ok(()),
+    }
 }
 
 fn create_parent(to: &Path) -> Result<(), Error> {
@@ -522,6 +563,44 @@ mod tests {
                 "index.html".into(),
                 "nested/file.txt".into()
             ]
+        );
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn staging_removed_under_a_build_is_an_error() {
+        let tmp = std::env::temp_dir().join(format!("trug-stage-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src/sub")).unwrap();
+        std::fs::write(tmp.join("src/sub/a"), "a").unwrap();
+        let out = tmp.join("out");
+        let dir = File {
+            path: "nested/assets".into(),
+            blob: Blob::Source(tmp.join("src")),
+            kind: OutputKind::Assets(0),
+        };
+        let staged = File {
+            path: "hook.txt".into(),
+            blob: Blob::Staged,
+            kind: OutputKind::File,
+        };
+        for file in [
+            bytes("a.css", OutputKind::Style),
+            bytes("nested/a.css", OutputKind::Style),
+            dir,
+            staged.clone(),
+        ] {
+            let error = stage(&[(StepId::Hooks, &of(vec![file]))], &out).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("staging directory was removed"), "{error}");
+            assert!(!out.exists());
+        }
+        // Made again by something else, it lacks what the hook wrote.
+        std::fs::create_dir(&out).unwrap();
+        let error = stage(&[(StepId::Hooks, &of(vec![staged]))], &out).unwrap_err();
+        assert!(
+            error.to_string().contains("no longer in staging"),
+            "{error}"
         );
         std::fs::remove_dir_all(&tmp).unwrap();
     }

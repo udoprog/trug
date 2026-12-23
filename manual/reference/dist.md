@@ -37,6 +37,12 @@ step, so there is never a moment without a complete `dist`; elsewhere, the old
 staging directory and leaves `dist` untouched. Leftovers from a killed build
 are removed by the next build and by `trug clean`.
 
+Builds into the same `dist` may overlap, such as a `trug build` while
+`trug serve` rebuilds. Each has staging of its own, and `dist` is the output of
+the one that finished last. A running build holds a lock on a file beside its
+staging directory, which is how another build or `trug clean` knows to leave
+both alone.
+
 ### Which directories can be dist
 
 Replacing `dist` deletes everything that was in it, so before any step runs,
