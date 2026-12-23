@@ -1,14 +1,14 @@
 //! What `--message-format json` shows of a command, and how every command's children write to
 //! stderr.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::Write;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use fanfare::ColorChoice;
+use fanfare::{App, Stream};
 use trug::build::{OutputKind, Report, StepId};
 use trug::{Event, Reporter};
 
@@ -25,17 +25,11 @@ pub struct Options {
 }
 
 impl Options {
-    /// Options for stderr: colour follows whether it is a terminal, and
-    /// `NO_COLOR` turns colour off without `--color`.
+    /// Options for stderr, coloured when trug's own output there is.
     pub fn stderr(flags: &fanfare::Flags) -> Self {
-        let tty = io::stderr().is_terminal();
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let app = App::builder("trug").flags(flags.clone());
         Self {
-            color: match flags.color {
-                None | Some(ColorChoice::Auto) => tty && !no_color,
-                Some(ColorChoice::Always) => true,
-                Some(ColorChoice::Never) => false,
-            },
+            color: app.is_colored(Stream::Stderr),
             quiet: flags.quiet,
             verbose: flags.verbose || flags.debug || flags.trace,
         }
@@ -240,6 +234,64 @@ fn gzip_size(path: &Path, size: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fanfare::ColorChoice;
+
+    const FLAG: &str = "TRUG_TEST_COLOR_FLAG";
+
+    /// Not a test: what the one below runs, for an environment of its own.
+    #[test]
+    #[ignore]
+    fn show_color() {
+        let mut flags = fanfare::Flags::default();
+        flags.color = std::env::var(FLAG).ok().map(|flag| match flag.as_str() {
+            "always" => ColorChoice::Always,
+            "never" => ColorChoice::Never,
+            _ => ColorChoice::Auto,
+        });
+        println!("color: {}", Options::stderr(&flags).color);
+    }
+
+    #[test]
+    fn children_are_coloured_as_trug_is() {
+        let cases: [(&[(&str, &str)], bool); 11] = [
+            // Its stderr is no terminal.
+            (&[], false),
+            (&[("TRUG_COLOR", "always")], true),
+            (&[("TRUG_COLOR", "always"), ("NO_COLOR", "1")], true),
+            (&[("TRUG_COLOR", "never"), ("FORCE_COLOR", "1")], false),
+            (&[("FORCE_COLOR", "1")], true),
+            (&[("FORCE_COLOR", "0")], false),
+            (&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")], true),
+            (&[("NO_COLOR", "1"), ("FORCE_COLOR", "1")], false),
+            (&[(FLAG, "always"), ("TRUG_COLOR", "never")], true),
+            (&[(FLAG, "never"), ("TRUG_COLOR", "always")], false),
+            (&[(FLAG, "always"), ("NO_COLOR", "1")], true),
+        ];
+        for (vars, expected) in cases {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "term::tests::show_color",
+                "--ignored",
+                "--nocapture",
+            ]);
+            for name in [
+                "TRUG_COLOR",
+                "NO_COLOR",
+                "FORCE_COLOR",
+                "CLICOLOR_FORCE",
+                "TERM",
+            ] {
+                command.env_remove(name);
+            }
+            let output = command.envs(vars.iter().copied()).output().unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                shown.contains(&format!("color: {expected}")),
+                "{vars:?}: {shown}"
+            );
+        }
+    }
 
     #[test]
     fn files_are_gzipped_on_any_number_of_threads() {

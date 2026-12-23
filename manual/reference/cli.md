@@ -23,7 +23,7 @@ Every command takes these, before or after the command name.
 
 | Flag | Default | Does |
 | --- | --- | --- |
-| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours what goes to a terminal, unless `NO_COLOR` is set and not empty. Also controls whether Cargo's diagnostics are coloured. |
+| `--color auto\|always\|never` | `auto` | When to colour output. `auto` colours what goes to a terminal. Without the flag, [the environment](environment.md#read-by-trug) is asked first. Also controls whether Cargo's diagnostics are coloured. |
 | `--plain` | off | Print only lines that stay, without redrawing what is running. This is the default when stderr is not a terminal. |
 | `-q`, `--quiet` | off | Print only what is wrong, and results. cargo runs with `--quiet`. |
 | `-v`, `--verbose` | off | Also show every step, even those which are quick and have nothing to say. |
