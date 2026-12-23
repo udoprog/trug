@@ -58,8 +58,8 @@ pub struct Report {
     pub files: Vec<PathBuf>,
     /// Classes no source writes, and no `[style] dynamic` or `foreign` pattern allows.
     pub dead: Vec<String>,
-    /// Words with `[style] prefix` written as a class that no stylesheet styles, with the files
-    /// writing them.
+    /// Words with `[style] prefix` written as a class that no stylesheet styles and no library
+    /// names, with the files writing them.
     pub unknown: BTreeMap<String, Vec<PathBuf>>,
     /// Words written as a class without the prefix their class has, with the files writing
     /// them.
@@ -261,7 +261,12 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         files.push((shown, text));
     }
 
-    let mut report = analyze(&scanned.classes, &files, style);
+    // The libraries' classes, whether this build styles them, leaves them out or no rule does.
+    let mut known = scanned.styled.clone();
+    known.extend(scanned.pruned.iter().cloned());
+    known.extend(libraries.iter().flat_map(|module| module.classes()));
+
+    let mut report = analyze(&scanned.classes, &known, &files, style);
     let writers: Vec<(PathBuf, String)> = files
         .iter()
         .filter(|(shown, _)| !module_files.contains(shown))
@@ -490,10 +495,11 @@ fn read_live(files: BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, String>, Erro
     Ok(texts)
 }
 
-/// Checks `classes`, the app's, against `files` (path as shown, and contents) under `style`.
-/// Everything but the stale classes file.
+/// Checks `classes`, the app's, against `files` (path as shown, and contents) under `style`,
+/// `known` being the libraries' classes. Everything but the stale classes file.
 pub(crate) fn analyze(
     classes: &BTreeSet<String>,
+    known: &BTreeSet<String>,
     files: &[(PathBuf, String)],
     style: &Style,
 ) -> Report {
@@ -523,16 +529,16 @@ pub(crate) fn analyze(
         .iter()
         .map(|(path, text)| (path.as_path(), code(text)))
         .collect();
-    let mut known = Helpers::new();
+    let mut params = Helpers::new();
     for (_, code) in &codes {
-        helpers(code, &mut known);
+        helpers(code, &mut params);
     }
     let mut unprefixed = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut unknown = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut idents = BTreeMap::new();
     let mut words = BTreeMap::new();
     for (path, code) in &codes {
-        for word in bare_words(code, &known) {
+        for word in bare_words(code, &params) {
             if guarded.contains(word) {
                 unprefixed
                     .entry(word.to_owned())
@@ -544,6 +550,7 @@ pub(crate) fn analyze(
                 && word.starts_with(p)
                 && !word.ends_with('-')
                 && !classes.contains(word)
+                && !known.contains(word)
             {
                 unknown
                     .entry(word.to_owned())
@@ -581,7 +588,11 @@ pub(crate) fn analyze(
     let mut stale = Vec::new();
     for (key, patterns) in [("dynamic", &style.dynamic), ("foreign", &style.foreign)] {
         for pattern in patterns {
-            if !classes.iter().any(|class| matches(pattern, class)) {
+            if !classes
+                .iter()
+                .chain(known)
+                .any(|class| matches(pattern, class))
+            {
                 stale.push((key, pattern.clone()));
             }
         }

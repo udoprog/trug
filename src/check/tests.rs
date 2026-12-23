@@ -19,6 +19,11 @@ fn file(text: &str) -> Vec<(PathBuf, String)> {
     vec![(PathBuf::from("src/lib.rs"), text.to_owned())]
 }
 
+/// [`super::analyze`] without a library.
+fn analyze(classes: &BTreeSet<String>, files: &[(PathBuf, String)], style: &Style) -> Report {
+    super::analyze(classes, &BTreeSet::new(), files, style)
+}
+
 #[test]
 fn skips_only_the_items_marked_for_tests() {
     let source = "#[cfg(test)]\nuse a::B;\nfn f() { \"kept\" }\n\
@@ -314,6 +319,24 @@ fn flags_an_allowance_that_matches_nothing() {
         ]
     );
     assert!(report.dead.is_empty());
+}
+
+#[test]
+fn a_librarys_classes_are_known() {
+    let style = Style {
+        dynamic: strings(&["lib-*"]),
+        foreign: strings(&["other-x", "gone-*"]),
+        ..prefixed()
+    };
+    let report = super::analyze(
+        &set(&["app-x"]),
+        &set(&["lib-card", "other-x", "app-card"]),
+        &file("let class = \"app-x app-card app-typo\";"),
+        &style,
+    );
+    assert_eq!(report.stale, [("foreign", "gone-*".to_owned())]);
+    assert_eq!(report.unknown.keys().collect::<Vec<_>>(), ["app-typo"]);
+    assert_eq!(report.uses.keys().collect::<Vec<_>>(), ["app-x"]);
 }
 
 #[test]

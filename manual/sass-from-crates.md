@@ -161,7 +161,8 @@ It fails on:
 - **dead**: a class no source writes, as its constant (`style::SIDE_BAR`) or
   in a string literal;
 - **unknown**: with a `prefix`, a string written as a class that starts with
-  the prefix and names no class (`"app-sidebar"` for `.app-side-bar`);
+  the prefix and names no class, of the app or of a crate (`"app-sidebar"`
+  for `.app-side-bar`);
 - **unprefixed**: a class's name without its prefix written as a class
   (`"side-bar"`);
 - **prefix**: one of the app's classes without the prefix;
@@ -175,7 +176,7 @@ It fails on:
   the finding names each Sass line using it. List ones set elsewhere, as by a
   dependency's JavaScript, in `[style] properties`;
 - **stale**: a `foreign`, `dynamic`, `unprefixed` or `properties` pattern that
-  matches nothing, or a `src/style.rs` out of date with the stylesheets;
+  matches nothing (the first two match the crates' classes too), or a `src/style.rs` out of date with the stylesheets;
 - **budget**: a `scss` stylesheet over
   [`[style] budget`](reference/trug-toml.md#style) bytes;
 - **omitted**: a crate's class written as its constant (`lib::class::BUSY`)

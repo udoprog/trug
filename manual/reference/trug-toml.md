@@ -176,7 +176,7 @@ outputs = ["style/_generated.scss"]
 | `prefix` | string | none | Stripped from each constant's name: with `"app-"`, `.app-side-bar` is `SIDE_BAR`. An app class without the prefix is an error. |
 | `budget` | integer (bytes) | none | The largest each compiled `rel="scss"` stylesheet may be: plain CSS, uncompressed, without the source map dev builds inline, after [`prune`](#pruning). One over it fails `trug build`, `trug serve`'s rebuild and `trug check`, naming the file, its size and the budget. `rel="css"` and `data-cargo-out` stylesheets are not checked. |
 | `foreign` | array of patterns | `[]` | The app's classes that something else writes, such as a dependency's markup (`["auth-*"]`): they get no constant, need no prefix, and are never dead in `trug check`. `*` matches any run of characters, here and in the lists below. |
-| `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. |
+| `dynamic` | array of patterns | `[]` | Classes the app builds at runtime (`["app-tone-*"]`), which `trug check` cannot see written: never dead. A crate's class matches too, and is never [pruned](#pruning). |
 | `unprefixed` | array of patterns | `[]` | Words `trug check` should not report as a class written without its prefix: `"button"` beside `.app-button`, when the word is no class. |
 | `properties` | array of patterns | `[]` | Custom properties something else sets, such as a dependency's JavaScript (`["--popover-*"]`): `trug check` never reports them undefined. A pattern no bare `var()` uses is stale. |
 | `sources` | array of paths | `[]` | Rust files or directories, relative to the project root, that `trug check` reads besides the app's own. |

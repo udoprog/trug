@@ -242,6 +242,33 @@ fn a_file_of_tests_writes_no_class() {
 }
 
 #[test]
+fn a_library_class_kept_by_dynamic_is_no_stale_pattern() {
+    let (_, app) = with_lib("prune-dynamic", "prune-app");
+    let toml = "[style]\nprune = true\ndynamic = [\"lc-fancy\"]\n";
+    std::fs::write(app.join("Trug.toml"), toml).unwrap();
+    let mut request = request_at(&app);
+    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    let report = check(&request).unwrap();
+    assert!(report.pruned.is_empty(), "{:?}", report.pruned);
+    assert!(report.is_clean(), "{:?}", report.findings());
+}
+
+#[test]
+fn a_dependency_may_share_the_apps_prefix() {
+    let app = app("shared-prefix", None);
+    let base = app.parent().unwrap().join("dep-a/style/_base.scss");
+    let mut sass = std::fs::read_to_string(&base).unwrap();
+    sass.push_str(".app-card { color: red; }\n");
+    std::fs::write(&base, sass).unwrap();
+    let lib = app.join("src/lib.rs");
+    let mut rust = std::fs::read_to_string(&lib).unwrap();
+    rust.push_str("pub fn card() { let class = \"app-card\"; }\n");
+    std::fs::write(&lib, rust).unwrap();
+    let report = check(&request(&app)).unwrap();
+    assert_eq!(report.unknown, [written("app-typo")].into());
+}
+
+#[test]
 fn prune_reads_no_file_of_tests() {
     let (lib, app) = with_lib("prune-test-file", "prune-app");
     let root = lib.join("src/lib.rs");
