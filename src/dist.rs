@@ -436,6 +436,11 @@ impl Staging {
         &self.path
     }
 
+    /// The directory it and dist are in, symbolic links resolved.
+    pub fn parent(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
     /// Makes the staging directory the dist. An existing dist is exchanged with it atomically where
     /// the platform allows, so there is no moment without a complete dist. Fails when something
     /// trug did not build has appeared there since [`Staging::create`].

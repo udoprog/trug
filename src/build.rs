@@ -595,10 +595,12 @@ impl Pipeline {
                 paths.root.join("target"),
             ],
             staging_prefix: crate::dist::sibling_prefix(&paths.dist),
+            beside: None,
         };
-        records.walk = Some(walk.clone());
 
         let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
+        walk.start_beside(staging.parent());
+        records.walk = Some(walk.clone());
         // By the clock files get their times from, unlike `since`, so that nothing written before
         // the build counts.
         let made = std::fs::metadata(staging.path()).and_then(|meta| meta.modified());

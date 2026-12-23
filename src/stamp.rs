@@ -103,6 +103,9 @@ pub(crate) struct Walk {
     pub skip: Vec<PathBuf>,
     /// Names starting with this are dist's staging siblings.
     pub staging_prefix: String,
+    /// The directory dist and its siblings are in, and the names in it once the build's staging
+    /// was there.
+    pub beside: Option<(PathBuf, Option<Hash>)>,
 }
 
 impl Walk {
@@ -110,6 +113,40 @@ impl Walk {
         let name = path.file_name().map(|n| n.to_string_lossy());
         self.skip.iter().any(|dir| path.starts_with(dir))
             || name.is_some_and(|n| n == ".git" || n.starts_with(&self.staging_prefix))
+    }
+
+    /// Notes the names in `dir`, which holds dist, before any step runs.
+    pub(crate) fn start_beside(&mut self, dir: &Path) {
+        self.beside = Some((dir.to_owned(), self.listing(dir)));
+    }
+
+    /// Whether `dir`'s entries may have changed since `since`, or the start of the build for
+    /// the directory which holds dist: making the staging directory moves its mtime.
+    fn listing_moved(&self, dir: &Path, listing: Option<Hash>, since: SystemTime) -> bool {
+        if !is_newer(dir, since) {
+            return false;
+        }
+        match &self.beside {
+            Some((beside, before)) if crate::dist::real(dir) == *beside => *before != listing,
+            _ => true,
+        }
+    }
+
+    /// The names in `dir`, in order, without what is skipped.
+    fn listing(&self, dir: &Path) -> Option<Hash> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| !self.skipped(&entry.path()))
+            .map(|entry| entry.file_name())
+            .collect();
+        names.sort();
+        let mut hasher = Sha256::new();
+        for name in names {
+            hasher.update(name.as_encoded_bytes());
+            hasher.update([0]);
+        }
+        Some(hasher.finalize().into())
     }
 
     /// The files at or below `path` modified at or after `since`.
@@ -186,22 +223,6 @@ impl Walk {
     }
 }
 
-/// The names in `dir`, in order.
-fn listing(dir: &Path) -> Option<Hash> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    names.sort();
-    let mut hasher = Sha256::new();
-    for name in names {
-        hasher.update(name.as_encoded_bytes());
-        hasher.update([0]);
-    }
-    Some(hasher.finalize().into())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stamp {
     /// A file's metadata and content hash, `None` when missing; metadata is checked first.
@@ -216,14 +237,6 @@ impl Stamp {
     fn file(path: &Path) -> Self {
         let meta = meta(path);
         Stamp::File(meta, meta.and_then(|_| content(path)))
-    }
-
-    fn take(kind: Kind, path: &Path, walk: &Walk) -> Self {
-        match kind {
-            Kind::File => Stamp::file(path),
-            Kind::Dir => Stamp::Dir(listing(path)),
-            Kind::Tree => Stamp::Tree(walk.tree(path)),
-        }
     }
 
     /// Whether `path` no longer matches; a file whose metadata moved but whose contents are
@@ -247,7 +260,7 @@ impl Stamp {
                 }
                 false
             }
-            Stamp::Dir(hash) => listing(path) != *hash,
+            Stamp::Dir(hash) => walk.listing(path) != *hash,
             Stamp::Tree(hash) => walk.tree(path) != *hash,
         }
     }
@@ -281,21 +294,23 @@ impl Stamps {
             .chain(inputs.dirs.iter().map(|p| (p, Kind::Dir)))
             .chain(inputs.trees.iter().map(|p| (p, Kind::Tree)));
         for (path, kind) in all {
-            let (stamp, mtime) = match kind {
+            let (stamp, moved) = match kind {
                 // Its walked entries, not its root: see `Walk::tree_newest`.
                 Kind::Tree => {
                     let tree = walk.tree_newest(path);
                     (
                         Stamp::Tree(tree.map(|(hash, _)| hash)),
-                        tree.and_then(|(_, t)| t),
+                        tree.and_then(|(_, t)| t).is_some_and(|t| t >= since),
                     )
                 }
-                _ => (
-                    Stamp::take(kind, path, walk),
-                    meta(path).and_then(|m| m.mtime),
-                ),
+                Kind::Dir => {
+                    let listing = walk.listing(path);
+                    let moved = walk.listing_moved(path, listing, since);
+                    (Stamp::Dir(listing), moved)
+                }
+                Kind::File => (Stamp::file(path), is_newer(path, since)),
             };
-            racy |= mtime.is_some_and(|mtime| mtime >= since);
+            racy |= moved;
             entries.push((path.clone(), kind, stamp));
         }
         for path in guards {
@@ -511,7 +526,39 @@ mod tests {
         Walk {
             skip: Vec::new(),
             staging_prefix: ".dist.trug-".into(),
+            beside: None,
         }
+    }
+
+    #[test]
+    fn staging_beside_a_listed_directory_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("trug-stamp-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("a.scss"), "").unwrap();
+        let inputs = Inputs {
+            dirs: [dir.clone()].into(),
+            ..Inputs::new()
+        };
+        let since = SystemTime::now() - RACY_MARGIN;
+        std::fs::create_dir(dir.join(".dist.trug-staging-1")).unwrap();
+        let mut walk = walk();
+        walk.start_beside(&dir);
+        let mut stamps = Stamps::take(&inputs, &[], since, &walk);
+        assert!(!stamps.changed(&walk));
+        std::fs::remove_dir(dir.join(".dist.trug-staging-1")).unwrap();
+        assert!(!stamps.changed(&walk));
+
+        // Another name which appears after the start, or after the step, does count.
+        std::fs::write(dir.join("b.scss"), "").unwrap();
+        assert!(stamps.changed(&walk));
+        let mut stamps = Stamps::take(&inputs, &[], since, &walk);
+        assert!(stamps.changed(&walk));
+        // In any other directory only the time tells.
+        walk.beside = None;
+        assert!(Stamps::take(&inputs, &[], since, &walk).changed(&walk));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp(name: &str) -> PathBuf {

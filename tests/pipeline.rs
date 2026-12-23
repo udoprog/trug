@@ -285,6 +285,32 @@ fn rustless_page_reruns_only_what_an_edit_reaches() {
     let _ = std::fs::remove_dir_all(&site);
 }
 
+// The page's directory is listed to resolve the `@use`, and each build makes its staging there.
+#[test]
+fn a_stylesheet_beside_dist_is_reused() {
+    setup();
+    let root = styled_page("beside-dist", "");
+    std::fs::write(
+        root.join("index.html"),
+        "<head><link data-trug rel=\"scss\" href=\"main.scss\">\
+         <link data-trug rel=\"copy-file\" href=\"a.txt\"></head>",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.scss"), "@use \"p\";\n").unwrap();
+    std::fs::write(root.join("_p.scss"), "p { color: red; }\n").unwrap();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    let mut builder = Builder::new(&root, Config::default());
+    builder.build();
+    for text in ["b", "c"] {
+        std::fs::write(root.join("a.txt"), text).unwrap();
+        let again = builder.build();
+        assert_eq!(again.reused, [StepId::Style(0)], "{:?}", again.ran);
+    }
+    // A file which `@use "p"` would be ambiguous with.
+    std::fs::write(root.join("p.scss"), "").unwrap();
+    assert!(builder.pipeline.build().is_err());
+}
+
 // What only a removed step read no longer starts a build, but a build which fails before it
 // gets to know its steps goes on watching.
 #[test]

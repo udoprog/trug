@@ -240,6 +240,7 @@ mod tests {
         let walk = Walk {
             skip: vec![root.join("dist"), root.join("target")],
             staging_prefix: ".dist.trug-".into(),
+            beside: None,
         };
         assert_eq!(
             declared.files(&walk),
