@@ -388,6 +388,7 @@ impl Context {
     /// `Trug.toml`, or the `[[module]]` entry's `root`. `pkg:<crate>/<path>` is
     /// a file of a crate in the app's graph.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
+        // SAFETY: the host only reads the string, during the call.
         take(unsafe { sys::read(path.as_ptr(), path.len()) })
     }
 
@@ -398,11 +399,13 @@ impl Context {
 
     /// The entries of a directory that the grants cover, sorted by name; `""` is the root.
     pub fn list(&mut self, path: &str) -> Result<Vec<Entry>, Error> {
+        // SAFETY: the host only reads the string, during the call.
         reply(take(unsafe { sys::list(path.as_ptr(), path.len()) })?)
     }
 
     /// `Ok(None)` when nothing is at `path`.
     pub fn stat(&mut self, path: &str) -> Result<Option<Stat>, Error> {
+        // SAFETY: the host only reads the string, during the call.
         match take(unsafe { sys::stat(path.as_ptr(), path.len()) }) {
             Ok(bytes) => reply(bytes).map(Some),
             Err(Error::NotFound(_)) => Ok(None),
@@ -412,6 +415,7 @@ impl Context {
 
     /// A granted environment variable, `Ok(None)` when it is unset.
     pub fn env(&mut self, name: &str) -> Result<Option<String>, Error> {
+        // SAFETY: the host only reads the string, during the call.
         match take(unsafe { sys::env(name.as_ptr(), name.len()) }) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(Some)
@@ -424,6 +428,7 @@ impl Context {
     /// Adds a file to the module's output, relative to its `dir` in `dist`.
     pub fn write(&mut self, path: &str, data: impl AsRef<[u8]>) -> Result<(), Error> {
         let data = data.as_ref();
+        // SAFETY: the host copies both buffers during the call and keeps neither.
         let code = unsafe { sys::write(path.as_ptr(), path.len(), data.as_ptr(), data.len()) };
         match code {
             0 => Ok(()),
@@ -442,6 +447,7 @@ impl Context {
     /// newer, and needs a trug that speaks 1.1.
     pub fn include(&mut self, path: &str, data: impl AsRef<[u8]>) -> Result<(), Error> {
         let data = data.as_ref();
+        // SAFETY: the host copies both buffers during the call and keeps neither.
         let code = unsafe { sys::include(path.as_ptr(), path.len(), data.as_ptr(), data.len()) };
         match code {
             0 => Ok(()),
@@ -460,6 +466,7 @@ impl Context {
     /// Added in ABI 1.2: a module that calls it must declare `abi = "1.2"` or
     /// newer, and needs a trug that speaks 1.2.
     pub fn style_section(&mut self, source: &str) -> Result<(), Error> {
+        // SAFETY: the host copies the string during the call.
         let code = unsafe { sys::style(source.as_ptr(), source.len()) };
         match code {
             0 => Ok(()),
@@ -468,10 +475,12 @@ impl Context {
     }
 
     pub fn info(&mut self, message: &str) {
+        // SAFETY: the host copies the string during the call.
         unsafe { sys::log(0, message.as_ptr(), message.len()) }
     }
 
     pub fn warn(&mut self, message: &str) {
+        // SAFETY: the host copies the string during the call.
         unsafe { sys::log(1, message.as_ptr(), message.len()) }
     }
 }
@@ -489,11 +498,13 @@ fn take(value: i64) -> Result<Vec<u8>, Error> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: the host only returns buffers it got from `trug_alloc`, filled to `len`.
+    // SAFETY: `value` is a host reply, so this is a buffer the host got from
+    // `trug_alloc(len)` for it, filled, and handed over.
     Ok(unsafe { reclaim(ptr, len) }.into_vec())
 }
 
 fn error(code: i64) -> Error {
+    // SAFETY: `last_error` takes no pointers.
     let message = match take(unsafe { sys::last_error() }) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => format!("error code {code}"),
@@ -507,7 +518,14 @@ fn error(code: i64) -> Error {
     }
 }
 
+/// Takes back a buffer [`__private::alloc`] gave to the host.
+///
+/// # Safety
+///
+/// `ptr` is what `alloc` returned for `len`, which is not 0, and nothing else uses or frees
+/// the buffer.
 unsafe fn reclaim(ptr: *mut u8, len: usize) -> Box<[u8]> {
+    // SAFETY: `alloc` leaked it as a `Box<[u8]>` of `len` bytes, and the caller owns it.
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }
 }
 
@@ -521,13 +539,27 @@ pub mod __private {
         Box::into_raw(buf) as *mut u8 as usize as i32
     }
 
-    pub fn run<E>(ptr: i32, len: i32, f: fn(Input, &mut Context) -> Result<(), E>) -> i32
+    /// Runs `f` on the input JSON at `ptr`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` and `len` are a buffer from `alloc(len)` that nothing else uses or frees, or
+    /// `len` is 0.
+    ///
+    /// ```compile_fail,E0133
+    /// fn run(_: trug_module::Input, _: &mut trug_module::Context) -> Result<(), String> {
+    ///     Ok(())
+    /// }
+    ///
+    /// trug_module::__private::run(8, 100, run);
+    /// ```
+    pub unsafe fn run<E>(ptr: i32, len: i32, f: fn(Input, &mut Context) -> Result<(), E>) -> i32
     where
         E: Into<String>,
     {
         let bytes = match usize::try_from(len) {
             Ok(0) | Err(_) => Vec::new(),
-            // SAFETY: the host passes the buffer it got from `trug_alloc(len)`.
+            // SAFETY: the caller passes a buffer from `alloc(len)` and gives it up.
             Ok(len) => unsafe { reclaim(ptr as usize as *mut u8, len) }.into_vec(),
         };
         let result = match musli::json::from_slice::<Input>(&bytes) {
@@ -537,6 +569,7 @@ pub mod __private {
         match result {
             Ok(()) => 0,
             Err(message) => {
+                // SAFETY: the host copies the string during the call.
                 unsafe { sys::fail(message.as_ptr(), message.len()) };
                 1
             }
@@ -571,9 +604,16 @@ macro_rules! export {
             $crate::__private::alloc(len)
         }
 
+        /// Runs the module on the input JSON at `ptr`.
+        ///
+        /// # Safety
+        ///
+        /// `ptr` and `len` are a buffer from `trug_alloc(len)` that nothing else uses or
+        /// frees, or `len` is 0.
         #[unsafe(no_mangle)]
-        pub extern "C" fn trug_run(ptr: i32, len: i32) -> i32 {
-            $crate::__private::run(ptr, len, $run)
+        pub unsafe extern "C" fn trug_run(ptr: i32, len: i32) -> i32 {
+            // SAFETY: as this function's own contract.
+            unsafe { $crate::__private::run(ptr, len, $run) }
         }
     };
 }
