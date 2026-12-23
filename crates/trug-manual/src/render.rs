@@ -228,6 +228,13 @@ fn resolve(from: &str, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The path below the module root that `path` on the page `from` names, both below the root:
+/// a leading `/` is the root, as it is the repository's on GitHub.
+fn below_root(from: &str, path: &str) -> Option<String> {
+    let from = if path.starts_with('/') { "" } else { from };
+    resolve(from, path)
+}
+
 /// `text` with its percent escapes decoded, or as it is when they don't give UTF-8.
 fn decode(text: &str) -> Cow<'_, str> {
     let mut parts = text.split('%');
@@ -287,6 +294,97 @@ fn slug(text: &str) -> String {
         })
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// The footnotes of a page, numbered in the order they show up.
+#[derive(Default)]
+struct Footnotes {
+    numbers: HashMap<String, usize>,
+    defined: HashSet<usize>,
+}
+
+impl Footnotes {
+    /// The number of the footnote `label`, whose case doesn't matter.
+    fn number(&mut self, label: &str) -> usize {
+        let next = self.numbers.len().saturating_add(1);
+        *self.numbers.entry(label.to_lowercase()).or_insert(next)
+    }
+
+    /// The anchor of footnote `number`: a heading's never has a `:`.
+    fn anchor(number: usize) -> String {
+        format!("fn:{number}")
+    }
+
+    /// The start of the definition of `label`, in place of the one with the label as its id.
+    fn definition(&mut self, label: &str) -> String {
+        let number = self.number(label);
+        let id = if self.defined.insert(number) {
+            format!(" id=\"{}\"", Self::anchor(number))
+        } else {
+            String::new()
+        };
+        format!(
+            "<div class=\"footnote-definition\"{id}>\
+             <sup class=\"footnote-definition-label\">{number}</sup>"
+        )
+    }
+}
+
+/// The `href` and `src` attributes of the tags in `html`, by name and value.
+fn raw_links(html: &str) -> Vec<(&'static str, &str)> {
+    let mut found = Vec::new();
+    let mut rest = html;
+
+    while let Some((_, after)) = rest.split_once('<') {
+        rest = after;
+
+        if let Some(comment) = after.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, rest)| rest);
+            continue;
+        }
+
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+
+        rest = after.trim_start_matches(|c: char| !c.is_whitespace() && !matches!(c, '/' | '>'));
+
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+
+            if rest.is_empty() || rest.starts_with('>') {
+                break;
+            }
+
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '=' | '/' | '>'));
+            let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
+            rest = after;
+
+            let Some(value) = after.trim_start().strip_prefix('=') else {
+                continue;
+            };
+
+            let value = value.trim_start();
+            let quoted = ['"', '\'']
+                .into_iter()
+                .find_map(|quote| Some((quote, value.strip_prefix(quote)?)));
+            let (value, after) = match quoted {
+                Some((quote, value)) => value.split_once(quote).unwrap_or((value, "")),
+                None => {
+                    let end = value.find(|c: char| c.is_whitespace() || c == '>');
+                    value.split_at(end.unwrap_or(value.len()))
+                }
+            };
+            rest = after;
+
+            let name = ["href", "src"]
+                .into_iter()
+                .find(|known| name.eq_ignore_ascii_case(known));
+            found.extend(name.map(|name| (name, value.trim())));
+        }
+    }
+
+    found
 }
 
 /// A page's events, with GitHub's anchors set on its headings.
@@ -416,7 +514,7 @@ impl Site<'_> {
             }
         }
 
-        let file = resolve(&join(source, page), path)?;
+        let file = below_root(&join(source, page), path)?;
         let decoded = decode(&file);
 
         let inside = match source {
@@ -518,9 +616,56 @@ impl Site<'_> {
             return Err("an image needs a file".into());
         }
 
-        let file = resolve(&join(self.options.source, page), path)
+        let file = below_root(&join(self.options.source, page), path)
             .ok_or("it leads out of the module's root")?;
         Ok(Some((decode(&file).into_owned(), suffix)))
+    }
+
+    /// A warning for each link and file that raw HTML in `events`, the page at `path`, names:
+    /// they are left as written, which is right only for a URL or a route of the site.
+    fn raw_html(&self, path: &str, events: &[Event<'_>]) -> Vec<String> {
+        let prefix = self.options.prefix;
+        let stays = |dest: &str| {
+            dest.is_empty()
+                || is_url(dest)
+                || !prefix.is_empty() && dest.starts_with(prefix)
+                || dest.starts_with('#') && !prefix.contains('#')
+        };
+        let mut warnings = Vec::new();
+        let mut warn = |html: &str| {
+            for (name, dest) in raw_links(html) {
+                if stays(dest) {
+                    continue;
+                }
+
+                let (left, instead) = match name {
+                    "src" => ("not checked, rewritten or shipped", "image"),
+                    _ => ("not checked or rewritten", "link"),
+                };
+                let warning = format!(
+                    "{}: `{name}=\"{dest}\"` in raw HTML is {left}; use a markdown {instead}",
+                    join(self.options.source, path)
+                );
+
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        };
+
+        // A block comes line by line, and a tag can take several.
+        let mut block = String::new();
+
+        for event in events {
+            match event {
+                Event::Html(html) => block.push_str(html),
+                Event::End(TagEnd::HtmlBlock) => warn(&std::mem::take(&mut block)),
+                Event::InlineHtml(html) => warn(html),
+                _ => {}
+            }
+        }
+
+        warnings
     }
 
     /// The text of each link on `page` to another whole page, by that page's path.
@@ -780,6 +925,8 @@ pub(crate) struct Rendered {
     /// Each embedded file once, by its path below the module root, which is
     /// also its path in the site.
     pub(crate) files: Vec<(String, Vec<u8>)>,
+    /// What is likely wrong on a page but doesn't fail the build.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Renders the manual: `files` are its markdown files by their path relative
@@ -900,6 +1047,7 @@ pub(crate) fn manual(
     }
 
     let mut broken = Vec::new();
+    let mut warnings = Vec::new();
     let mut rewritten = BTreeMap::new();
     let mut images = BTreeMap::<String, Result<Image, String>>::new();
     let mut texts = BTreeMap::<String, Result<String, String>>::new();
@@ -913,11 +1061,40 @@ pub(crate) fn manual(
             )
         };
 
+        warnings.extend(site.raw_html(path, &parsed.events));
+
+        let mut footnotes = Footnotes::default();
         let mut events = Vec::with_capacity(parsed.events.len());
         let mut source = parsed.events.iter().cloned();
 
         while let Some(mut event) = source.next() {
             match &mut event {
+                Event::FootnoteReference(label) => {
+                    let number = footnotes.number(label);
+                    let url = format!(
+                        "{}{}#{}",
+                        options.prefix,
+                        site.route_of(path),
+                        Footnotes::anchor(number)
+                    );
+                    events.extend([
+                        Event::InlineHtml(CowStr::Borrowed("<sup class=\"footnote-reference\">")),
+                        Event::Start(Tag::Link {
+                            link_type: LinkType::Inline,
+                            dest_url: CowStr::from(url),
+                            title: CowStr::Borrowed(""),
+                            id: CowStr::Borrowed(""),
+                        }),
+                        Event::Text(CowStr::from(number.to_string())),
+                        Event::End(TagEnd::Link),
+                        Event::InlineHtml(CowStr::Borrowed("</sup>")),
+                    ]);
+                    continue;
+                }
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    events.push(Event::Html(CowStr::from(footnotes.definition(label))));
+                    continue;
+                }
                 Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                     let lang = info.split_whitespace().next().unwrap_or_default();
 
@@ -1129,6 +1306,7 @@ pub(crate) fn manual(
             .into_iter()
             .filter_map(|(path, image)| Some((path, image.ok()?.data)))
             .collect(),
+        warnings,
     })
 }
 

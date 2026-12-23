@@ -332,7 +332,8 @@ fn trug_manual_ships_images() {
     std::fs::write(root.join("secret/x.gif"), &gif).unwrap();
     std::fs::write(
         root.join("manual/README.md"),
-        "# Manual\n\n![demo](../images/demo.gif) [file](../images/demo.gif)\n",
+        "# Manual\n\n![demo](../images/demo.gif) [file](../images/demo.gif)\n\n\
+         <img src=\"../images/raw.gif\">\n",
     )
     .unwrap();
 
@@ -348,6 +349,12 @@ fn trug_manual_ships_images() {
     let outcome = runtime.run(&loaded, &sandbox(&root), MANUAL_INPUT).unwrap();
     assert_eq!(outcome.files["images/demo.gif"], gif);
     assert_eq!(outcome.includes.keys().collect::<Vec<_>>(), ["manual.rs"]);
+    let (level, warning) = &outcome.logs[0];
+    assert_eq!(*level, Level::Warning);
+    assert!(
+        warning.starts_with("manual/README.md: `src=\"../images/raw.gif\"` in raw HTML"),
+        "{warning}"
+    );
     let outcome = runtime
         .run(&loaded, &sandbox(&root), MANUAL_DIST_INPUT)
         .unwrap();

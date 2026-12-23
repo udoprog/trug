@@ -149,15 +149,22 @@ fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
         highlight: config.highlight.unwrap_or(true),
     };
 
-    let render::Rendered { manual, files } =
-        render::manual(&files, &options, &mut |path| match ctx.read(path) {
-            Ok(data) => Ok(data),
-            Err(Error::Denied(message)) => Err(format!(
-                "{message}; add {:?} to the module's `read`",
-                grant_for(path)
-            )),
-            Err(error) => Err(error.to_string()),
-        })?;
+    let render::Rendered {
+        manual,
+        files,
+        warnings,
+    } = render::manual(&files, &options, &mut |path| match ctx.read(path) {
+        Ok(data) => Ok(data),
+        Err(Error::Denied(message)) => Err(format!(
+            "{message}; add {:?} to the module's `read`",
+            grant_for(path)
+        )),
+        Err(error) => Err(error.to_string()),
+    })?;
+
+    for warning in &warnings {
+        ctx.warn(warning);
+    }
 
     for (path, data) in &files {
         ctx.write(path, data)?;

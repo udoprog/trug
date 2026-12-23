@@ -73,6 +73,14 @@
 //! Images with a URL scheme are left alone, and a plain link to an image goes
 //! to its blob URL like any other file.
 //!
+//! A path with a leading `/`, in a link or an image, starts at the module's root, as
+//! it starts at the repository on GitHub. Footnotes link to their note on the page,
+//! at the anchor `fn:1` and so on, which no heading has.
+//!
+//! Raw HTML in a page is passed through as it is. A relative `href` or `src` in it
+//! is not checked, rewritten or shipped, so the build warns, naming the page. Use
+//! a markdown link or image instead.
+//!
 //! <br>
 //!
 //! ## Code blocks

@@ -211,6 +211,131 @@ fn links_leaving_the_manual() {
 }
 
 #[test]
+fn a_leading_slash_is_the_modules_root() {
+    for (link, expected) in [
+        ("/README.md", format!("{BLOB}README.md")),
+        ("/src/lib.rs#L3", format!("{BLOB}src/lib.rs#L3")),
+        (
+            "/manual/fixing.md#save-it",
+            "#/manual/fixing#save-it".into(),
+        ),
+        ("/manual/reference/", "#/manual/reference/".into()),
+        ("/manual", "#/manual/".into()),
+    ] {
+        assert_eq!(href("reference/x.md", link).unwrap(), expected, "{link}");
+    }
+
+    for (link, reason) in [
+        ("/manual/gone.md", "there is no such page in the manual"),
+        ("/../x.md", "it leads out of the module's root"),
+    ] {
+        let error = href("reference/x.md", link).unwrap_err();
+        assert!(error.ends_with(reason), "{link}: {error}");
+    }
+
+    let rendered = render_with(
+        &[
+            ("README.md", "# M\n\n## Start\n\n* [Page](/manual/a/b.md)\n"),
+            ("a/b.md", "# B\n\n![x](/images/x.bmp)\n"),
+        ],
+        &[("images/x.bmp", b"BM")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(rendered.files, [("images/x.bmp".into(), b"BM".to_vec())]);
+    assert_eq!(rendered.manual.navigation[0].items[0].route, "a/b");
+    let html = &page(&rendered.manual, "a/b").html;
+    assert!(html.contains("src=\"images/x.bmp\""), "{html}");
+}
+
+#[test]
+fn footnotes_stay_on_their_page() {
+    let body = "# A\n\n## 1\n\n## fn1\n\nOne[^Note], two[^1], one[^note].\n\n\
+                [^1]: Second.\n\n[^note]: First.\n\n[^note]: Again.\n\nNone[^gone].\n";
+    let manual = render(&[("README.md", "[a](a%20b.md)"), ("a b.md", body)], None).unwrap();
+    let html = &page(&manual, "a b").html;
+
+    let reference = |n: usize| {
+        format!("<sup class=\"footnote-reference\"><a href=\"#/manual/a%20b#fn:{n}\">{n}</a></sup>")
+    };
+    let line = format!(
+        "<p>One{}, two{}, one{}.</p>",
+        reference(1),
+        reference(2),
+        reference(1)
+    );
+    assert!(html.contains(&line), "{html}");
+
+    for (id, n, text) in [
+        (" id=\"fn:2\"", 2, "Second."),
+        (" id=\"fn:1\"", 1, "First."),
+        ("", 1, "Again."),
+    ] {
+        let note = format!(
+            "<div class=\"footnote-definition\"{id}>\
+             <sup class=\"footnote-definition-label\">{n}</sup><p>{text}</p>\n</div>\n"
+        );
+        let html = html.replace("</sup>\n<p>", "</sup><p>");
+        assert!(html.contains(&note), "{note}\n{html}");
+    }
+
+    assert!(html.contains("<h2 id=\"1\">"), "{html}");
+    assert!(html.contains("None[^gone]."), "{html}");
+}
+
+#[test]
+fn raw_html_links_warn_naming_the_page() {
+    let body = "# A\n\nSee <a class=x href='gone.md'>this</a>, <A HREF=/b.md>that</A>, \
+                <a href=\"#a\">here</a> and `<a href=\"code.md\">`.\n\n\
+                <p align=\"center\">\n<img\n  src=\"../images/x.png\"\n  width=\"10\"/>\n\
+                <img src=\"../images/x.png\">\n<!-- <a href=\"comment.md\"> -->\n</p>\n\n\
+                <a href=\"https://example.com/\">x</a> <a href=\"#/manual/\">x</a> <a name=\"y\"></a> \
+                <a href>x</a> <b>1 < 2</b>\n\n\
+                ```html\n<a href=\"fence.md\">\n```\n";
+    let files = [("README.md", "[a](a.md)"), ("a.md", body)];
+    let rendered = render_with(&files, &[], None).unwrap();
+    let link = |dest: &str| {
+        format!(
+            "manual/a.md: `href=\"{dest}\"` in raw HTML is not checked or rewritten; \
+             use a markdown link"
+        )
+    };
+    assert_eq!(
+        rendered.warnings,
+        [
+            link("gone.md"),
+            link("/b.md"),
+            link("#a"),
+            "manual/a.md: `src=\"../images/x.png\"` in raw HTML is not checked, rewritten or \
+             shipped; use a markdown image"
+                .into(),
+        ]
+    );
+    let html = &page(&rendered.manual, "a").html;
+    assert!(
+        html.contains("<a class=x href='gone.md'>this</a>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn unfinished_raw_html_is_scanned_to_its_end() {
+    for (html, expected) in [
+        ("<a href", &[][..]),
+        ("<a href=", &[("href", "")]),
+        ("<a href=\"x", &[("href", "x")]),
+        ("<a =x src = y>", &[("src", "y")]),
+        ("<a/href=x/>", &[("href", "x/")]),
+        ("<!-- <a href=x>", &[]),
+        ("< a href=x>", &[]),
+        ("</a href=x><", &[]),
+        ("<é href=x><i src=é>", &[("src", "é")]),
+    ] {
+        assert_eq!(raw_links(html), expected, "{html}");
+    }
+}
+
+#[test]
 fn broken_links_fail_naming_page_and_link() {
     let error = href("other.md", "missing.md").unwrap_err();
     assert_eq!(
