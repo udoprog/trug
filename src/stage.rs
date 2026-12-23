@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::build::{Assets, Error, Output, OutputKind, copy_dir};
+use crate::dist::Place;
 use crate::modules::step::ModuleRun;
 
 /// A build step; the indexed ones count the style links, `[[module]]` entries and
@@ -146,15 +147,21 @@ impl Outputs {
 /// - a copy-file link writing `index.html`, which the output step writes.
 ///
 /// A path collides with another when either is the other or a directory above it. Any other
-/// overlap is written over in order. Returns what was written, for the report.
-pub(crate) fn stage(steps: &[(StepId, &Outputs)], staging: &Path) -> Result<Vec<Output>, Error> {
+/// overlap is written over in order. A copied directory leaves out `dist` and its staging.
+/// Returns what was written, for the report.
+pub(crate) fn stage(
+    steps: &[(StepId, &Outputs)],
+    staging: &Path,
+    dist: &Path,
+) -> Result<Vec<Output>, Error> {
+    let dist = Place::new(dist);
     let mut steps = steps.to_vec();
     steps.sort_by_key(|(id, _)| id.rank());
     check(&steps)?;
     let mut out = Vec::new();
     for (_, outputs) in &steps {
         for file in &outputs.files {
-            if let Some(output) = in_staging(staging, write(file, staging))? {
+            if let Some(output) = in_staging(staging, write(file, staging, &dist))? {
                 out.push(output);
             }
         }
@@ -307,7 +314,7 @@ fn modules_error(message: String) -> Error {
     Error::Modules(crate::modules::Error::Config(message))
 }
 
-fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
+fn write(file: &File, staging: &Path, dist: &Place) -> Result<Option<Output>, Error> {
     let to = staging.join(&file.path);
     let from = match &file.blob {
         Blob::Staged if to.symlink_metadata().is_ok() => return Ok(None),
@@ -327,7 +334,7 @@ fn write(file: &File, staging: &Path) -> Result<Option<Output>, Error> {
     };
     let (kind, size) = if let OutputKind::Assets(_) = file.kind {
         create_parent_in(staging, &file.path)?;
-        let (count, size) = copy_dir(from, &to)?;
+        let (count, size) = copy_dir(from, &to, dist)?;
         (OutputKind::Assets(count), size)
     } else {
         create_parent_in(staging, &file.path)?;
@@ -543,6 +550,7 @@ mod tests {
                 (StepId::Output, &html),
             ],
             &tmp.join("out"),
+            &tmp.join("dist"),
         )
         .unwrap();
         let kinds: Vec<_> = written.iter().map(|o| (o.kind, o.size)).collect();
@@ -590,14 +598,14 @@ mod tests {
             dir,
             staged.clone(),
         ] {
-            let error = stage(&[(StepId::Hooks, &of(vec![file]))], &out).unwrap_err();
+            let error = stage(&[(StepId::Hooks, &of(vec![file]))], &out, &tmp).unwrap_err();
             let error = error.to_string();
             assert!(error.contains("staging directory was removed"), "{error}");
             assert!(!out.exists());
         }
         // Made again by something else, it lacks what the hook wrote.
         std::fs::create_dir(&out).unwrap();
-        let error = stage(&[(StepId::Hooks, &of(vec![staged]))], &out).unwrap_err();
+        let error = stage(&[(StepId::Hooks, &of(vec![staged]))], &out, &tmp).unwrap_err();
         assert!(
             error.to_string().contains("no longer in staging"),
             "{error}"

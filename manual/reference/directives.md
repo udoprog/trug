@@ -123,7 +123,10 @@ Copies the file as `<stem>-<hash>.<ext>`. The directive becomes the same
 <link data-trug rel="copy-dir" href="assets/images" data-target-path="img">
 ```
 
-Copies a directory, recursively, into `dist`. The directive is removed.
+Copies a directory, recursively, into `dist`. The directive is removed. Symbolic
+links are followed; one that leads back to a directory it is in is an error. When
+the directory holds `dist` itself, `dist` and its staging directories are left
+out of the copy.
 
 | Attribute | Default | Does |
 | --- | --- | --- |

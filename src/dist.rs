@@ -152,6 +152,32 @@ pub fn real(dist: &Path) -> PathBuf {
     resolve(dist).unwrap_or_else(|_| absolute(dist))
 }
 
+/// Where dist and its builds' staging are, for a step that reads a directory around them.
+pub(crate) struct Place {
+    real: PathBuf,
+    prefix: String,
+}
+
+impl Place {
+    pub fn new(dist: &Path) -> Self {
+        Self {
+            real: real(dist),
+            prefix: sibling_prefix(dist),
+        }
+    }
+
+    /// Whether `path` is dist, or something builds keep beside it.
+    pub fn is(&self, path: &Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let sibling = name.starts_with(&self.prefix);
+        if !sibling && !path.is_dir() {
+            return false;
+        }
+        let path = real(path);
+        path == self.real || (sibling && path.parent() == self.real.parent())
+    }
+}
+
 /// `path` made absolute with `..` applied as written, then with the symbolic links of the part
 /// that exists resolved. A link to something that does not exist is an error.
 fn resolve(path: &Path) -> io::Result<PathBuf> {

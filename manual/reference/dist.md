@@ -19,7 +19,9 @@ it leaves in `dist`.
 
 The page is an app when it has a `rel="rust"` directive or a `Cargo.toml`
 beside it. Before any step runs, trug reads the page and checks its
-directives, so a bad directive fails before the hooks.
+directives and `[build] not_found`, so a bad one fails before the hooks. The
+files and directories the directives copy may be written by a hook; a missing
+one fails before cargo runs.
 
 The terminal shows the step that is running, and keeps a line with the time of
 those that took a while (every step with `-v`); a failed step is named, with

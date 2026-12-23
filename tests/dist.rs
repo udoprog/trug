@@ -133,6 +133,37 @@ fn a_dist_holding_the_project_is_refused() {
 }
 
 #[test]
+fn a_bad_not_found_fails_before_the_hooks() {
+    let project = Project::new("not-found");
+    for (path, error) in [
+        ("index.html", "would replace index.html"),
+        ("../x", "must be a relative path inside dist"),
+    ] {
+        project.config(&format!("[build]\nnot_found = {path:?}\n"));
+        project.refuses(&["build"], error);
+    }
+}
+
+#[test]
+fn a_copied_directory_holding_dist_leaves_it_out() {
+    let project = Project::new("copy-around");
+    project.write(
+        "index.html",
+        "<head><link data-trug rel=\"copy-dir\" href=\"..\" data-target-path=\"all\"></head>",
+    );
+    for _ in 0..2 {
+        project.succeeds(&["build"]);
+        let all = project.app.join("dist/all");
+        assert!(all.join("beside.txt").is_file());
+        assert!(all.join("app/notes.txt").is_file());
+        assert!(!all.join("app/dist").exists());
+        let names = std::fs::read_dir(all.join("app")).unwrap();
+        let mut names = names.map(|e| e.unwrap().file_name());
+        assert!(!names.any(|n| n.to_string_lossy().starts_with(".dist")));
+    }
+}
+
+#[test]
 fn a_dist_holding_the_current_directory_is_refused() {
     let project = Project::new("cwd");
     std::fs::create_dir_all(project.app.join("out/inner")).unwrap();

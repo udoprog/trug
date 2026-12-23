@@ -15,7 +15,7 @@ use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Hook, Paths, Stage};
-use crate::dist::Staging;
+use crate::dist::{Place, Staging};
 use crate::hooks::Declared;
 use crate::html::{self, Directive};
 use crate::inputs::{Inputs, absolute};
@@ -513,6 +513,13 @@ impl Pipeline {
         let public_url = public_url_of(request, base.as_ref());
         timer.report.public_url = public_url.clone();
         let plan = Plan::new(&directives, &paths)?;
+        let not_found = request
+            .config
+            .build
+            .not_found
+            .as_deref()
+            .map(crate::manifest::not_found_path)
+            .transpose()?;
         crate::dist::check(
             &paths.dist,
             &dist_keep(&request.config, &paths, &directives),
@@ -1049,13 +1056,6 @@ impl Pipeline {
                 &public_url,
                 extra,
             );
-            let not_found = request
-                .config
-                .build
-                .not_found
-                .as_deref()
-                .map(crate::manifest::not_found_path)
-                .transpose()?;
             let page: Arc<[u8]> = out.as_bytes().into();
             let mut output =
                 Outputs::default().file("index.html", Blob::Bytes(page.clone()), OutputKind::Html);
@@ -1065,7 +1065,7 @@ impl Pipeline {
             let assets = assets.cloned();
             steps.push((StepId::Output, output));
             let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-            let files = stage(&steps, staging.path())?;
+            let files = stage(&steps, staging.path(), &paths.dist)?;
             let manifest = crate::manifest::write(
                 staging.path(),
                 &crate::manifest::Input {
@@ -1355,6 +1355,12 @@ fn static_outputs(
     let outputs = Outputs::default();
     Ok(match item {
         Static::CopyDir { from, to } => {
+            if !from.is_dir() {
+                return Err(Error::Html(format!(
+                    "rel=\"copy-dir\" source {} is not a directory",
+                    from.display()
+                )));
+            }
             outputs.file(to, Blob::Source(from.clone()), OutputKind::Assets(0))
         }
         Static::CopyFile { from, to } => {
@@ -1393,25 +1399,51 @@ fn static_outputs(
     })
 }
 
-/// Copies `from` into `to`; returns how many files and bytes it copied.
-pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(usize, u64), Error> {
+/// Copies `from` into `to`, but for `dist` and its staging, which `to` is in; returns how many
+/// files and bytes it copied.
+pub(crate) fn copy_dir(from: &Path, to: &Path, dist: &Place) -> Result<(usize, u64), Error> {
+    copy_below(from, to, dist, &mut Vec::new())
+}
+
+/// [`copy_dir`] inside the resolved directories `above`.
+fn copy_below(
+    from: &Path,
+    to: &Path,
+    dist: &Place,
+    above: &mut Vec<PathBuf>,
+) -> Result<(usize, u64), Error> {
+    let real = from
+        .canonicalize()
+        .map_err(|e| Error::Io(from.to_owned(), e))?;
+    if above.contains(&real) {
+        let error = io::Error::other(format!(
+            "links to {}, a directory it is in, so copying it would never end",
+            real.display()
+        ));
+        return Err(Error::Io(from.to_owned(), error));
+    }
+    above.push(real);
     crate::stage::create_dir(to)?;
     let entries = std::fs::read_dir(from).map_err(|e| Error::Io(from.to_owned(), e))?;
     let (mut count, mut size) = (0usize, 0u64);
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(from.to_owned(), e))?;
+        let path = entry.path();
         let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            let (c, s) = copy_dir(&entry.path(), &target)?;
+        if dist.is(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            let (c, s) = copy_below(&path, &target, dist, above)?;
             count = count.saturating_add(c);
             size = size.saturating_add(s);
         } else {
-            let copied =
-                std::fs::copy(entry.path(), &target).map_err(|e| Error::Io(entry.path(), e))?;
+            let copied = std::fs::copy(&path, &target).map_err(|e| Error::Io(path, e))?;
             size = size.saturating_add(copied);
             count = count.saturating_add(1);
         }
     }
+    above.pop();
     Ok((count, size))
 }
 
@@ -2956,7 +2988,7 @@ mod tests {
     /// Stages `steps` into `to`; returns what was written and every step's links.
     fn staged(steps: &[(StepId, Outputs)], to: &Path) -> (Vec<Output>, HashMap<usize, String>) {
         let refs: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-        let files = stage(&refs, to).unwrap();
+        let files = stage(&refs, to, &to.join("dist")).unwrap();
         let links = steps
             .iter()
             .flat_map(|(_, outputs)| outputs.links.iter().cloned())
@@ -3120,6 +3152,47 @@ mod tests {
             b"b"
         );
         assert!(tmp.join("out/icons/a.txt").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_missing_copy_dir_source_names_its_directive() {
+        let item = Static::CopyDir {
+            from: "/nowhere/assets".into(),
+            to: "assets".into(),
+        };
+        let error = static_outputs(&item, 0, &[], "/").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "rel=\"copy-dir\" source /nowhere/assets is not a directory"
+        );
+    }
+
+    #[test]
+    fn copied_directories_leave_out_dist_and_end_at_links_to_themselves() {
+        let tmp = std::env::temp_dir().join(format!("trug-copy-dist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let from = tmp.join("site");
+        let staging = from.join("app/.dist.trug-staging-1-0");
+        for dir in ["app/dist", "app/.dist.trug-staging-1-0", "dist"] {
+            std::fs::create_dir_all(from.join(dir)).unwrap();
+            std::fs::write(from.join(dir).join("f"), "x").unwrap();
+        }
+        std::fs::write(from.join("app/.dist.trug-lock-1-0"), "").unwrap();
+        let place = Place::new(&from.join("app/dist"));
+        // Another directory called dist is like any other.
+        let copied = copy_dir(&from, &staging.join("site"), &place).unwrap();
+        assert_eq!(copied, (1, 1));
+        assert!(staging.join("site/dist/f").is_file());
+        assert!(!staging.join("site/app/dist").exists());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("..", from.join("app/up")).unwrap();
+            let error = copy_dir(&from, &tmp.join("out"), &place).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("app/up: links to"), "{error}");
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
