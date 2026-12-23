@@ -12,7 +12,8 @@ use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST,
+    HeaderName, HeaderValue, IF_NONE_MATCH, IF_RANGE, RANGE,
 };
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -343,23 +344,45 @@ fn response(status: StatusCode, site: &Site, body: Body) -> Response {
 }
 
 fn content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "apng" => "image/apng",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
-        "txt" => "text/plain; charset=utf-8",
-        "xml" => "application/xml",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "weba" => "audio/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
         _ => "application/octet-stream",
     }
 }
@@ -575,11 +598,9 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     {
         return proxy.forward(request, &site.inner.reporter).await;
     }
-    let head = match *request.method() {
-        Method::GET => false,
-        Method::HEAD => true,
-        _ => return response(StatusCode::METHOD_NOT_ALLOWED, &site, Body::empty()),
-    };
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return response(StatusCode::METHOD_NOT_ALLOWED, &site, Body::empty());
+    }
     let uri_path = request.uri().path();
     let uri_path = match &site.inner.public_prefix {
         Some(prefix) => match uri_path.strip_prefix(prefix.as_str()) {
@@ -638,20 +659,129 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     } else {
         data
     };
-    let len = data.len();
-    let body = if head {
-        Body::empty()
-    } else {
-        Body::from(data)
-    };
-    let mut response = response(StatusCode::OK, &site, body);
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type(&path)));
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-    if is_hashed(&path) && !site.inner.headers.contains_key(CACHE_CONTROL) {
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
+    let mut response = contents(&site, &request, content_type(&path), data);
+    if is_hashed(&path)
+        && !response.status().is_client_error()
+        && !site.inner.headers.contains_key(CACHE_CONTROL)
+    {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
     }
     response
+}
+
+/// The response to a `GET` or `HEAD` for a file which is `data` as served: all of it, the range
+/// asked for, or a 304 if the client has it.
+fn contents(site: &Site, request: &Request, kind: &'static str, data: Vec<u8>) -> Response {
+    let head = request.method() == Method::HEAD;
+    let tag = entity_tag(&data);
+    let mut response = if has_tag(request.headers(), &tag) {
+        response(StatusCode::NOT_MODIFIED, site, Body::empty())
+    } else {
+        let len = data.len();
+        let range = if head {
+            Range::All
+        } else {
+            range(request.headers(), &tag, len)
+        };
+        let (status, content_range, data) = match range {
+            Range::All => (StatusCode::OK, None, data),
+            Range::Part(start, end) => (
+                StatusCode::PARTIAL_CONTENT,
+                Some(format!("bytes {start}-{end}/{len}")),
+                data.get(start..=end).unwrap_or_default().to_vec(),
+            ),
+            Range::Unsatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some(format!("bytes */{len}")),
+                Vec::new(),
+            ),
+        };
+        let len = data.len();
+        let body = if head { Body::empty() } else { data.into() };
+        let mut response = response(status, site, body);
+        let headers = response.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Some(Ok(range)) = content_range.map(HeaderValue::try_from) {
+            headers.insert(CONTENT_RANGE, range);
+        }
+        response
+    };
+    if let Ok(tag) = HeaderValue::try_from(tag) {
+        response.headers_mut().insert(ETAG, tag);
+    }
+    response
+}
+
+/// Names `data` by its contents, so a rebuild which leaves a file as it was keeps its tag.
+fn entity_tag(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut tag = String::from("\"");
+    for byte in Sha256::digest(data).iter().take(16) {
+        let _ = write!(tag, "{byte:02x}");
+    }
+    tag.push('"');
+    tag
+}
+
+/// Whether `If-None-Match` names `tag`.
+fn has_tag(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|value| value == "*" || value.strip_prefix("W/").unwrap_or(value) == tag)
+}
+
+/// What a request asks for of a file.
+#[derive(Debug, PartialEq)]
+enum Range {
+    All,
+    /// From the first to the last byte, both included and in the file.
+    Part(usize, usize),
+    Unsatisfiable,
+}
+
+/// The range asked for of a file of `len` bytes with the given tag. Several ranges, and any
+/// `Range` that is not understood, ask for all of it, as HTTP allows.
+fn range(headers: &HeaderMap, tag: &str, len: usize) -> Range {
+    let text = |name: HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some((first, last)) = text(RANGE)
+        .and_then(|value| value.strip_prefix("bytes="))
+        .and_then(|value| value.trim().split_once('-'))
+    else {
+        return Range::All;
+    };
+    // The rest of another version is no use to the client.
+    if headers.contains_key(IF_RANGE) && text(IF_RANGE) != Some(tag) {
+        return Range::All;
+    }
+    let number = |text: &str| -> Option<usize> {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        // One that doesn't fit is past the end of any file.
+        digits.then(|| text.parse().unwrap_or(usize::MAX))
+    };
+    let end = len.checked_sub(1);
+    let part = match (number(first), number(last)) {
+        (Some(first), Some(last)) if last < first => return Range::All,
+        (Some(first), Some(last)) => end.map(|end| (first, last.min(end))),
+        (Some(first), None) if last.is_empty() => end.map(|end| (first, end)),
+        // The last `count` bytes.
+        (None, Some(count)) if first.is_empty() => end
+            .filter(|_| count > 0)
+            .map(|end| (len.saturating_sub(count), end)),
+        _ => return Range::All,
+    };
+    match part {
+        Some((start, end)) if start <= end => Range::Part(start, end),
+        _ => Range::Unsatisfiable,
+    }
 }
 
 /// For files whose name changes with their contents.
@@ -834,6 +964,52 @@ mod tests {
         let out = inject_script(b"<body>x</BODY>".to_vec(), "id-1");
         assert_eq!(out, format!("<body>x{script}</BODY>").into_bytes());
         assert!(inject_script(b"<p>".to_vec(), "id-1").ends_with(script.as_bytes()));
+    }
+
+    #[test]
+    fn content_types_ignore_case() {
+        let of = |name: &str| content_type(Path::new(name));
+        assert_eq!(of("PHOTO.JPG"), "image/jpeg");
+        assert_eq!(of("a/clip.mp4"), "video/mp4");
+        assert_eq!(of("app.webmanifest"), "application/manifest+json");
+        assert_eq!(of("font.otf"), "font/otf");
+        assert_eq!(of("LICENSE"), "application/octet-stream");
+    }
+
+    #[test]
+    fn single_ranges_are_understood() {
+        let of = |text: &str, len| {
+            let headers = HeaderMap::from_iter([(RANGE, HeaderValue::try_from(text).unwrap())]);
+            range(&headers, "\"tag\"", len)
+        };
+        assert_eq!(of("bytes=0-3", 10), Range::Part(0, 3));
+        assert_eq!(of("bytes=9-9", 10), Range::Part(9, 9));
+        assert_eq!(of("bytes=4-", 10), Range::Part(4, 9));
+        assert_eq!(of("bytes=4-99999999999999999999999", 10), Range::Part(4, 9));
+        assert_eq!(of("bytes=-3", 10), Range::Part(7, 9));
+        assert_eq!(of("bytes=-30", 10), Range::Part(0, 9));
+        for text in [
+            "bytes=10-",
+            "bytes=10-20",
+            "bytes=99999999999999999999999-",
+            "bytes=-0",
+        ] {
+            assert_eq!(of(text, 10), Range::Unsatisfiable, "{text}");
+        }
+        for text in ["bytes=0-", "bytes=-1"] {
+            assert_eq!(of(text, 0), Range::Unsatisfiable, "{text}");
+        }
+        for text in [
+            "bytes=3-1",
+            "bytes=0-1,4-5",
+            "bytes=-",
+            "bytes=a-b",
+            "bytes=+1-2",
+            "lines=0-1",
+            "",
+        ] {
+            assert_eq!(of(text, 10), Range::All, "{text}");
+        }
     }
 
     #[test]

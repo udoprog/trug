@@ -92,7 +92,8 @@ headers = { "Cross-Origin-Opener-Policy" = "same-origin", "Cross-Origin-Embedder
 ## Caching
 
 `trug serve` sends `Cache-Control: no-cache` on `index.html` and other files,
-so a reload after a rebuild always gets the new build, and marks the
+so a reload after a rebuild always gets the new build (files that did not change
+are not sent again), and marks the
 content-hashed files (`app-0a1b2c3d4e5f6a7b.css`) `immutable`, since their
 names change with their contents. A `Cache-Control` in `[serve] headers`
 replaces both.

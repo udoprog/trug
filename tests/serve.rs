@@ -163,6 +163,109 @@ fn caching_defaults_to_no_cache_and_immutable_for_hashed_files() {
     );
 }
 
+/// The value of a header in a response.
+fn header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    let (head, _) = response.split_once("\r\n\r\n").unwrap();
+    head.lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+fn get_with(addr: SocketAddr, path: &str, headers: &str) -> String {
+    raw(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"),
+    )
+}
+
+#[test]
+fn unchanged_files_are_not_sent_again() {
+    let dir = dist("etag");
+    let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    let site = Site::new(dir.clone(), &BTreeMap::new())
+        .unwrap()
+        .with_reload();
+    let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
+    let addr = listeners[0].local_addr().unwrap();
+    let serving = site.clone();
+    rt.spawn(async move { serving.serve(listeners).await });
+
+    let first = request(addr, "GET", "/app.js");
+    let tag = header(&first, "etag").unwrap();
+    for sent in [
+        tag.to_owned(),
+        format!("W/{tag}"),
+        format!("\"other\", {tag}"),
+        "*".to_owned(),
+    ] {
+        let res = get_with(addr, "/app.js", &format!("If-None-Match: {sent}\r\n"));
+        assert!(res.starts_with("HTTP/1.1 304"), "{sent}: {res}");
+        assert!(res.ends_with("\r\n\r\n"), "{res}");
+        assert_eq!(header(&res, "etag"), Some(tag), "{res}");
+        assert_eq!(header(&res, "cache-control"), Some("no-cache"), "{res}");
+    }
+    let sent = format!("If-None-Match: {tag}\r\n");
+    std::fs::write(dir.join("app.js"), "let b;").unwrap();
+    let res = get_with(addr, "/app.js", &sent);
+    assert!(
+        res.starts_with("HTTP/1.1 200") && res.ends_with("let b;"),
+        "{res}"
+    );
+
+    // A page has its build's id, so it is another after each build.
+    let page = request(addr, "GET", "/");
+    let sent = format!("If-None-Match: {}\r\n", header(&page, "etag").unwrap());
+    assert!(get_with(addr, "/", &sent).starts_with("HTTP/1.1 304"));
+    site.notify_reload();
+    assert!(get_with(addr, "/", &sent).starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn ranges_of_files_are_served() {
+    let dir = dist("range");
+    std::fs::write(dir.join("clip.mp4"), "0123456789").unwrap();
+    let (addr, _site) = start(&dir);
+    let whole = request(addr, "GET", "/clip.mp4");
+    assert_eq!(header(&whole, "accept-ranges"), Some("bytes"), "{whole}");
+    assert_eq!(header(&whole, "content-type"), Some("video/mp4"), "{whole}");
+    let tag = header(&whole, "etag").unwrap();
+
+    let res = get_with(addr, "/clip.mp4", "Range: bytes=2-5\r\n");
+    assert!(
+        res.starts_with("HTTP/1.1 206") && res.ends_with("\r\n\r\n2345"),
+        "{res}"
+    );
+    assert_eq!(header(&res, "content-range"), Some("bytes 2-5/10"), "{res}");
+    assert_eq!(header(&res, "content-length"), Some("4"), "{res}");
+    assert_eq!(header(&res, "content-type"), Some("video/mp4"), "{res}");
+    assert_eq!(header(&res, "etag"), Some(tag), "{res}");
+
+    let res = get_with(addr, "/clip.mp4", "Range: bytes=10-\r\n");
+    assert!(res.starts_with("HTTP/1.1 416"), "{res}");
+    assert_eq!(header(&res, "content-range"), Some("bytes */10"), "{res}");
+
+    // The rest of the file the client has a part of, or all of the one which replaced it.
+    let res = get_with(
+        addr,
+        "/clip.mp4",
+        &format!("Range: bytes=8-\r\nIf-Range: {tag}\r\n"),
+    );
+    assert!(
+        res.starts_with("HTTP/1.1 206") && res.ends_with("\r\n\r\n89"),
+        "{res}"
+    );
+    let res = get_with(
+        addr,
+        "/clip.mp4",
+        "Range: bytes=8-\r\nIf-Range: \"old\"\r\n",
+    );
+    assert!(
+        res.starts_with("HTTP/1.1 200") && res.ends_with("0123456789"),
+        "{res}"
+    );
+}
+
 #[test]
 fn serve_headers_override_caching() {
     let dir = dist("cache-override");

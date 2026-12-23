@@ -98,10 +98,22 @@ Each request is answered by the first of these that applies:
 
 `dist` is looked up on every request, so each swapped-in build is served from
 the next request on. `[serve] headers` are added to every response trug
-answers itself, but not to proxied ones. The content type comes from the file extension (`html`, `css`, `js`,
-`mjs`, `json`, `map`, `wasm`, `svg`, `png`, `jpg`, `jpeg`, `gif`, `webp`,
-`ico`, `woff`, `woff2`, `ttf`, `txt`, `xml`; anything else is
-`application/octet-stream`).
+answers itself, but not to proxied ones.
+
+The content type comes from the file extension, in upper or lower case; any
+other than these is `application/octet-stream`:
+
+- pages and code: `html`, `htm`, `css`, `js`, `mjs`, `json`, `map`, `wasm`,
+  `webmanifest`;
+- text and documents: `txt`, `md`, `csv`, `vtt`, `xml`, `pdf`, `zip`;
+- images: `svg`, `png`, `apng`, `jpg`, `jpeg`, `gif`, `webp`, `avif`, `bmp`,
+  `ico`;
+- fonts: `woff`, `woff2`, `ttf`, `otf`;
+- audio and video: `mp3`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `flac`, `wav`,
+  `weba`, `mp4`, `m4v`, `webm`, `ogv`, `mov`.
+
+A `Range` request for one range of a file gets that part (206), which browsers
+need to seek in audio and video. One for several ranges gets the whole file.
 
 ## Caching
 
@@ -117,6 +129,10 @@ trug sets `Cache-Control` on every response it answers itself:
 
 A `Cache-Control` in `[serve] headers` replaces both. Proxied responses keep
 the backend's headers.
+
+Every file has an `ETag` made from its contents, so a browser that has the
+file and revalidates it gets a 304 without the contents if they are the same,
+also after a rebuild.
 
 ## Watching and rebuilding
 
