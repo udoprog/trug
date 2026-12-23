@@ -150,9 +150,9 @@ pub fn set_key(key: &str) -> Result<(String, Option<&str>), String> {
     Ok((krate.replace('_', "-"), set))
 }
 
-/// The folder, relative to the crate's root, of the set `key` names, from
-/// the crate's `[package.metadata.trug]` `icons` and `icon-sets`. `krate` and
-/// `set` are what [`set_key`] gives for `key`.
+/// The folder, relative to the crate's root (`""` for the root itself), of the
+/// set `key` names, from the crate's `[package.metadata.trug]` `icons` and
+/// `icon-sets`. `krate` and `set` are what [`set_key`] gives for `key`.
 pub fn set_folder(
     key: &str,
     krate: &str,
@@ -183,7 +183,25 @@ pub fn set_folder(
             )
         })?,
     };
-    Ok(folder.trim_matches('/').to_owned())
+    Ok(folder_path(folder))
+}
+
+/// A folder as trug's context takes it: without `.` or empty segments, so `""` for `.`.
+fn folder_path(folder: &str) -> String {
+    let parts: Vec<&str> = folder
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    parts.join("/")
+}
+
+/// The path of `name` in `folder`, which may be `""`.
+fn in_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
 }
 
 /// `stem` in UpperCamelCase, split at `-` and `_`: `x-mark` is `XMark`.
@@ -261,7 +279,7 @@ pub fn unmatched<'a>(patterns: &'a [String], stems: &[&str]) -> Vec<&'a str> {
 
 /// The files and the style section for `svgs`.
 pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
-    let out = options.out.trim_matches('/');
+    let out = folder_path(options.out);
     let mut variants: BTreeMap<String, (Svg, String)> = BTreeMap::new();
     for svg in svgs {
         let name = variant_name(&svg.stem).map_err(|e| format!("{}: {e}", svg.path))?;
@@ -277,12 +295,7 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
                 }
             ));
         }
-        let file = hashed_name(&svg.stem, &svg.bytes);
-        let file = if out.is_empty() || out == "." {
-            file
-        } else {
-            format!("{out}/{file}")
-        };
+        let file = in_folder(&out, &hashed_name(&svg.stem, &svg.bytes));
         variants.insert(name, (svg, file));
     }
 

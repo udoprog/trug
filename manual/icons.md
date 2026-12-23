@@ -232,7 +232,7 @@ sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `dir` | `"icons"` | The folder the SVGs are read from, relative to `Trug.toml`. Only `.svg` files directly in it are read; grant them with `read = ["<dir>/*.svg"]`. |
+| `dir` | `"icons"` | The folder the SVGs are read from, relative to `Trug.toml`. Only `.svg` files directly in it are read; grant them with `read = ["<dir>/*.svg"]`, or `["*.svg"]` for `"."`. |
 | `out` | `"icons"` | The folder in `dist` the files are written to, below the `[[module]]` entry's `dir`. `"."` writes them beside it. |
 | `dynamic` | none | Patterns of the stems `Icon::from_name` returns. Without `dynamic` there is no `from_name`. |
 | `sets` | none | For each set taken from a crate, keyed `"<crate>"` for its `icons` set or `"<crate>:<set>"` for a [named set](#named-sets), the patterns of the stems to take from it. Each needs a `read = ["pkg:<crate>/<folder>/*.svg"]` grant. |

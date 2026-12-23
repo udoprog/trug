@@ -146,6 +146,10 @@ fn urls_carry_the_entry_dir_and_out() {
         )
     );
     assert_eq!(at(".", "."), (hashed.clone(), hashed.clone()));
+    assert_eq!(
+        at(".", "./a/./b"),
+        (format!("a/b/{hashed}"), format!("a/b/{hashed}"))
+    );
 }
 
 #[test]
@@ -325,6 +329,12 @@ fn set_folders_come_from_icons_and_icon_sets() {
         .unwrap(),
         "brands/github"
     );
+    for (folder, expected) in [(".", ""), ("./", ""), ("./icons", "icons")] {
+        assert_eq!(
+            set_folder("sockel", "sockel", None, Some(folder), &sets).unwrap(),
+            expected
+        );
+    }
     // A crate may ship only named sets.
     assert_eq!(
         set_folder("sockel:gitlab", "sockel", Some("gitlab"), None, &sets).unwrap(),
@@ -379,7 +389,7 @@ fn a_clash_with_a_named_set_names_both_files() {
     );
 }
 
-/// A project whose `icons` folder holds `x.svg`, listed only when granted.
+/// A project whose every folder holds `x.svg`, listed only when granted.
 struct Project {
     granted: bool,
 }
@@ -402,6 +412,26 @@ impl Files for Project {
     fn warn(&mut self, message: &str) {
         panic!("{message}");
     }
+}
+
+#[test]
+fn folders_may_be_written_with_dots() {
+    let mut project = Project { granted: true };
+    for (dir, path) in [
+        (".", "x.svg"),
+        ("./", "x.svg"),
+        ("./icons", "icons/x.svg"),
+        ("/art/./new/", "art/new/x.svg"),
+    ] {
+        assert_eq!(
+            own_folder(&mut project, Some(dir), false),
+            Ok(vec![svg(None, path, "<svg/>")]),
+            "{dir}"
+        );
+    }
+    let mut project = Project { granted: false };
+    let error = own_folder(&mut project, Some("."), false).unwrap_err();
+    assert!(error.contains("read = [\"*.svg\"]"), "{error}");
 }
 
 #[test]

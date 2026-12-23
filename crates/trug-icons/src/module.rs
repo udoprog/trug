@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use musli::Decode;
 use trug_module::{Context, Entry, Error, Input, Kind};
 
-use crate::{Options, Svg, matches, plan, set_folder, set_key, unmatched};
+use crate::{Options, Svg, folder_path, in_folder, matches, plan, set_folder, set_key, unmatched};
 
 #[derive(Decode)]
 struct Config {
@@ -64,8 +64,8 @@ pub(crate) fn own_folder(
     // grant the default folder. trug refuses an ungranted folder whether or not
     // it exists.
     let skip_denied = has_sets && dir.is_none();
-    let dir = dir.unwrap_or("icons").trim_matches('/');
-    match folder_svgs(files, None, dir, None, skip_denied)? {
+    let dir = folder_path(dir.unwrap_or("icons"));
+    match folder_svgs(files, None, &dir, None, skip_denied)? {
         Some(svgs) => Ok(svgs),
         None if has_sets => Ok(Vec::new()),
         None => Err(format!("cannot list {dir:?}: it does not exist")),
@@ -122,14 +122,15 @@ fn set(
         metadata.icons.as_deref(),
         &metadata.icon_sets,
     )?;
-    let dir = format!("pkg:{key}/{folder}");
+    let dir = in_folder(&format!("pkg:{key}"), &folder);
+    let dir = dir.trim_end_matches('/');
     let names = match named {
         None => "[package.metadata.trug] icons".to_owned(),
         Some(named) => format!("[package.metadata.trug.icon-sets] {named}"),
     };
     // The crate is in the graph, so a missing folder is the crate's mistake, not a
     // feature turned off: an empty set would hide it.
-    folder_svgs(ctx, Some(name), &dir, Some(filter), false)?.ok_or_else(|| {
+    folder_svgs(ctx, Some(name), dir, Some(filter), false)?.ok_or_else(|| {
         format!(
             "set {name}: cannot list {dir:?}: the crate's {names} names a folder that does \
              not exist"
@@ -153,8 +154,8 @@ fn folder_svgs(
         Err(Error::Denied(_)) if skip_denied => return Ok(None),
         Err(Error::Denied(_)) => {
             return Err(format!(
-                "{prefix}cannot list {dir:?}: grant it with read = [\"{dir}/*.svg\"] in the \
-                 [[module]]"
+                "{prefix}cannot list {dir:?}: grant it with read = [{:?}] in the [[module]]",
+                in_folder(dir, "*.svg")
             ));
         }
         Err(Error::NotFound(_)) => return Ok(None),
@@ -186,7 +187,7 @@ fn folder_svgs(
         {
             continue;
         }
-        let path = format!("{dir}/{}", entry.name);
+        let path = in_folder(dir, &entry.name);
         let bytes = ctx.read(&path).map_err(|e| format!("{path}: {e}"))?;
         svgs.push(Svg {
             set: set.map(str::to_owned),
