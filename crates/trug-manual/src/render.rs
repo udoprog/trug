@@ -319,14 +319,17 @@ fn parse(source: &str) -> Parsed<'_> {
                     }
 
                     let base = slug(&text);
-                    let count = seen.entry(base.clone()).or_default();
+                    let mut id = base.clone();
 
-                    ids.push(match *count {
-                        0 => base,
-                        n => format!("{base}-{n}"),
-                    });
+                    // A numbered anchor can be another heading's own, as `save-1` is.
+                    while seen.contains_key(&id) {
+                        let count = seen.entry(base.clone()).or_default();
+                        *count = count.saturating_add(1);
+                        id = format!("{base}-{count}");
+                    }
 
-                    *count = count.saturating_add(1);
+                    seen.insert(id.clone(), 0);
+                    ids.push(id);
                 }
             }
             _ => {}

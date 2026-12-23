@@ -314,6 +314,20 @@ fn headings_get_anchors_and_title() {
 }
 
 #[test]
+fn headings_never_share_an_anchor() {
+    let body = "# M\n\n## Save\n\n## Save\n\n## Save-1\n\n## Save\n\n[x](#save-1-1)\n";
+    let manual = render(&[("README.md", body)], None).unwrap();
+    let html = &page(&manual, "").html;
+    let ids: Vec<_> = html
+        .split("<h2 id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"'))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, ["save", "save-1", "save-1-1", "save-2"]);
+}
+
+#[test]
 fn untitled_pages_take_a_link_label() {
     let manual = render(
         &[
