@@ -382,18 +382,10 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
         } => {
             let (config, root) = load_config(config, dist, warn(scope))?;
             let dist = config.paths(&root).dist;
-            if let Ok(canonical) = dist.canonicalize() {
-                let cwd = std::env::current_dir()?.canonicalize()?;
-                if root.canonicalize()?.starts_with(&canonical) || cwd.starts_with(&canonical) {
-                    return Err(format!(
-                        "refusing to remove {}: it contains the project",
-                        dist.display()
-                    )
-                    .into());
-                }
-            }
+            trug::build::check_dist(&config, &root)?;
             let mut removed = Vec::new();
-            for path in trug::dist::clean(&dist)? {
+            let cleaned = trug::dist::clean(&dist);
+            for path in cleaned.map_err(|e| format!("{}: {e}", dist.display()))? {
                 removed.push(shown_path(&root, &path));
             }
             let query = Query {
@@ -1199,7 +1191,12 @@ fn start_watch(
     let request = pipeline.request().clone();
     let root = request.root.clone();
     let paths = request.config.paths(&root);
-    let mut ignored = vec![paths.dist.clone(), root.join("target"), root.join(".git")];
+    let mut ignored = vec![
+        paths.dist.clone(),
+        trug::dist::real(&paths.dist),
+        root.join("target"),
+        root.join(".git"),
+    ];
     // The first build's metadata, or our own when it failed or had no Rust app.
     let target = match metadata {
         Some(metadata) => Some(metadata.target_directory.clone()),

@@ -37,6 +37,27 @@ step, so there is never a moment without a complete `dist`; elsewhere, the old
 staging directory and leaves `dist` untouched. Leftovers from a killed build
 are removed by the next build and by `trug clean`.
 
+### Which directories can be dist
+
+Replacing `dist` deletes everything that was in it, so before any step runs,
+the build fails, and deletes nothing, when `dist`:
+
+- is or contains the project root, the current directory, the page, the source
+  of one of its directives, the app's `Cargo.toml`, `src` or `build.rs`, the
+  crate of a [path module](modules.md) or a `[style] sources` path;
+- is a directory that is not empty and has no `.trug/manifest.json`, so trug did
+  not build it: another tool's output, a trug's too old to write
+  [the manifest](#the-manifest), or something else altogether. Delete it if
+  nothing in it matters, or run `trug clean`, which deletes it whole;
+- is a file.
+
+The first rule holds for `trug clean` as well.
+
+`dist` may be a symbolic link to a directory, such as a web root. The link stays
+as it is, and the directory it points at is what is replaced, with staging
+beside that directory. `trug clean` empties it, but only when trug built what is
+in it.
+
 ## What dist holds
 
 | File | Name | From |

@@ -33,7 +33,8 @@ previous `dist` stays untouched, so a web server pointing at `dist` never
 serves a partial build.
 
 `dist` is beside `index.html` unless `[build] dist` in `Trug.toml` or `-d` on
-the command line names another directory.
+the command line names another directory. Whatever else is in that directory is
+deleted, so trug refuses one that holds your project, or files it did not build.
 
 ## Serving under a path
 

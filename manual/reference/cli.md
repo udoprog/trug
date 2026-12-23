@@ -147,8 +147,11 @@ count and the classes used once. Findings go to stderr.
 
 Removes `dist` (found as `trug build` finds it), the staging directories
 builds leave beside it, and the modules' workspace (`<target>/trug/modules`).
-A missing `dist` is not an error. It refuses to remove a `dist` that contains
-the project or the current directory. Nothing else is removed unless asked.
+A missing `dist` is not an error. A `dist` trug did not build is removed too,
+but not one that is or contains
+[something the build needs](dist.md#which-directories-can-be-dist). When `dist`
+is a symbolic link, the link stays and the directory it points at is emptied,
+if trug built what is in it. Nothing else is removed unless asked.
 
 | Flag | Default | Does |
 | --- | --- | --- |

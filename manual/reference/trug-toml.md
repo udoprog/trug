@@ -84,7 +84,7 @@ existed does not know it either, and reports `trug` as an unknown field.
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
 | `target` | path | `"index.html"` | The page to build. Its directives' `href`s are relative to it. |
-| `dist` | path | `dist` beside `target` | The output directory. `-d` on the command line overrides it. |
+| `dist` | path | `dist` beside `target` | The output directory. `-d` on the command line overrides it. Every build replaces it whole, so it must be [a directory trug may delete](dist.md#which-directories-can-be-dist). |
 | `wasm_opt` | bool | `true` | Run `wasm-opt -Oz` on `--release` builds. `false` stages the wasm as wasm-bindgen wrote it. Dev builds never run wasm-opt. |
 | `not_found` | path | none | A path inside `dist`, such as `"404.html"`, that gets a copy of the built `index.html`. See below. |
 

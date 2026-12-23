@@ -42,6 +42,9 @@ The directives trug supports are `rust`, `scss`, `css`, `copy-dir`,
 - **Failed builds do not touch `dist`.** trug builds into a staging directory
   and swaps it into place only when every step succeeds. While serving,
   `trug serve` reloads open pages only after a successful swap.
+- **A `dist` trunk left has to go first.** trug
+  [replaces only what it built](reference/dist.md#which-directories-can-be-dist),
+  so delete the old `dist`, or run `trug clean`, before the first build.
 - **Sass needs no dart-sass.** trug compiles it in-process, and resolves
   `pkg:<crate>` URLs to the Sass your dependencies ship. See
   [Sass from crates](sass-from-crates.md).

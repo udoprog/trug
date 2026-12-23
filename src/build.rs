@@ -505,8 +505,17 @@ impl Pipeline {
         let public_url = public_url_of(request, base.as_ref());
         timer.report.public_url = public_url.clone();
         let plan = Plan::new(&directives, &paths)?;
+        crate::dist::check(
+            &paths.dist,
+            &dist_keep(&request.config, &paths, &directives),
+        )
+        .map_err(|e| Error::Io(paths.dist.clone(), e))?;
         let mut walk = Walk {
-            skip: vec![paths.dist.clone(), request.root.join("target")],
+            skip: vec![
+                paths.dist.clone(),
+                crate::dist::real(&paths.dist),
+                request.root.join("target"),
+            ],
             staging_prefix: crate::dist::sibling_prefix(&paths.dist),
         };
 
@@ -1071,6 +1080,64 @@ impl Pipeline {
     }
 }
 
+/// Fails when the `dist` of `config` is or contains something its build needs, which building
+/// into it or cleaning it would delete. A page that can't be read is left to the build.
+pub fn check_dist(config: &Config, root: &Path) -> Result<(), Error> {
+    let paths = config.paths(root);
+    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
+    let keep = dist_keep(config, &paths, &html::directives(&html));
+    crate::dist::check(&paths.dist, &keep).map_err(|e| Error::Io(paths.dist, e))
+}
+
+/// What a build of `config` needs, and what to call each in an error.
+fn dist_keep(
+    config: &Config,
+    paths: &Paths,
+    directives: &[Directive],
+) -> Vec<(&'static str, PathBuf)> {
+    let dir = paths.target.parent().unwrap_or(&paths.root);
+    let mut keep = vec![("the project root", paths.root.clone())];
+    if let Ok(current) = std::env::current_dir() {
+        keep.push(("the current directory", current));
+    }
+    keep.push(("the page", paths.target.clone()));
+    let mut manifest = dir.join("Cargo.toml");
+    for directive in directives {
+        let Some(href) = directive.attr("href") else {
+            continue;
+        };
+        if directive.attr("rel") == Some("rust") {
+            manifest = manifest_at(dir.join(href));
+        } else {
+            keep.push(("a directive's source", dir.join(href)));
+        }
+    }
+    if manifest.is_file() {
+        for (what, name) in [
+            ("the app's sources", "src"),
+            ("the app's build script", "build.rs"),
+        ] {
+            keep.push((what, manifest.with_file_name(name)));
+        }
+        keep.push(("the app's manifest", manifest));
+    }
+    for path in config.modules.iter().filter_map(|m| m.path.as_ref()) {
+        keep.push(("a module's crate", paths.root.join(path)));
+    }
+    for path in &config.style.sources {
+        keep.push(("a `[style] sources` path", paths.root.join(path)));
+    }
+    keep
+}
+
+/// The `Cargo.toml` a rust link names, itself or by its directory.
+fn manifest_at(mut path: PathBuf) -> PathBuf {
+    if path.is_dir() {
+        path.push("Cargo.toml");
+    }
+    path
+}
+
 /// Runs `cargo metadata`; it read every path package's manifest, the lock file and the cargo
 /// configuration and toolchain files above the manifest.
 fn run_metadata(query: &Query, seen: &mut Seen) -> Result<Arc<Metadata>, crate::packages::Error> {
@@ -1497,10 +1564,7 @@ impl Plan {
         let href = rust
             .and_then(|at| directives.get(at)?.attr("href"))
             .unwrap_or("Cargo.toml");
-        let mut manifest = dir.join(href);
-        if manifest.is_dir() {
-            manifest.push("Cargo.toml");
-        }
+        let manifest = manifest_at(dir.join(href));
         let rust_app = rust.is_some() || manifest.is_file();
         if !rust_app && !cargo_styles.is_empty() {
             return Err(Error::Html(format!(
