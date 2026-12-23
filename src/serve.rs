@@ -83,7 +83,10 @@ impl fmt::Display for Error {
                 "invalid `allowed_hosts` entry `{host}`: expected a host name without scheme or \
                  port, such as `example.com` or `*.example.com`"
             ),
-            Error::Address(address) => write!(f, "invalid address `{address}`"),
+            Error::Address(address) => write!(
+                f,
+                "invalid address `{address}`: expected an IP address or `localhost`"
+            ),
             Error::Proxy(error) => error.fmt(f),
             Error::Bind(addr, error) => write!(f, "cannot bind {addr}: {error}"),
             Error::Io(error) => error.fmt(f),
@@ -253,12 +256,16 @@ impl Site {
     }
 }
 
+/// Listens on each of `addresses`, IP addresses or `localhost`, which is `127.0.0.1`.
 pub async fn bind(addresses: &[String], port: u16) -> Result<Vec<TcpListener>, Error> {
     let mut listeners = Vec::new();
     for address in addresses {
-        let ip: IpAddr = address
-            .parse()
-            .map_err(|_| Error::Address(address.clone()))?;
+        let ip: IpAddr = match address.as_str() {
+            "localhost" => Ipv4Addr::LOCALHOST.into(),
+            address => address
+                .parse()
+                .map_err(|_| Error::Address(address.to_owned()))?,
+        };
         let addr = SocketAddr::new(ip, port);
         listeners.push(
             TcpListener::bind(addr)

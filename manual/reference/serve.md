@@ -8,6 +8,10 @@ error overlay, over the previous `dist` if there is one. It listens on every
 address of `[serve] addresses` (or `--address`) at `[serve] port` (or
 `--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
 
+It listens before that first build starts, so a port in use, an invalid address
+or a bad `[serve]` or `[[proxy]]` entry is reported at once. A page opened
+during the build loads once it is done.
+
 ## What it shows
 
 Each build is a line once it is done: how it went, its profile, the steps it
@@ -41,8 +45,12 @@ ends it with a line counting the builds, and exit code 0.
 
 `trug serve --open` opens the page in the default browser once the server is
 listening, also when the first build failed and the page shows its error. It
-opens once, not on rebuilds. The URL is the first address with the page's
-public URL path; `0.0.0.0` and `::` are opened as `127.0.0.1` and `::1`.
+opens once, not on rebuilds. The URL is the first of those trug shows.
+
+Those are each address with the page's public URL path, or with `/` when the
+public URL is on another host, since the page is served here all the same.
+`0.0.0.0` and `::`, which listen on every address, are shown as `127.0.0.1` and
+`::1`.
 
 On Linux and the BSDs, the `BROWSER` environment variable picks another browser. If
 none can be opened, trug prints a warning and keeps serving.

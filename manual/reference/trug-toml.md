@@ -162,7 +162,7 @@ outputs = ["style/_generated.scss"]
 
 | Key | Type | Default | Does |
 | --- | --- | --- | --- |
-| `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on. `--address` replaces the list. |
+| `addresses` | array of strings | `["127.0.0.1"]` | IP addresses to listen on, or `localhost` for `127.0.0.1`. `--address` replaces the list. |
 | `port` | integer | `8080` | The port. `--port` overrides it. |
 | `headers` | table of strings | `{}` | Headers added to every response trug serves itself (files, the single-page app fallback, 404s); not applied to proxied responses. A `Cache-Control` here replaces trug's own ([caching](serve.md#caching)). An invalid name or value is an error at startup. |
 | `allowed_hosts` | array of strings | `[]` | Host names trug answers to, beside `localhost`, names below it and IP addresses: `dev.example.com`, or `*.example.com` for every name below one, without scheme or port. See [Hosts](serve.md#hosts). |

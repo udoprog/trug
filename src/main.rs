@@ -880,11 +880,32 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
         color: options.color,
         reporter: out.reporter(),
     };
+    // What is wrong with the setup is said before the first build, which can take minutes.
+    // Connections made during it wait for the server.
+    let addresses = if addresses.is_empty() {
+        serve.addresses.unwrap_or_else(|| vec!["127.0.0.1".into()])
+    } else {
+        addresses
+    };
+    let port = port.or(serve.port).unwrap_or(8080);
+    let mut site = trug::serve::Site::new(dist.clone(), &serve.headers)?
+        .with_allowed_hosts(&serve.allowed_hosts)?
+        .with_proxies(&proxies)?
+        .with_reporter(out.reporter());
+    if !no_watch {
+        site = site.with_reload();
+    }
+    let mut proxied = Vec::new();
+    for proxy in &proxies {
+        proxied.extend(trug::proxy::Proxy::new(proxy)?.routes());
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    let listeners = runtime.block_on(trug::serve::bind(&addresses, port))?;
     let building = out.build(None);
     // Rebuilds read Trug.toml again, but keep writing the dist being served.
     let mut pipeline =
         trug::build::Pipeline::new(request).with_config_file(trug::build::ConfigFile {
-            dist: Some(dist.clone()),
+            dist: Some(dist),
             ..file
         });
     // With watching, a failed first build is shown like any failed rebuild, and the
@@ -909,26 +930,9 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
             return Err(error.into());
         }
     };
-    let addresses = if addresses.is_empty() {
-        serve.addresses.unwrap_or_else(|| vec!["127.0.0.1".into()])
-    } else {
-        addresses
-    };
-    let port = port.or(serve.port).unwrap_or(8080);
-    let mut site = trug::serve::Site::new(dist, &serve.headers)?
-        .with_allowed_hosts(&serve.allowed_hosts)?
-        .with_proxies(&proxies)?
-        .with_public_url(&public_url)
-        .with_reporter(out.reporter());
-    if !no_watch {
-        site = site.with_reload();
-    }
+    let site = site.with_public_url(&public_url);
     if let Some(detail) = &failed {
         site.notify_error(detail);
-    }
-    let mut proxied = Vec::new();
-    for proxy in &proxies {
-        proxied.extend(trug::proxy::Proxy::new(proxy)?.routes());
     }
     let root = pipeline.request().root.clone();
     let watcher = if no_watch {
@@ -956,18 +960,17 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     });
     // The app's own paths first, then those outside it.
     watching.sort_by_key(|p| std::path::Path::new(p).is_absolute());
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let listeners = trug::serve::bind(&addresses, port).await?;
+    runtime.block_on(async {
         let urls = listeners
             .iter()
-            .map(|l| Ok(format!("http://{}{public_url}", l.local_addr()?)))
+            .map(|l| Ok(browser_url(l.local_addr()?, &public_url)))
             .collect::<std::io::Result<Vec<_>>>()?;
         out.serving(&urls, &proxied, &watching);
         if !no_watch {
             out.waiting();
         }
-        if open && let Some(listener) = listeners.first() {
-            open_browser(browser_url(listener.local_addr()?, &public_url), out);
+        if open && let Some(url) = urls.first() {
+            open_browser(url.clone(), out);
         }
         tokio::select! {
             result = site.serve(listeners) => result?,

@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1138,4 +1140,99 @@ fn a_failed_first_build_serves_pages_that_show_the_error() {
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("<p>index</p>"), "{page}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page `trug serve` can build without cargo, with `config` as its Trug.toml, and the command
+/// to serve it.
+fn page(name: &str, config: &str) -> (std::path::PathBuf, std::process::Command) {
+    let dir = std::env::temp_dir().join(format!("trug-serve-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<html><head></head><body>hi</body></html>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("Trug.toml"), config).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_trug"));
+    command
+        .current_dir(&dir)
+        .env("TRUG_CACHE_DIR", dir.join("cache"))
+        .args(["serve", "--offline"]);
+    (dir, command)
+}
+
+#[test]
+fn setup_errors_come_before_the_first_build() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    for (name, config, args, message) in [
+        (
+            "port",
+            "",
+            ["--port", port.as_str()],
+            "cannot bind 127.0.0.1",
+        ),
+        (
+            "address",
+            "",
+            ["--address", "my-laptop"],
+            "invalid address `my-laptop`: expected an IP address or `localhost`",
+        ),
+        (
+            "header",
+            "[serve]\nheaders = { \"a b\" = \"c\" }",
+            ["--port", "0"],
+            "invalid header `a b`",
+        ),
+        (
+            "host",
+            "[serve]\nallowed_hosts = [\"https://dev.test\"]",
+            ["--port", "0"],
+            "invalid `allowed_hosts` entry `https://dev.test`",
+        ),
+        (
+            "proxy",
+            "[[proxy]]\nbackend = \"http://127.0.0.1:1\"",
+            ["--port", "0"],
+            "needs a path",
+        ),
+    ] {
+        let (dir, mut command) = page(name, config);
+        let output = command
+            .args(args)
+            .args(["--message-format", "json"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{name}: {stdout}");
+        assert!(stdout.contains(message), "{name}: {stdout}");
+        assert!(!stdout.contains("step_started"), "{name}: {stdout}");
+        assert!(!dir.join("dist").exists(), "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn the_url_shown_is_the_one_served_here() {
+    for (name, public_url, path) in [
+        ("relative", "/app/", "/app/"),
+        ("absolute", "https://example.com/app/", "/"),
+    ] {
+        let (dir, mut command) = page(name, "");
+        command.args(["--port", "0", "--address", "localhost"]);
+        command.args(["--public-url", public_url]);
+        let mut serve = common::Serve::spawn(command);
+        let url = common::url(&serve.wait_for("trug serve ·"));
+        let addr = url
+            .strip_prefix("http://")
+            .and_then(|url| url.strip_suffix(path))
+            .unwrap_or_else(|| panic!("{url}"));
+        let addr: SocketAddr = addr.parse().unwrap_or_else(|_| panic!("{url}"));
+        assert!(addr.ip().is_loopback(), "{url}");
+        let res = request(addr, "GET", path);
+        assert!(res.starts_with("HTTP/1.1 200"), "{url}: {res}");
+        drop(serve);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

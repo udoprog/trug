@@ -97,7 +97,7 @@ the error overlay on open pages, and waits for a fix. See
 | --- | --- | --- |
 | `--no-watch` | off | Serve the first build only: no watching, no reload script, no `/_trug/reload`. |
 | `--ignore GLOB` | none | Repeatable. Paths whose changes are ignored, relative to `Trug.toml`; adds to `[watch] ignore` for this run. |
-| `--address ADDR` | `[serve] addresses`, else `127.0.0.1` | Repeatable. An IP address to listen on (not a host name). |
+| `--address ADDR` | `[serve] addresses`, else `127.0.0.1` | Repeatable. An IP address to listen on, or `localhost` for `127.0.0.1` (no other host name). |
 | `--port N` | `[serve] port`, else `8080` | The port to listen on. |
 | `--open` | off | Open the page in the default browser once the server is listening. See [Opening a browser](serve.md#opening-a-browser). |
 
