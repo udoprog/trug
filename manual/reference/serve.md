@@ -6,7 +6,9 @@ fails, `trug serve` still starts (unless `--no-watch`, where it exits with the
 error). It prints the error and waits for a change to rebuild; pages get the
 error overlay, over the previous `dist` if there is one. It listens on every
 address of `[serve] addresses` (or `--address`) at `[serve] port` (or
-`--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C.
+`--port`), `127.0.0.1:8080` by default, and stops on Ctrl-C or, except on
+Windows, SIGTERM. A build which runs then is ended with the hooks and cargo it
+started, which get three seconds before they are killed.
 
 It listens before that first build starts, so a port in use, an invalid address
 or a bad `[serve]` or `[[proxy]]` entry is reported at once. So is

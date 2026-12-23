@@ -24,6 +24,7 @@ use crate::packages::{Packages, Query};
 use crate::report::{Event, Reporter, SourceLocation, command_line};
 use crate::stage::{Blob, Outputs, Value, in_staging, stage};
 use crate::stamp::{Before, Hash, Key, Seen, Slot, Walk};
+use crate::stop::Stop;
 
 pub use crate::stage::StepId;
 
@@ -49,6 +50,8 @@ pub enum Error {
     Classes(String),
     Modules(crate::modules::Error),
     Config(crate::config::Error),
+    /// [`crate::Query::stop`] ended it.
+    Stopped,
     /// The build failed with `error` after reading `inputs`.
     Failed {
         error: Box<Error>,
@@ -70,6 +73,7 @@ impl fmt::Display for Error {
             | Error::Classes(m) => m.fmt(f),
             Error::Modules(error) => error.fmt(f),
             Error::Config(error) => error.fmt(f),
+            Error::Stopped => f.write_str("the build was stopped"),
             Error::Failed { error, .. } => error.fmt(f),
         }
     }
@@ -263,6 +267,7 @@ pub enum WasmOpt {
 struct Timer<'a> {
     report: &'a mut Report,
     reporter: &'a Reporter,
+    stop: &'a Stop,
 }
 
 impl Timer<'_> {
@@ -272,6 +277,9 @@ impl Timer<'_> {
         child_output: bool,
         f: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
+        if self.stop.is_stopped() {
+            return Err(Error::Stopped);
+        }
         self.reporter
             .emit(&Event::StepStarted { step, child_output });
         let start = Instant::now();
@@ -427,10 +435,18 @@ impl Pipeline {
                 report.inputs = self.inputs();
                 Ok(report)
             }
-            Err(error) => Err(Error::Failed {
-                error: Box::new(error),
-                inputs: self.inputs(),
-            }),
+            Err(error) => {
+                // What it ran failed for having been ended.
+                let error = if self.request.query.stop.is_stopped() {
+                    Error::Stopped
+                } else {
+                    error
+                };
+                Err(Error::Failed {
+                    error: Box::new(error),
+                    inputs: self.inputs(),
+                })
+            }
         }
     }
 
@@ -527,9 +543,11 @@ impl Pipeline {
             ..Report::default()
         };
         let reporter = &request.reporter;
+        let stop = &request.query.stop;
         let mut timer = Timer {
             report: &mut report,
             reporter,
+            stop,
         };
         records.plan = Inputs::new();
         if let Some(file) = config_file {
@@ -646,7 +664,7 @@ impl Pipeline {
                                     Some(files) => seen.inputs.files.extend(files.iter().cloned()),
                                     None => seen.unknown = true,
                                 }
-                                let run = run_hook(hook, &paths, staging.path(), reporter);
+                                let run = run_hook(hook, &paths, staging.path(), reporter, stop);
                                 in_staging(staging.path(), run)
                             },
                             |_| [0; 32],
@@ -1009,7 +1027,7 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let built = run_bindgen(metadata, &wasm.0.wasm, reporter)?;
+                                let built = run_bindgen(metadata, &wasm.0.wasm, reporter, stop)?;
                                 seen.guards.push(built.dir.join(&built.wasm));
                                 seen.guards
                                     .push(built.dir.join(format!("{}.js", built.name)));
@@ -1041,7 +1059,11 @@ impl Pipeline {
                             let before =
                                 std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
                             let ran = timer.step("wasm-opt", false, || {
-                                built.optimize(|| crate::tools::wasm_opt(reporter), reporter)
+                                built.optimize(
+                                    || crate::tools::wasm_opt(reporter, stop),
+                                    reporter,
+                                    stop,
+                                )
                             })?;
                             let unoptimized = matches!(ran, WasmOpt::Ran | WasmOpt::Cached)
                                 .then(|| before.ok())
@@ -2155,6 +2177,7 @@ fn run_hook(
     paths: &Paths,
     staging: &Path,
     reporter: &Reporter,
+    stop: &Stop,
 ) -> Result<HookRun, Error> {
     let before = staged(staging)?;
     match hook.stage {
@@ -2164,11 +2187,12 @@ fn run_hook(
     command.args(&hook.command_arguments);
     let line = command_line(&command);
     reporter.emit(&Event::Command(&line));
-    let status = command
+    command
         .current_dir(&paths.root)
         .env("TRUG_STAGING_DIR", staging)
-        .stdin(Stdio::null())
-        .status()
+        .stdin(Stdio::null());
+    let status = stop
+        .status(&mut command)
         .map_err(|e| Error::Hook(format!("hook `{line}`: {e}")))?;
     if !status.success() {
         return Err(Error::Hook(format!("hook `{line}` failed: {status}")));
@@ -2302,15 +2326,15 @@ fn cargo_build(
     }
     let line = command_line(&command);
     request.reporter.emit(&Event::Command(&line));
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = query
+        .stop
+        .spawn(&mut command)
         .map_err(|e| cargo_error(format!("`{line}`: {e}")))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
         return Err(cargo_error(format!("`{line}`: no output pipes")));
     };
     let stdout = io::BufReader::new(stdout);
@@ -2809,6 +2833,7 @@ impl Bindgen {
         &mut self,
         find: impl FnOnce() -> Option<PathBuf>,
         reporter: &Reporter,
+        stop: &Stop,
     ) -> Result<WasmOpt, Error> {
         let optimized = format!("{}_bg.opt.wasm", self.name);
         let out = self.dir.join(&optimized);
@@ -2828,9 +2853,8 @@ impl Bindgen {
                 .arg(&tmp);
             let line = command_line(&command);
             reporter.emit(&Event::Command(&line));
-            let status = command
-                .stdin(Stdio::null())
-                .status()
+            let status = stop
+                .status(command.stdin(Stdio::null()))
                 .map_err(|e| Error::Bindgen(format!("`{line}`: {e}")))?;
             if !status.success() {
                 let _ = std::fs::remove_file(&tmp);
@@ -2864,7 +2888,12 @@ impl Bindgen {
     }
 }
 
-fn run_bindgen(metadata: &Metadata, wasm: &Path, reporter: &Reporter) -> Result<Bindgen, Error> {
+fn run_bindgen(
+    metadata: &Metadata,
+    wasm: &Path,
+    reporter: &Reporter,
+    stop: &Stop,
+) -> Result<Bindgen, Error> {
     let version = metadata
         .packages
         .iter()
@@ -2888,7 +2917,7 @@ fn run_bindgen(metadata: &Metadata, wasm: &Path, reporter: &Reporter) -> Result<
     if dir.join(format!("{name}.js")).exists() && dir.join(format!("{name}_bg.wasm")).exists() {
         return Ok(Bindgen::new(dir, name));
     }
-    let binary = crate::tools::wasm_bindgen(&version, reporter).map_err(Error::Bindgen)?;
+    let binary = crate::tools::wasm_bindgen(&version, reporter, stop).map_err(Error::Bindgen)?;
     let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| Error::Io(tmp.clone(), e))?;
@@ -2906,9 +2935,8 @@ fn run_bindgen(metadata: &Metadata, wasm: &Path, reporter: &Reporter) -> Result<
         .arg(wasm);
     let line = command_line(&command);
     reporter.emit(&Event::Command(&line));
-    let status = command
-        .stdin(Stdio::null())
-        .status()
+    let status = stop
+        .status(command.stdin(Stdio::null()))
         .map_err(|e| Error::Bindgen(format!("`{line}`: {e}")))?;
     if !status.success() {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3247,7 +3275,9 @@ mod tests {
         let mut bindgen = Bindgen::new(tmp.clone(), "app".into());
         let silent = Reporter::default();
         assert_eq!(
-            bindgen.optimize(|| None, &silent).unwrap(),
+            bindgen
+                .optimize(|| None, &silent, &Stop::default())
+                .unwrap(),
             WasmOpt::Missing
         );
         assert_eq!(bindgen.wasm, "app_bg.wasm");
@@ -3262,7 +3292,9 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                bindgen.optimize(|| Some(tool), &silent).unwrap(),
+                bindgen
+                    .optimize(|| Some(tool), &silent, &Stop::default())
+                    .unwrap(),
                 WasmOpt::Ran
             );
             assert_eq!(bindgen.wasm, "app_bg.opt.wasm");

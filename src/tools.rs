@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build::cache_dir;
 use crate::report::{Event, Reporter, command_line};
+use crate::stop::Stop;
 
 /// The binaryen release wasm-opt is downloaded from; the sha256 of its archives change with it.
 pub const BINARYEN_VERSION: &str = "version_134.a";
@@ -76,7 +77,7 @@ fn bindgen_url(version: &str, target: &str) -> String {
 
 /// `wasm-opt` on `PATH`, else the cached binaryen one, else downloaded; `None` after a warning
 /// when none can be had.
-pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
+pub fn wasm_opt(reporter: &Reporter, stop: &Stop) -> Option<PathBuf> {
     let on_path = PathBuf::from("wasm-opt");
     let found = if runs(&on_path) {
         Ok(on_path)
@@ -89,7 +90,7 @@ pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
                 &root,
                 reporter,
                 || binary.is_file(),
-                || install_wasm_opt(&root, reporter),
+                || install_wasm_opt(&root, reporter, stop),
             )?;
             Ok(binary)
         })
@@ -111,7 +112,7 @@ pub fn wasm_opt(reporter: &Reporter) -> Option<PathBuf> {
     }
 }
 
-fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
+fn install_wasm_opt(root: &Path, reporter: &Reporter, stop: &Stop) -> Result<(), String> {
     let (platform, sha256) = binaryen_platform(OS, ARCH)
         .ok_or_else(|| format!("no prebuilt wasm-opt for {OS}-{ARCH}"))?;
     let version = BINARYEN_VERSION
@@ -120,7 +121,7 @@ fn install_wasm_opt(root: &Path, reporter: &Reporter) -> Result<(), String> {
     let name = "wasm-opt";
     reporter.emit(&Event::Downloading { name, version });
     let url = binaryen_url(BINARYEN_VERSION, platform);
-    let progress = Progress::new(reporter, name);
+    let progress = Progress::new(reporter, name, stop);
     install(
         &client()?,
         root,
@@ -192,8 +193,8 @@ fn lock(root: &Path, reporter: &Reporter) -> Result<File, String> {
 
 /// wasm-bindgen at exactly `version`: on `PATH`, else cached, else downloaded, else
 /// `cargo install`ed into the cache.
-pub fn wasm_bindgen(version: &str, reporter: &Reporter) -> Result<PathBuf, String> {
-    let path = find_bindgen(version, reporter)?;
+pub fn wasm_bindgen(version: &str, reporter: &Reporter, stop: &Stop) -> Result<PathBuf, String> {
+    let path = find_bindgen(version, reporter, stop)?;
     reporter.emit(&Event::Tool {
         name: "wasm-bindgen",
         path: &path,
@@ -201,7 +202,7 @@ pub fn wasm_bindgen(version: &str, reporter: &Reporter) -> Result<PathBuf, Strin
     Ok(path)
 }
 
-fn find_bindgen(version: &str, reporter: &Reporter) -> Result<PathBuf, String> {
+fn find_bindgen(version: &str, reporter: &Reporter, stop: &Stop) -> Result<PathBuf, String> {
     let on_path = PathBuf::from("wasm-bindgen");
     if has_version(&on_path, version) {
         return Ok(on_path);
@@ -211,26 +212,31 @@ fn find_bindgen(version: &str, reporter: &Reporter) -> Result<PathBuf, String> {
     let cached = root.join(format!("bin/wasm-bindgen{EXE_SUFFIX}"));
     let complete = || has_version(&cached, version);
     cached_or_install(&root, reporter, complete, || {
-        match download_bindgen(&root, version, reporter) {
+        match download_bindgen(&root, version, reporter, stop) {
             Ok(()) if complete() => return Ok(()),
             Ok(()) => reporter.emit(&Event::Warning(&format!(
                 "downloaded wasm-bindgen is not version {version}"
             ))),
             Err(error) => reporter.emit(&Event::Warning(&error)),
         }
-        cargo_install_bindgen(&root, version, reporter)
+        cargo_install_bindgen(&root, version, reporter, stop)
     })?;
     Ok(cached)
 }
 
-fn download_bindgen(root: &Path, version: &str, reporter: &Reporter) -> Result<(), String> {
+fn download_bindgen(
+    root: &Path,
+    version: &str,
+    reporter: &Reporter,
+    stop: &Stop,
+) -> Result<(), String> {
     let target = bindgen_target(OS, ARCH)
         .ok_or_else(|| format!("no prebuilt wasm-bindgen for {OS}-{ARCH}"))?;
     let name = "wasm-bindgen";
     reporter.emit(&Event::Downloading { name, version });
     let url = bindgen_url(version, target);
     let binary = format!("wasm-bindgen{EXE_SUFFIX}");
-    let progress = Progress::new(reporter, name);
+    let progress = Progress::new(reporter, name, stop);
     install(
         &client()?,
         root,
@@ -244,7 +250,12 @@ fn download_bindgen(root: &Path, version: &str, reporter: &Reporter) -> Result<(
     Ok(())
 }
 
-fn cargo_install_bindgen(root: &Path, version: &str, reporter: &Reporter) -> Result<(), String> {
+fn cargo_install_bindgen(
+    root: &Path,
+    version: &str,
+    reporter: &Reporter,
+    stop: &Stop,
+) -> Result<(), String> {
     reporter.emit(&Event::Installing {
         name: "wasm-bindgen-cli",
         version,
@@ -263,9 +274,8 @@ fn cargo_install_bindgen(root: &Path, version: &str, reporter: &Reporter) -> Res
         .arg(root);
     let line = command_line(&command);
     reporter.emit(&Event::Command(&line));
-    let status = command
-        .stdin(Stdio::null())
-        .status()
+    let status = stop
+        .status(command.stdin(Stdio::null()))
         .map_err(|e| format!("`{line}`: {e}"))?;
     if !status.success() {
         return Err(format!("`{line}` failed: {status}"));
@@ -388,11 +398,16 @@ pub(crate) fn get(
 pub(crate) struct Progress<'a> {
     reporter: &'a Reporter,
     name: &'a str,
+    stop: Stop,
 }
 
 impl<'a> Progress<'a> {
-    pub(crate) fn new(reporter: &'a Reporter, name: &'a str) -> Self {
-        Self { reporter, name }
+    pub(crate) fn new(reporter: &'a Reporter, name: &'a str, stop: &Stop) -> Self {
+        Self {
+            reporter,
+            name,
+            stop: stop.clone(),
+        }
     }
 }
 
@@ -419,6 +434,9 @@ pub(crate) fn download(
     };
     loop {
         let n = response.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
+        if progress.stop.is_stopped() {
+            return Err(format!("{url}: stopped"));
+        }
         if n == 0 {
             break;
         }
@@ -556,7 +574,7 @@ mod tests {
             .build()
             .unwrap();
         let dir = temp(name);
-        let progress = Progress::new(&reporter, "tool");
+        let progress = Progress::new(&reporter, "tool", &Stop::default());
         download(&client, &url, &dir.join("tool"), &progress).unwrap();
         server.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -596,7 +614,7 @@ mod tests {
             let dir = temp(&format!("stall-{}", pauses.len()));
             let client = client_builder(stalled).no_proxy().build().unwrap();
             let reporter = Reporter::default();
-            let progress = Progress::new(&reporter, "tool");
+            let progress = Progress::new(&reporter, "tool", &Stop::default());
             let result = download(&client, &url, &dir.join("tool"), &progress);
             server.join().unwrap();
             fs::remove_dir_all(&dir).unwrap();
@@ -660,7 +678,7 @@ mod tests {
             let dir = temp(name);
             let root = dir.join("root");
             let client = client_builder(STALLED).no_proxy().build().unwrap();
-            let progress = Progress::new(&reporter, "tool");
+            let progress = Progress::new(&reporter, "tool", &Stop::default());
             let url = format!("{base}/tool.tar.gz");
             let result = install(&client, &root, &url, &checksum, &progress, |rel| {
                 Some(rel.to_owned())

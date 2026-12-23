@@ -22,6 +22,7 @@ use serde::Deserialize;
 
 use crate::config::{Module, ModuleBuild};
 use crate::packages::{METADATA_KEY, Query, normalize};
+use crate::stop::Stop;
 
 /// The lock file beside `Trug.toml`.
 pub const LOCK_FILE: &str = "Trug.lock";
@@ -146,7 +147,7 @@ pub fn target_dir(root: &Path, query: &Query) -> PathBuf {
     if manifest.is_file() {
         let mut command = MetadataCommand::new();
         command.manifest_path(&manifest).no_deps();
-        if let Ok(metadata) = command.exec() {
+        if let Ok(metadata) = crate::packages::metadata(&command, &query.stop) {
             return metadata.target_directory.into_std_path_buf();
         }
     }
@@ -206,7 +207,7 @@ impl Workspace {
             other.push("--offline".to_owned());
         }
         command.other_options(other);
-        command.exec()
+        crate::packages::metadata(&command, &query.stop)
     }
 
     /// For a lock cargo refuses under `--locked`: lets cargo update the working
@@ -260,7 +261,7 @@ impl Workspace {
         if query.offline {
             command.arg("--offline");
         }
-        run(&mut command)?;
+        run(&mut command, &query.stop)?;
         self.save_lock()
     }
 
@@ -295,10 +296,10 @@ impl Workspace {
             }
         }
         let line = format!("cargo build -p {spec} for module {}", module.name);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = query
+            .stop
+            .spawn(&mut command)
             .map_err(|e| Error::Command(format!("`{line}`: {e}")))?;
         let mut wasm = None;
         if let Some(stdout) = child.stdout.take() {
@@ -375,11 +376,10 @@ fn write_if_changed(path: &Path, contents: &[u8]) -> Result<(), Error> {
         })
 }
 
-fn run(command: &mut Command) -> Result<(), Error> {
+fn run(command: &mut Command, stop: &Stop) -> Result<(), Error> {
     let line = format!("{command:?}");
-    let status = command
-        .stdin(Stdio::null())
-        .status()
+    let status = stop
+        .status(command.stdin(Stdio::null()))
         .map_err(|e| Error::Command(format!("{line}: {e}")))?;
     if !status.success() {
         return Err(Error::Command(format!("{line} failed: {status}")));

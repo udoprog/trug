@@ -19,6 +19,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use crate::config;
 use crate::inputs::{Inputs, normalize};
 use crate::report::{Event, Reporter};
+use crate::stop::Stop;
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 
@@ -516,10 +517,12 @@ impl Changes {
 /// that puts the build off, and never for more than [`LONGEST_WAIT`]: a log may be written to
 /// all the time. `build` reports the changes itself ([`Event::Changed`] when it builds) and
 /// returns whether it built anything; `on_built` fires after each build that returns
-/// `Ok(true)`, and a failed build goes to `reporter`. Returns when `changes` is closed.
+/// `Ok(true)`, and a failed build goes to `reporter`. Returns when `changes` is closed and what
+/// it held is built, or once stopped, without building more.
 fn rebuild_loop<E: fmt::Display>(
     changes: Receiver<Changes>,
     debounce: Duration,
+    stop: &Stop,
     reporter: &Reporter,
     mut build: impl FnMut(Changes) -> Result<bool, E>,
     mut on_built: impl FnMut(),
@@ -542,7 +545,11 @@ fn rebuild_loop<E: fmt::Display>(
             }
             pending.extend(more);
         }
+        if stop.is_stopped() {
+            return;
+        }
         match build(pending) {
+            _ if stop.is_stopped() => return,
             Ok(true) => on_built(),
             Ok(false) => {}
             Err(error) => reporter.emit(&Event::BuildFailed(&error.to_string())),
@@ -550,9 +557,11 @@ fn rebuild_loop<E: fmt::Display>(
     }
 }
 
-/// Watches paths and builds after changes, on a thread of its own; dropping it stops both.
+/// Watches paths and builds after changes, on a thread of its own; dropping it stops both, and the build
+/// which runs.
 pub struct Watcher {
     handle: WatchHandle,
+    stop: Stop,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -564,6 +573,8 @@ pub struct WatchRequest {
     pub reporter: Reporter,
     /// Adds paths to the running watcher, such as what a build's modules observed.
     pub handle: WatchHandle,
+    /// Stopped with the watcher: ends the build which runs, when it is that build's.
+    pub stop: Stop,
 }
 
 /// Changes what a [`Watcher`] watches while it runs; clones share it.
@@ -994,6 +1005,7 @@ pub struct Prepared {
     handle: WatchHandle,
     debounce: Duration,
     reporter: Reporter,
+    stop: Stop,
     tx: Sender<Changes>,
     rx: Receiver<Changes>,
 }
@@ -1046,6 +1058,7 @@ impl Prepared {
             handle,
             debounce: request.debounce,
             reporter: request.reporter,
+            stop: request.stop,
             tx,
             rx,
         })
@@ -1078,6 +1091,7 @@ impl Prepared {
             handle,
             debounce,
             reporter,
+            stop,
             tx: _,
             rx,
         } = self;
@@ -1088,10 +1102,15 @@ impl Prepared {
                 None => Ok(false),
             }
         };
-        let thread =
-            std::thread::spawn(move || rebuild_loop(rx, debounce, &reporter, build, on_built));
+        let thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                rebuild_loop(rx, debounce, &stop, &reporter, build, on_built)
+            })
+        };
         Watcher {
             handle,
+            stop,
             thread: Some(thread),
         }
     }
@@ -1143,6 +1162,7 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
+        self.stop.stop();
         let watcher = lock(&self.handle.watched).watcher.take();
         drop(watcher);
         if let Some(thread) = self.thread.take() {
@@ -1368,6 +1388,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             move |changed: &[PathBuf]| {
                 let _ = tx.send(changed.to_vec());
@@ -1413,6 +1434,7 @@ mod tests {
                 rebuild_loop(
                     rx,
                     Duration::from_millis(30),
+                    &Stop::default(),
                     &Reporter::default(),
                     move |_| {
                         *builds.lock().unwrap() += 1;
@@ -1451,6 +1473,7 @@ mod tests {
         rebuild_loop(
             rx,
             Duration::from_millis(50),
+            &Stop::default(),
             &Reporter::default(),
             |changed| {
                 seen.push(Vec::from_iter(changed.paths));
@@ -1473,6 +1496,7 @@ mod tests {
         rebuild_loop(
             rx,
             Duration::from_millis(1),
+            &Stop::default(),
             &Reporter::new(move |event| {
                 if let Event::BuildFailed(error) = event {
                     failed.lock().unwrap().push(error.to_string());
@@ -1502,6 +1526,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: WatchHandle::default(),
+                stop: Stop::default(),
             },
             {
                 let counter = counter.clone();
@@ -1548,6 +1573,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             {
                 let counter = counter.clone();
@@ -1584,6 +1610,7 @@ mod tests {
                 debounce: Duration::from_millis(debounce),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             move |changed: &[PathBuf]| {
                 let _ = tx.send(changed.to_vec());
@@ -1660,6 +1687,7 @@ mod tests {
         rebuild_loop(
             rx,
             Duration::from_millis(100),
+            &Stop::default(),
             &Reporter::default(),
             |changes| {
                 if changes.paths.contains(Path::new("style.css")) {
@@ -1752,6 +1780,7 @@ mod tests {
             debounce: Duration::from_millis(50),
             reporter: Reporter::default(),
             handle: handle.clone(),
+            stop: Stop::default(),
         })
         .unwrap();
         write(&dir.join("app/a.css"), "b");
@@ -1857,6 +1886,7 @@ mod tests {
                     }
                 }),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             |_| Ok::<_, String>(true),
             || {},
@@ -1901,6 +1931,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             move |changed: &[PathBuf]| {
                 let _ = tx.send(changed.to_vec());
@@ -1961,6 +1992,48 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_built_once_dropped() {
+        let dir = temp("dropped");
+        let stop = Stop::default();
+        let builds = Arc::new(Mutex::new(0u32));
+        let (started_tx, started_rx) = mpsc::channel();
+        let watcher = Watcher::start(
+            WatchRequest {
+                paths: vec![dir.clone()],
+                ignore: Ignore::new(&dir, &[], vec![], None).unwrap(),
+                debounce: Duration::from_millis(20),
+                reporter: Reporter::default(),
+                handle: WatchHandle::default(),
+                stop: stop.clone(),
+            },
+            {
+                let builds = builds.clone();
+                move |_| {
+                    *builds.lock().unwrap() += 1;
+                    let _ = started_tx.send(());
+                    // Goes on until stopped, with a change queued.
+                    let deadline = Instant::now() + SOON;
+                    while !stop.is_stopped() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok::<_, String>(true)
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        write(&dir.join("a.css"), "a");
+        started_rx.recv_timeout(SOON).unwrap();
+        write(&dir.join("b.css"), "b");
+        std::thread::sleep(PAUSE);
+        let start = Instant::now();
+        drop(watcher);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(*builds.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_missing_path_is_seen_when_it_appears() {
         let dir = std::env::temp_dir().join(format!("trug-watch-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1976,6 +2049,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             {
                 let handle = handle.clone();
@@ -2021,6 +2095,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
+                stop: Stop::default(),
             },
             move |changed: &[PathBuf]| {
                 let _ = tx.send(changed.to_vec());
@@ -2059,6 +2134,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: WatchHandle::default(),
+                stop: Stop::default(),
             },
             |_| Ok::<_, String>(true),
             move || {

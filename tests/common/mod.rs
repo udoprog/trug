@@ -80,6 +80,26 @@ impl Serve {
 }
 
 impl Serve {
+    /// Sends it `signal`, and returns how it ended and how long that took.
+    #[cfg(unix)]
+    pub fn end_with(
+        &mut self,
+        signal: libc::c_int,
+    ) -> (std::process::ExitStatus, std::time::Duration) {
+        let start = std::time::Instant::now();
+        assert!(self.child.try_wait().unwrap().is_none(), "{}", self.seen);
+        // It has not been waited for, so the id is still its own.
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        while start.elapsed() < std::time::Duration::from_secs(60) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, start.elapsed());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("still running after signal {signal}:\n{}", self.seen);
+    }
+
     /// Asserts no stderr line containing `text` arrives for `quiet`.
     pub fn expect_none(&mut self, text: &str, quiet: std::time::Duration) {
         let deadline = std::time::Instant::now().checked_add(quiet).unwrap();

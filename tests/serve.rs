@@ -1421,7 +1421,11 @@ fn held_hook() {
     };
     std::fs::write(held.join("started"), std::process::id().to_string()).unwrap();
     for _ in 0..600 {
-        if held.join("go").exists() || !held.exists() {
+        if held.join("go").exists() {
+            std::fs::write(held.join("ended"), "").unwrap();
+            return;
+        }
+        if !held.exists() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1482,6 +1486,67 @@ fn an_edit_during_the_first_build_is_built() {
     drop(serve);
     for dir in [&dir, &held] {
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// What runs is ended rather than waited for, and what is queued never starts.
+#[cfg(unix)]
+#[test]
+fn stopping_ends_the_running_build() {
+    let html = |text: &str| format!("<html><head></head><body>{text}</body></html>");
+    for (name, signal, json, first) in [
+        ("term", libc::SIGTERM, false, false),
+        ("int", libc::SIGINT, false, false),
+        ("term-json", libc::SIGTERM, true, false),
+        ("int-json", libc::SIGINT, true, false),
+        ("term-first", libc::SIGTERM, false, true),
+        ("int-json-first", libc::SIGINT, true, true),
+    ] {
+        let (dir, held, mut command) = held_page(name);
+        if json {
+            command.args(["--message-format", "json"]);
+            command.stdout(std::process::Stdio::null());
+        }
+        if !first {
+            std::fs::write(held.join("go"), "").unwrap();
+        }
+        // SIGINT is ignored in what a shell runs in the background, and so in its children.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut serve = common::Serve::spawn(command);
+        if !first {
+            wait_for_file(&dir.join("dist/index.html"));
+            // The hook has ended.
+            for file in ["go", "started", "ended"] {
+                std::fs::remove_file(held.join(file)).unwrap();
+            }
+            std::fs::write(dir.join("index.html"), html("two")).unwrap();
+        }
+        wait_for_file(&held.join("started"));
+        std::fs::remove_file(held.join("started")).unwrap();
+        std::fs::write(dir.join("index.html"), html("three")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+
+        let (status, took) = serve.end_with(signal);
+        assert_eq!(status.code(), Some(0), "{name}: {status}");
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{name}: {took:?}"
+        );
+        // The hook would say that it ended, had it not been.
+        std::fs::write(held.join("go"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for file in ["started", "ended"] {
+            assert!(!held.join(file).exists(), "{name}: {file}");
+        }
+        for dir in [&dir, &held] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 

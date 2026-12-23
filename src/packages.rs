@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::stop::Stop;
 use cargo_metadata::{CargoOpt, DependencyKind, Metadata, MetadataCommand, Package, PackageId};
 
 use crate::class_module::ClassModule;
@@ -212,6 +213,23 @@ pub struct Query {
     pub no_default_features: bool,
     pub locked: bool,
     pub offline: bool,
+    /// Ends cargo, and whatever else a build with this runs.
+    pub stop: Stop,
+}
+
+/// Runs `command` as [`MetadataCommand::exec`] does, but so that `stop` ends it.
+pub(crate) fn metadata(
+    command: &MetadataCommand,
+    stop: &Stop,
+) -> Result<Metadata, cargo_metadata::Error> {
+    let output = stop.output(&mut command.cargo_command())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8(output.stderr)?;
+        return Err(cargo_metadata::Error::CargoMetadata { stderr });
+    }
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let json = stdout.lines().find(|line| line.starts_with('{'));
+    MetadataCommand::parse(json.ok_or(cargo_metadata::Error::NoJson)?)
 }
 
 #[derive(Debug)]
@@ -279,7 +297,7 @@ impl Query {
             other.push("--offline".to_owned());
         }
         command.other_options(other);
-        let mut metadata = command.exec()?;
+        let mut metadata = metadata(&command, &self.stop)?;
         self.narrow_features(&mut metadata)?;
         Ok(metadata)
     }
@@ -350,9 +368,9 @@ impl Query {
                 command.arg(flag);
             }
         }
-        let output = command
-            .stdin(std::process::Stdio::null())
-            .output()
+        let output = self
+            .stop
+            .output(&mut command)
             .map_err(cargo_metadata::Error::Io)?;
         if !output.status.success() {
             let stderr = format!("cargo tree: {}", String::from_utf8_lossy(&output.stderr));

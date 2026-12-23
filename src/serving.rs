@@ -137,15 +137,37 @@ impl Out {
         }
     }
 
-    /// Returns once serving is to stop, at Ctrl-C.
+    /// Returns once serving is to stop, at Ctrl-C or SIGTERM.
     pub async fn stopped(&self) {
         match self {
-            Out::Watch(shown) => shown.scope.interrupt().wait_async().await,
-            Out::Json(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+            Out::Watch(shown) => {
+                let interrupt = shown.scope.interrupt();
+                tokio::select! {
+                    () = interrupt.wait_async() => {}
+                    // The build which runs is then shown as cancelled, as after Ctrl-C.
+                    () = terminated() => interrupt.set(),
+                }
             }
+            Out::Json(_) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                () = terminated() => {}
+            },
         }
     }
+}
+
+/// Returns at SIGTERM, and never where there is none.
+async fn terminated() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut signal) = signal(SignalKind::terminate())
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// `trug serve` as a fanfare watch: each build is one of its builds, with the library's events

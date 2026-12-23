@@ -236,6 +236,7 @@ impl From<CargoArgs> for Query {
             no_default_features: args.no_default_features,
             locked: args.locked,
             offline: args.offline,
+            stop: trug::stop::Stop::default(),
         }
     }
 }
@@ -838,7 +839,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
     Ok(())
 }
 
-/// `trug serve`, until Ctrl-C.
+/// `trug serve`, until Ctrl-C or, on Unix, SIGTERM.
 fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     let Command::Serve {
         config,
@@ -903,6 +904,17 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let listeners = runtime.block_on(trug::serve::bind(&addresses, port))?;
+    let stop = request.query.stop.clone();
+    let (stopping, mut stopped) = tokio::sync::watch::channel(false);
+    runtime.spawn({
+        let (stop, out) = (stop.clone(), out.clone());
+        async move {
+            out.stopped().await;
+            // It waits for what runs to end.
+            let _ = tokio::task::spawn_blocking(move || stop.stop()).await;
+            let _ = stopping.send(true);
+        }
+    });
     let building = out.build(None);
     // Rebuilds read Trug.toml again, but keep writing the dist being served.
     let mut pipeline =
@@ -928,6 +940,10 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
         Ok(report) => {
             building.ok(&report, release, None);
             (report.public_url, report.inputs, report.metadata, None)
+        }
+        Err(error) if !no_watch && stop.is_stopped() => {
+            building.failed(&error);
+            return Ok(());
         }
         Err(error) if !no_watch => {
             building.failed(&error);
@@ -987,7 +1003,7 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
         }
         tokio::select! {
             result = site.serve(listeners) => result?,
-            () = out.stopped() => {}
+            _ = stopped.wait_for(|stopped| *stopped) => {}
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })?;
@@ -1251,6 +1267,7 @@ impl Watching {
             ),
             reporter: out.reporter(),
             handle: handle.clone(),
+            stop: request.query.stop.clone(),
         })?;
         Ok(Self {
             settings,

@@ -185,6 +185,7 @@ pub mod serve;
 mod source;
 mod stage;
 mod stamp;
+pub mod stop;
 mod tools;
 pub mod update;
 pub mod watch;
