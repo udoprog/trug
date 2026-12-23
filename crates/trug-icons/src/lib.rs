@@ -323,7 +323,7 @@ pub fn plan(svgs: Vec<Svg>, options: &Options<'_>) -> Result<Planned, String> {
         arm(
             &mut section,
             &format!("Self::{name}"),
-            &format!("\"{prefix}{file}\""),
+            &format!("{:?}", format!("{prefix}{file}")),
             None,
         );
     }

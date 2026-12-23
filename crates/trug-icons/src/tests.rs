@@ -153,6 +153,28 @@ fn urls_carry_the_entry_dir_and_out() {
 }
 
 #[test]
+fn urls_are_escaped_literals() {
+    let planned = plan(
+        vec![svg(None, "icons/x.svg", "x")],
+        &Options {
+            dir: ".",
+            out: "a\"b",
+            dynamic: &[],
+        },
+    )
+    .unwrap();
+    let hashed = hashed_name("x", b"x");
+    assert_eq!(planned.files[0].0, format!("a\"b/{hashed}"));
+    assert!(
+        planned
+            .section
+            .contains(&format!(r#"Self::X => "a\"b/{hashed}","#)),
+        "{}",
+        planned.section
+    );
+}
+
+#[test]
 fn section_snapshot() {
     let dynamic = ["flag".to_owned()];
     let planned = plan(
