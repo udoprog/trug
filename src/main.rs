@@ -2,6 +2,8 @@ mod json;
 mod serving;
 mod steps;
 mod term;
+#[cfg(test)]
+mod testing;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use fanfare::{App, Cell, Diagnostic, List, Scope, Table};
 use serving::{Out, Shown};
 use steps::Steps;
 use term::Term;
+use terrarium::{Filesystem, Real};
 use trug::{CssRequest, OutputStyle, Query};
 
 #[derive(Parser)]
@@ -290,8 +293,11 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 /// Runs a command under fanfare: everything but `--message-format json`.
 fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCode> {
+    let fs = &Filesystem::from(Real);
+
     let request =
         |config, root, query, release, jobs, public_url, reporter| trug::build::BuildRequest {
+            fs: fs.clone(),
             config,
             root,
             query,
@@ -327,7 +333,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 })
             })?;
             match out {
-                Some(out) => trug::write_atomic(&out, &css)?,
+                Some(out) => trug::write_atomic(fs, &out, &css)?,
                 None => scope.print(List::new(css.lines())),
             }
         }
@@ -340,7 +346,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, dist, warn(scope))?;
+            let (config, root) = load_config(fs, config, dist, warn(scope))?;
             let report = scope.step("build").run(|scope| {
                 let report = trug::build::build(&request(
                     config,
@@ -364,7 +370,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, None, warn(scope))?;
+            let (config, root) = load_config(fs, config, None, warn(scope))?;
             return scope
                 .step("check")
                 .run(|scope| check(scope, config, root, cargo, inventory, options));
@@ -381,33 +387,33 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             manifest_path,
             tools,
         } => {
-            let (config, root) = load_config(config, dist, warn(scope))?;
+            let (config, root) = load_config(fs, config, dist, warn(scope))?;
             let dist = config.paths(&root).dist;
-            trug::build::check_dist(&config, &root)?;
+            trug::build::check_dist(fs, &config, &root)?;
             let query = Query {
                 manifest_path: manifest_path.clone(),
                 ..Query::default()
             };
-            trug::build::check_dist_caches(&config, &root, &query.stop)?;
+            trug::build::check_dist_caches(fs, &config, &root, &query.stop)?;
             // `--manifest-path` may name another package than the page's app.
             let target = trug::modules::target_dir(&root, &query);
-            trug::dist::check_caches(&dist, &target)
+            trug::dist::check_caches(fs, &dist, &target)
                 .map_err(|e| format!("{}: {e}", dist.display()))?;
             let cache = tools.then(trug::build::cache_dir).transpose()?;
             if let Some(cache) = &cache {
-                trug::build::check_cache(cache, &config, &root)?;
+                trug::build::check_cache(fs, cache, &config, &root)?;
             }
             let mut removed = Vec::new();
-            let cleaned = trug::dist::clean(&dist);
+            let cleaned = trug::dist::clean(fs, &dist);
             for path in cleaned.map_err(|e| format!("{}: {e}", dist.display()))? {
                 removed.push(shown_path(&root, &path));
             }
             let modules = trug::modules::Workspace::new(&root, &target);
-            if trug::dist::remove(&modules.dir)? {
+            if trug::dist::remove(fs, &modules.dir)? {
                 removed.push(shown_path(&root, &modules.dir));
             }
             let bindgen = trug::bindgen::dir(&target);
-            let cleaned = trug::bindgen::clean(&target);
+            let cleaned = trug::bindgen::clean(fs, &target);
             if cleaned.map_err(|e| format!("{}: {e}", bindgen.display()))? {
                 removed.push(shown_path(&root, &bindgen));
             }
@@ -431,7 +437,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 })?;
             }
             if let Some(cache) = cache
-                && trug::dist::remove(&cache)?
+                && trug::dist::remove(fs, &cache)?
             {
                 removed.push(cache.display().to_string());
             }
@@ -457,7 +463,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                     offline,
                 },
         } => {
-            let (config, root) = load_config(config, None, warn(scope))?;
+            let (config, root) = load_config(fs, config, None, warn(scope))?;
             let query = Query {
                 manifest_path,
                 offline,
@@ -475,7 +481,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
         Command::Modules {
             command: ModulesCommand::Outdated { config },
         } => {
-            let (config, root) = load_config(config, None, warn(scope))?;
+            let (config, root) = load_config(fs, config, None, warn(scope))?;
             let rows = scope
                 .step("checking modules")
                 .run(|_| trug::modules::outdated::outdated(&root, &config.modules))?;
@@ -518,7 +524,9 @@ fn check(
     inventory: Option<PathBuf>,
     options: term::Options,
 ) -> Result<ExitCode> {
+    let fs = &Filesystem::from(Real);
     let report = trug::check::check(&trug::build::BuildRequest {
+        fs: fs.clone(),
         config,
         root,
         query: cargo.into(),
@@ -530,7 +538,7 @@ fn check(
         reporter: Steps::new(scope).reporter(),
     })?;
     if let Some(path) = inventory {
-        trug::write_atomic(&path, &report.inventory())?;
+        trug::write_atomic(fs, &path, &report.inventory())?;
     }
     if options.verbose {
         let single = report.single_use();
@@ -627,7 +635,7 @@ fn print_report(scope: &Scope, report: &trug::build::Report) {
         .number("size")
         .number("gzip")
         .column("note");
-    let gzips = term::gzip_sizes(report);
+    let gzips = term::gzip_sizes(&Real.into(), report);
     for (file, gzip) in report.files.iter().zip(gzips) {
         let mut name = file.path.display().to_string();
         let note = match file.kind {
@@ -757,6 +765,7 @@ fn outdated(scope: &Scope, rows: &[trug::modules::outdated::Outdated]) {
 
 /// Runs `build`, `check` and `serve` with `--message-format json`.
 fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
+    let fs = &Filesystem::from(Real);
     let quiet = term.options().quiet;
     match command {
         Command::Build {
@@ -768,9 +777,10 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, dist, |w| term.warning(w))?;
+            let (config, root) = load_config(fs, config, dist, |w| term.warning(w))?;
             let start = Instant::now();
             let report = trug::build::build(&trug::build::BuildRequest {
+                fs: fs.clone(),
                 config,
                 root,
                 query: cargo.into(),
@@ -789,8 +799,9 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
             message_format: _,
             cargo,
         } => {
-            let (config, root) = load_config(config, None, |w| term.warning(w))?;
+            let (config, root) = load_config(fs, config, None, |w| term.warning(w))?;
             let report = trug::check::check(&trug::build::BuildRequest {
+                fs: fs.clone(),
                 config,
                 root,
                 query: cargo.into(),
@@ -802,7 +813,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
                 reporter: term.reporter(),
             })?;
             if let Some(path) = inventory {
-                trug::write_atomic(&path, &report.inventory())?;
+                trug::write_atomic(fs, &path, &report.inventory())?;
             }
             let findings = report.findings();
             for finding in &findings {
@@ -850,6 +861,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
 
 /// `trug serve`, until Ctrl-C or, on Unix, SIGTERM.
 fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
+    let fs = &Filesystem::from(Real);
     let Command::Serve {
         config,
         dist,
@@ -874,17 +886,18 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     };
     let dist_flag = dist.is_some();
     // The first build reads the file again and gives its warnings.
-    let (config, root) = load_config(config, dist, |_| {})?;
+    let (config, root) = load_config(fs, config, dist, |_| {})?;
     // Nothing in a refused dist is ever served: it may be the project itself.
-    trug::build::check_dist(&config, &root)?;
+    trug::build::check_dist(fs, &config, &root)?;
     let query: Query = cargo.into();
-    trug::build::check_dist_caches(&config, &root, &query.stop)?;
-    trug::build::check_dist_to_build(&config, &root)?;
+    trug::build::check_dist_caches(fs, &config, &root, &query.stop)?;
+    trug::build::check_dist_to_build(fs, &config, &root)?;
     let startup = config.clone();
     let serve = config.serve.clone();
     let proxies = config.proxy.clone();
     let dist = config.paths(&root).dist;
     let request = trug::build::BuildRequest {
+        fs: fs.clone(),
         config,
         root,
         query,
@@ -1033,21 +1046,22 @@ fn config_path(config: Option<&PathBuf>) -> PathBuf {
 /// Reads the config file and returns it with the project root, the file's directory. Its
 /// warnings go to `warn`.
 fn load_config(
+    fs: &Filesystem,
     config: Option<PathBuf>,
     dist: Option<PathBuf>,
     warn: impl Fn(&str),
 ) -> Result<(trug::config::Config, PathBuf)> {
     let explicit = config.is_some();
     let path = config_path(config.as_ref());
-    if explicit && !path.exists() {
+    if explicit && !fs.exists(&path) {
         return Err(format!("config file not found: {}", path.display()).into());
     }
-    let loaded = trug::config::read(&path, !explicit)?;
+    let loaded = trug::config::read(fs, &path, !explicit)?;
     for warning in &loaded.warnings {
         warn(warning);
     }
     let root = match &loaded.path {
-        Some(path) => project_root(path)?,
+        Some(path) => project_root(fs, path)?,
         None => std::env::current_dir()?,
     };
     let mut config = loaded.config;
@@ -1060,14 +1074,14 @@ fn load_config(
 /// The directory of the config file at `path`, as it is when changed into: without `..`, and with
 /// symbolic links resolved. The paths a build reads and the watcher reports are compared with it,
 /// and what is below it is written relative to it, so it must have one spelling.
-fn project_root(path: &std::path::Path) -> std::io::Result<PathBuf> {
+fn project_root(fs: &Filesystem, path: &std::path::Path) -> std::io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let root = path.parent().map(PathBuf::from).unwrap_or_default();
     // Windows' canonical paths are verbatim ones, which not every tool takes.
     if cfg!(windows) {
         Ok(trug::inputs::normalize(&root))
     } else {
-        root.canonicalize()
+        fs.canonicalize(&root)
     }
 }
 
@@ -1206,6 +1220,7 @@ enum Rebuild {
 /// absolute path. `hooks` is whether a hook without `inputs` is configured, which makes any
 /// unread change a full rebuild. A path that is gone and that no step read changes nothing.
 fn rebuild_for(
+    fs: &Filesystem,
     changed: &[PathBuf],
     root: &std::path::Path,
     full: &[PathBuf],
@@ -1221,7 +1236,7 @@ fn rebuild_for(
         let absolute = trug::inputs::normalize(&root.join(path));
         if reads(&absolute) {
             dirty = true;
-        } else if absolute.exists() && (hooks || full.iter().any(|r| absolute.starts_with(r))) {
+        } else if fs.exists(&absolute) && (hooks || full.iter().any(|r| absolute.starts_with(r))) {
             everything = true;
         } else {
             unread.push(path.clone());
@@ -1253,6 +1268,7 @@ impl Watching {
         flags: Vec<String>,
         out: &Out,
     ) -> Result<Self, trug::watch::Error> {
+        let fs = &request.fs.clone();
         let root = &request.root;
         let config = &request.config;
         let dist = config.paths(root).dist;
@@ -1260,7 +1276,7 @@ impl Watching {
             root: root.clone(),
             ignored: vec![
                 dist.clone(),
-                trug::dist::real(&dist),
+                trug::dist::real(fs, &dist),
                 root.join("target"),
                 root.join(".git"),
                 trug::modules::target_dir(root, &request.query),
@@ -1335,16 +1351,21 @@ fn start_watch(
     // have run yet; declared hooks' inputs may appear under their globs' bases; the rest is
     // what the last build's steps read.
     let lock = root.join(trug::modules::LOCK_FILE);
+    let fs = request.fs.clone();
     let fixed_paths = move |config: &trug::config::Config| {
         let mut paths = vec![lock.clone()];
-        paths.extend(trug::modules::step::grant_paths(&config.modules, &root));
+        paths.extend(trug::modules::step::grant_paths(
+            &fs,
+            &config.modules,
+            &root,
+        ));
         paths.extend(trug::hooks::watch_paths(&config.hooks, &root));
         paths
     };
     watch.extend(handle.add(&fixed_paths(&request.config)));
     // Files a step would read if they were there are many, and rarely are.
     let observed = handle.add_inputs(observed).into_iter();
-    watch.extend(observed.filter(|path| path.exists()));
+    watch.extend(observed.filter(|path| request.fs.exists(path)));
     // Those the first build wrote itself, when they weren't there.
     let is_lock =
         |path: &PathBuf| path.ends_with("Cargo.lock") || path.ends_with(trug::modules::LOCK_FILE);
@@ -1369,6 +1390,7 @@ fn start_watch(
                     .map(|path| trug::inputs::normalize(&settings.root.join(path)))
                     .collect();
                 let rebuild = rebuild_for(
+                    &pipeline.request().fs,
                     changed,
                     &settings.root,
                     &full,
@@ -1452,17 +1474,17 @@ mod tests {
 
     #[test]
     fn only_explicit_watch_paths_and_hooks_rebuild_what_no_step_reads() {
-        let root = std::env::temp_dir().join(format!("trug-rebuild-for-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("tools")).unwrap();
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "rebuild-for");
+        fs.create_dir_all(root.join("tools")).unwrap();
         for file in ["notes.md", "style.scss", "tools/gen.py"] {
-            std::fs::write(root.join(file), "").unwrap();
+            fs.write(root.join(file), "").unwrap();
         }
         let style = root.join("style.scss");
         let reads = |path: &std::path::Path| path == style;
         let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
         let decide = |changed: &[&str], full: &[PathBuf], hooks| {
-            rebuild_for(&paths(changed), &root, full, hooks, reads)
+            rebuild_for(fs, &paths(changed), &root, full, hooks, reads)
         };
 
         // The default: only what a step reads builds.
@@ -1489,20 +1511,20 @@ mod tests {
         );
         // Hooks without `inputs` are the catch-all.
         assert_eq!(decide(&["notes.md"], &[], true), Rebuild::Full);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_project_has_one_root_however_its_config_is_named() {
-        let top = std::env::temp_dir().join(format!("trug-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&top);
-        std::fs::create_dir_all(top.join("app")).unwrap();
-        std::fs::create_dir_all(top.join("deep/sibling")).unwrap();
-        std::fs::write(top.join("app/Trug.toml"), "").unwrap();
-        std::os::unix::fs::symlink(top.join("app"), top.join("link")).unwrap();
-        std::os::unix::fs::symlink(top.join("deep/sibling"), top.join("inner")).unwrap();
-        let app = top.join("app").canonicalize().unwrap();
+        let fs = &crate::testing::memory();
+        let top = crate::testing::temp(fs, "root");
+        fs.create_dir_all(top.join("app")).unwrap();
+        fs.create_dir_all(top.join("deep/sibling")).unwrap();
+        fs.write(top.join("app/Trug.toml"), "").unwrap();
+        fs.symlink(top.join("app"), top.join("link")).unwrap();
+        fs.symlink(top.join("deep/sibling"), top.join("inner"))
+            .unwrap();
+        let app = fs.canonicalize(top.join("app")).unwrap();
         for path in [
             "app/Trug.toml",
             "deep/../app/./Trug.toml",
@@ -1510,13 +1532,12 @@ mod tests {
             // As the file system reads it: above what the link points at.
             "inner/../../app/Trug.toml",
         ] {
-            let (_, root) = load_config(Some(top.join(path)), None, |_| {}).unwrap();
+            let (_, root) = load_config(fs, Some(top.join(path)), None, |_| {}).unwrap();
             assert_eq!(root.as_os_str(), app.as_os_str(), "{path}");
         }
         let dist = Some(top.join("deep/../out"));
-        let (config, _) = load_config(Some(top.join("app/Trug.toml")), dist, |_| {}).unwrap();
+        let (config, _) = load_config(fs, Some(top.join("app/Trug.toml")), dist, |_| {}).unwrap();
         assert_eq!(config.build.dist, Some(top.join("out")));
-        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

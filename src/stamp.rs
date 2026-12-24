@@ -7,6 +7,8 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use terrarium::{FileId, Filesystem};
+
 use crate::inputs::Inputs;
 
 pub(crate) type Hash = [u8; 32];
@@ -27,9 +29,9 @@ impl Key {
         self.bytes(value.as_os_str().as_encoded_bytes())
     }
 
-    /// The file's length, modification time and inode, not its contents.
-    pub fn stat(self, path: &Path) -> Self {
-        self.debug(&meta(path))
+    /// The file's length, modification time and identity, not its contents.
+    pub fn stat(self, fs: &Filesystem, path: &Path) -> Self {
+        self.debug(&meta(fs, path))
     }
 
     /// For in-memory records only: `Debug` output is stable within one binary.
@@ -53,31 +55,25 @@ impl Key {
 struct Meta {
     len: u64,
     mtime: Option<SystemTime>,
-    inode: u64,
+    id: FileId,
 }
 
-fn meta(path: &Path) -> Option<Meta> {
-    let m = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&m);
-    #[cfg(not(unix))]
-    let inode = 0;
+fn meta(fs: &Filesystem, path: &Path) -> Option<Meta> {
+    let m = fs.metadata(path).ok()?;
     Some(Meta {
         len: m.len(),
-        mtime: m.modified().ok(),
-        inode,
+        mtime: m.modified().ok().map(SystemTime::from),
+        id: m.id(),
     })
 }
 
-pub(crate) fn is_newer(path: &Path, since: SystemTime) -> bool {
-    let mtime = meta(path).and_then(|meta| meta.mtime);
+pub(crate) fn is_newer(fs: &Filesystem, path: &Path, since: SystemTime) -> bool {
+    let mtime = meta(fs, path).and_then(|meta| meta.mtime);
     mtime.is_some_and(|mtime| mtime >= since)
 }
 
-fn content(path: &Path) -> Option<Hash> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| Sha256::digest(bytes).into())
+fn content(fs: &Filesystem, path: &Path) -> Option<Hash> {
+    fs.read(path).ok().map(|bytes| Sha256::digest(bytes).into())
 }
 
 /// Files as they were just before they were read.
@@ -85,14 +81,14 @@ fn content(path: &Path) -> Option<Hash> {
 pub(crate) struct Before(BTreeMap<PathBuf, Option<Hash>>);
 
 impl Before {
-    pub fn note(&mut self, path: PathBuf) {
-        let hash = content(&path);
+    pub fn note(&mut self, fs: &Filesystem, path: PathBuf) {
+        let hash = content(fs, &path);
         self.0.insert(path, hash);
     }
 
     /// Those which have changed since.
-    pub fn stale(&self) -> impl Iterator<Item = &PathBuf> {
-        let changed = |(path, hash): &(&PathBuf, &Option<Hash>)| content(path) != **hash;
+    pub fn stale(&self, fs: &Filesystem) -> impl Iterator<Item = &PathBuf> {
+        let changed = |(path, hash): &(&PathBuf, &Option<Hash>)| content(fs, path) != **hash;
         self.0.iter().filter(changed).map(|(path, _)| path)
     }
 }
@@ -100,6 +96,8 @@ impl Before {
 /// What is skipped below a tree: build output, staging and version control.
 #[derive(Clone)]
 pub(crate) struct Walk {
+    /// What a step reads from.
+    pub fs: Filesystem,
     pub skip: Vec<PathBuf>,
     /// Names starting with this are dist's staging siblings.
     pub staging_prefix: String,
@@ -123,18 +121,21 @@ impl Walk {
     /// Whether `dir`'s entries may have changed since `since`, or the start of the build for
     /// the directory which holds dist: making the staging directory moves its mtime.
     fn listing_moved(&self, dir: &Path, listing: Option<Hash>, since: SystemTime) -> bool {
-        if !is_newer(dir, since) {
+        let fs = &self.fs;
+        if !is_newer(fs, dir, since) {
             return false;
         }
         match &self.beside {
-            Some((beside, before)) if crate::dist::real(dir) == *beside => *before != listing,
+            Some((beside, before)) if crate::dist::real(fs, dir) == *beside => *before != listing,
             _ => true,
         }
     }
 
     /// The names in `dir`, in order, without what is skipped.
     fn listing(&self, dir: &Path) -> Option<Hash> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
+        let fs = &self.fs;
+        let mut names: Vec<_> = fs
+            .read_dir(dir)
             .ok()?
             .flatten()
             .filter(|entry| !self.skipped(&entry.path()))
@@ -151,21 +152,22 @@ impl Walk {
 
     /// The files at or below `path` modified at or after `since`.
     fn newer(&self, path: &Path, since: SystemTime, out: &mut BTreeSet<PathBuf>) {
+        let fs = &self.fs;
         let mut pending = vec![path.to_owned()];
         while let Some(at) = pending.pop() {
-            let is_dir = at.is_dir();
-            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+            let is_dir = fs.is_dir(&at);
+            for entry in fs.read_dir(&at).into_iter().flatten().flatten() {
                 let path = entry.path();
                 if self.skipped(&path) {
                     continue;
                 }
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     pending.push(path);
-                } else if is_newer(&path, since) {
+                } else if is_newer(fs, &path, since) {
                     out.insert(path);
                 }
             }
-            if !is_dir && is_newer(&at, since) {
+            if !is_dir && is_newer(fs, &at, since) {
                 out.insert(at);
             }
         }
@@ -180,20 +182,21 @@ impl Walk {
     /// directory's mtime moves when an entry is added or removed, so a skipped child (dist's
     /// staging sibling, say) moves its parent's; `dir`'s own counts only when it is a file.
     fn tree_newest(&self, dir: &Path) -> Option<(Hash, Option<SystemTime>)> {
+        let fs = &self.fs;
         let mut hasher = Sha256::new();
-        if dir.is_file() {
-            let meta = meta(dir);
+        if fs.is_file(dir) {
+            let meta = meta(fs, dir);
             hasher.update(format!("{meta:?}"));
             return Some((hasher.finalize().into(), meta.and_then(|m| m.mtime)));
         }
-        if !dir.is_dir() {
+        if !fs.is_dir(dir) {
             return None;
         }
         let mut newest = None;
         let mut pending = vec![dir.to_owned()];
         let mut files = Vec::new();
         while let Some(at) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&at) else {
+            let Ok(entries) = fs.read_dir(&at) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -205,7 +208,7 @@ impl Walk {
                     Ok(t) if t.is_dir() => {
                         // Not `entry.metadata()`: Windows answers that from the parent's
                         // listing, where NTFS updates a directory's mtime late.
-                        newest = newest.max(meta(&path).and_then(|m| m.mtime));
+                        newest = newest.max(meta(fs, &path).and_then(|m| m.mtime));
                         pending.push(path);
                     }
                     _ => files.push(path),
@@ -214,7 +217,7 @@ impl Walk {
         }
         files.sort();
         for file in files {
-            let meta = meta(&file);
+            let meta = meta(fs, &file);
             newest = newest.max(meta.and_then(|m| m.mtime));
             hasher.update(file.as_os_str().as_encoded_bytes());
             hasher.update(format!("{meta:?}"));
@@ -234,22 +237,23 @@ enum Stamp {
 }
 
 impl Stamp {
-    fn file(path: &Path) -> Self {
-        let meta = meta(path);
-        Stamp::File(meta, meta.and_then(|_| content(path)))
+    fn file(fs: &Filesystem, path: &Path) -> Self {
+        let meta = meta(fs, path);
+        Stamp::File(meta, meta.and_then(|_| content(fs, path)))
     }
 
     /// Whether `path` no longer matches; a file whose metadata moved but whose contents are
     /// the same stays unchanged, and takes the new metadata once that is old enough to trust.
     fn changed(&mut self, path: &Path, walk: &Walk) -> bool {
+        let fs = &walk.fs;
         match self {
             Stamp::File(old_meta, old_hash) => {
-                let now = meta(path);
+                let now = meta(fs, path);
                 if now == *old_meta {
                     return false;
                 }
                 let since = racy_since();
-                let hash = now.and_then(|_| content(path));
+                let hash = now.and_then(|_| content(fs, path));
                 if old_hash.is_none() || hash != *old_hash {
                     return true;
                 }
@@ -285,6 +289,7 @@ impl Stamps {
     /// Stamps `inputs` and the `guards` (outputs the step left in caches, checked so a cleaned
     /// cache reruns it). An input modified at or after `since` makes the record dirty.
     pub fn take(inputs: &Inputs, guards: &[PathBuf], since: SystemTime, walk: &Walk) -> Self {
+        let fs = &walk.fs;
         let mut entries = Vec::new();
         let mut racy = false;
         let all = inputs
@@ -308,13 +313,13 @@ impl Stamps {
                     let moved = walk.listing_moved(path, listing, since);
                     (Stamp::Dir(listing), moved)
                 }
-                Kind::File => (Stamp::file(path), is_newer(path, since)),
+                Kind::File => (Stamp::file(fs, path), is_newer(fs, path, since)),
             };
             racy |= moved;
             entries.push((path.clone(), kind, stamp));
         }
         for path in guards {
-            entries.push((path.clone(), Kind::File, Stamp::File(meta(path), None)));
+            entries.push((path.clone(), Kind::File, Stamp::File(meta(fs, path), None)));
         }
         Self { entries, racy }
     }
@@ -471,15 +476,14 @@ mod tests {
 
     #[test]
     fn inputs_changed_during_or_after_a_run_are_stale() {
-        let dir = std::env::temp_dir().join(format!("trug-stamp-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
+        let fs = &crate::testing::memory();
+        let dir = crate::testing::temp(fs, "stale");
+        fs.create_dir_all(dir.join("tree/sub")).unwrap();
         let old = SystemTime::now() - std::time::Duration::from_secs(60);
         for name in ["a", "b", "gone", "tree/c", "tree/sub/d"] {
-            std::fs::write(dir.join(name), name).unwrap();
-            let file = std::fs::File::options()
-                .write(true)
-                .open(dir.join(name))
+            fs.write(dir.join(name), name).unwrap();
+            let file = fs
+                .open_with(dir.join(name), terrarium::OpenOptions::new().write(true))
                 .unwrap();
             file.set_modified(old).unwrap();
         }
@@ -490,18 +494,18 @@ mod tests {
         };
         let stale = |slot: &mut Slot<()>| {
             let mut stale = BTreeSet::new();
-            slot.stale(&walk(), old, &mut stale);
+            slot.stale(&walk(fs), old, &mut stale);
             stale
         };
         for ok in [true, false] {
             let mut slot = Slot::default();
             let result = slot.run(
                 [0; 32],
-                &walk(),
+                &walk(fs),
                 |seen| {
                     seen.inputs = inputs.clone();
                     if !ok {
-                        std::fs::write(dir.join("a"), "during").unwrap();
+                        fs.write(dir.join("a"), "during").unwrap();
                     }
                     ok.then_some(()).ok_or(())
                 },
@@ -510,20 +514,20 @@ mod tests {
             assert_eq!(result.is_ok(), ok);
             if ok {
                 assert!(stale(&mut slot).is_empty());
-                std::fs::write(dir.join("b"), "after").unwrap();
-                std::fs::write(dir.join("tree/sub/d"), "after").unwrap();
-                std::fs::remove_file(dir.join("gone")).unwrap();
+                fs.write(dir.join("b"), "after").unwrap();
+                fs.write(dir.join("tree/sub/d"), "after").unwrap();
+                fs.remove_file(dir.join("gone")).unwrap();
                 let after = ["b", "gone", "tree/sub/d"].map(|name| dir.join(name));
                 assert_eq!(stale(&mut slot), after.into());
             } else {
                 assert!(stale(&mut slot).contains(&dir.join("a")));
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn walk() -> Walk {
+    fn walk(fs: &Filesystem) -> Walk {
         Walk {
+            fs: fs.clone(),
             skip: Vec::new(),
             staging_prefix: ".dist.trug-".into(),
             beside: None,
@@ -532,41 +536,36 @@ mod tests {
 
     #[test]
     fn staging_beside_a_listed_directory_changes_nothing() {
-        let dir = std::env::temp_dir().join(format!("trug-stamp-beside-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let fs = &crate::testing::memory();
+        let dir = crate::testing::temp(fs, "beside");
         // As dist's directory is given to it.
-        let dir = crate::dist::real(&dir);
-        std::fs::write(dir.join("a.scss"), "").unwrap();
+        let dir = crate::dist::real(fs, &dir);
+        fs.write(dir.join("a.scss"), "").unwrap();
         let inputs = Inputs {
             dirs: [dir.clone()].into(),
             ..Inputs::new()
         };
         let since = SystemTime::now() - RACY_MARGIN;
-        std::fs::create_dir(dir.join(".dist.trug-staging-1")).unwrap();
-        let mut walk = walk();
+        crate::files::create_dir(fs, dir.join(".dist.trug-staging-1")).unwrap();
+        let mut walk = walk(fs);
         walk.start_beside(&dir);
         let mut stamps = Stamps::take(&inputs, &[], since, &walk);
         assert!(!stamps.changed(&walk));
-        std::fs::remove_dir(dir.join(".dist.trug-staging-1")).unwrap();
+        fs.remove_dir(dir.join(".dist.trug-staging-1")).unwrap();
         assert!(!stamps.changed(&walk));
 
         // Another name which appears after the start, or after the step, does count.
-        std::fs::write(dir.join("b.scss"), "").unwrap();
+        fs.write(dir.join("b.scss"), "").unwrap();
         assert!(stamps.changed(&walk));
         let mut stamps = Stamps::take(&inputs, &[], since, &walk);
         assert!(stamps.changed(&walk));
         // In any other directory only the time tells.
         walk.beside = None;
         assert!(Stamps::take(&inputs, &[], since, &walk).changed(&walk));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trug-stamp-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(fs: &Filesystem, name: &str) -> PathBuf {
+        crate::testing::temp(fs, name)
     }
 
     fn key() -> Hash {
@@ -574,17 +573,23 @@ mod tests {
     }
 
     /// A slot whose one run read `inputs`, written before it started.
-    fn ran_once(inputs: Inputs) -> Slot<u32> {
+    fn ran_once(fs: &Filesystem, inputs: Inputs) -> Slot<u32> {
         std::thread::sleep(RACY_MARGIN.saturating_mul(2));
         let mut slot = Slot::default();
-        ran(&mut slot, inputs, false, Ok(1));
+        ran(fs, &mut slot, inputs, false, Ok(1));
         slot
     }
 
-    fn ran(slot: &mut Slot<u32>, inputs: Inputs, unknown: bool, result: Result<u32, ()>) {
+    fn ran(
+        fs: &Filesystem,
+        slot: &mut Slot<u32>,
+        inputs: Inputs,
+        unknown: bool,
+        result: Result<u32, ()>,
+    ) {
         let _ = slot.run(
             key(),
-            &walk(),
+            &walk(fs),
             |seen| {
                 seen.inputs = inputs;
                 seen.unknown = unknown;
@@ -596,64 +601,79 @@ mod tests {
 
     #[test]
     fn files_are_checked_by_contents_behind_their_metadata() {
-        let dir = temp("files");
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "files");
         let file = dir.join("a.scss");
-        std::fs::write(&file, "a").unwrap();
-        let mut slot = ran_once(Inputs {
-            files: [file.clone(), dir.join("missing.scss")].into(),
-            ..Inputs::default()
-        });
-        assert!(slot.reuse(&key(), &walk()).is_some());
-        assert!(slot.reuse(&Key::new("other").finish(), &walk()).is_none());
+        fs.write(&file, "a").unwrap();
+        let mut slot = ran_once(
+            fs,
+            Inputs {
+                files: [file.clone(), dir.join("missing.scss")].into(),
+                ..Inputs::default()
+            },
+        );
+        assert!(slot.reuse(&key(), &walk(fs)).is_some());
+        assert!(slot.reuse(&Key::new("other").finish(), &walk(fs)).is_none());
         // Rewritten with the same contents: a new inode and mtime, still clean.
-        std::fs::remove_file(&file).unwrap();
-        std::fs::write(&file, "a").unwrap();
-        assert!(slot.reuse(&key(), &walk()).is_some());
+        fs.remove_file(&file).unwrap();
+        fs.write(&file, "a").unwrap();
+        assert!(slot.reuse(&key(), &walk(fs)).is_some());
         // Edited within the same clock tick: neither its length nor its mtime moves.
-        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-        std::fs::write(&file, "b").unwrap();
-        let edited = std::fs::File::options().write(true).open(&file).unwrap();
+        let mtime = fs.metadata(&file).unwrap().modified().unwrap();
+        fs.write(&file, "b").unwrap();
+        let edited = fs
+            .open_with(&file, terrarium::OpenOptions::new().write(true))
+            .unwrap();
         edited.set_modified(mtime).unwrap();
         drop(edited);
-        assert!(slot.reuse(&key(), &walk()).is_none());
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
         // A missing file that appears.
-        let mut slot = ran_once(Inputs {
-            files: [dir.join("missing.scss")].into(),
-            ..Inputs::default()
-        });
-        assert!(slot.reuse(&key(), &walk()).is_some());
-        std::fs::write(dir.join("missing.scss"), "").unwrap();
-        assert!(slot.reuse(&key(), &walk()).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let mut slot = ran_once(
+            fs,
+            Inputs {
+                files: [dir.join("missing.scss")].into(),
+                ..Inputs::default()
+            },
+        );
+        assert!(slot.reuse(&key(), &walk(fs)).is_some());
+        fs.write(dir.join("missing.scss"), "").unwrap();
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
     }
 
     #[test]
     fn dirs_are_checked_by_names_and_trees_by_everything_below() {
-        let dir = temp("dirs");
-        std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
-        std::fs::write(dir.join("tree/sub/a.txt"), "a").unwrap();
-        let mut listed = ran_once(Inputs {
-            dirs: [dir.clone()].into(),
-            ..Inputs::default()
-        });
-        let mut tree = ran_once(Inputs {
-            trees: [dir.join("tree")].into(),
-            ..Inputs::default()
-        });
-        assert!(tree.reuse(&key(), &walk()).is_some());
-        std::fs::write(dir.join("tree/sub/a.txt"), "changed").unwrap();
-        assert!(listed.reuse(&key(), &walk()).is_some());
-        assert!(tree.reuse(&key(), &walk()).is_none());
-        std::fs::write(dir.join("new.txt"), "").unwrap();
-        assert!(listed.reuse(&key(), &walk()).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "dirs");
+        fs.create_dir_all(dir.join("tree/sub")).unwrap();
+        fs.write(dir.join("tree/sub/a.txt"), "a").unwrap();
+        let mut listed = ran_once(
+            fs,
+            Inputs {
+                dirs: [dir.clone()].into(),
+                ..Inputs::default()
+            },
+        );
+        let mut tree = ran_once(
+            fs,
+            Inputs {
+                trees: [dir.join("tree")].into(),
+                ..Inputs::default()
+            },
+        );
+        assert!(tree.reuse(&key(), &walk(fs)).is_some());
+        fs.write(dir.join("tree/sub/a.txt"), "changed").unwrap();
+        assert!(listed.reuse(&key(), &walk(fs)).is_some());
+        assert!(tree.reuse(&key(), &walk(fs)).is_none());
+        fs.write(dir.join("new.txt"), "").unwrap();
+        assert!(listed.reuse(&key(), &walk(fs)).is_none());
     }
 
     #[test]
     fn trees_are_racy_by_what_they_walk_not_their_root() {
-        let dir = temp("racy-tree");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("sub/a.txt"), "a").unwrap();
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "racy-tree");
+        fs.create_dir_all(dir.join("sub")).unwrap();
+        fs.write(dir.join("sub/a.txt"), "a").unwrap();
         std::thread::sleep(RACY_MARGIN.saturating_mul(2));
         let inputs = Inputs {
             trees: [dir.clone()].into(),
@@ -662,7 +682,7 @@ mod tests {
         let run = |slot: &mut Slot<u32>, during: &dyn Fn()| {
             let _ = slot.run(
                 key(),
-                &walk(),
+                &walk(fs),
                 |seen| {
                     during();
                     seen.inputs = inputs.clone();
@@ -675,29 +695,27 @@ mod tests {
         let mut slot = Slot::default();
         run(&mut slot, &|| {
             let staging = dir.join(".dist.trug-1");
-            std::fs::create_dir(&staging).unwrap();
-            std::fs::remove_dir(&staging).unwrap();
+            crate::files::create_dir(fs, &staging).unwrap();
+            fs.remove_dir(&staging).unwrap();
         });
-        assert!(slot.reuse(&key(), &walk()).is_some());
+        assert!(slot.reuse(&key(), &walk(fs)).is_some());
         // A file added below it, or one removed, is racy.
         std::thread::sleep(RACY_MARGIN.saturating_mul(2));
-        run(&mut slot, &|| {
-            std::fs::write(dir.join("sub/b.txt"), "b").unwrap()
-        });
-        assert!(slot.reuse(&key(), &walk()).is_none());
+        run(&mut slot, &|| fs.write(dir.join("sub/b.txt"), "b").unwrap());
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
         std::thread::sleep(RACY_MARGIN.saturating_mul(2));
         run(&mut slot, &|| {
-            std::fs::remove_file(dir.join("sub/b.txt")).unwrap()
+            fs.remove_file(dir.join("sub/b.txt")).unwrap()
         });
-        assert!(slot.reuse(&key(), &walk()).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
     }
 
     #[test]
     fn racy_unknown_and_failed_records_rerun() {
-        let dir = temp("racy");
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "racy");
         let a = dir.join("a");
-        std::fs::write(&a, "a").unwrap();
+        fs.write(&a, "a").unwrap();
         let inputs = Inputs {
             files: [a.clone()].into(),
             ..Inputs::default()
@@ -706,30 +724,29 @@ mod tests {
         let mut slot = Slot::default();
         let _ = slot.run(
             key(),
-            &walk(),
+            &walk(fs),
             |seen| {
-                std::fs::write(&a, "b")?;
+                fs.write(&a, "b")?;
                 seen.inputs = inputs.clone();
                 Ok::<_, std::io::Error>(1)
             },
             |_| [0; 32],
         );
-        assert!(slot.reuse(&key(), &walk()).is_none());
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
         std::thread::sleep(RACY_MARGIN.saturating_mul(2));
-        ran(&mut slot, inputs.clone(), true, Ok(1));
-        assert!(slot.reuse(&key(), &walk()).is_none());
-        ran(&mut slot, inputs.clone(), false, Ok(1));
-        assert_eq!(slot.reuse(&key(), &walk()), Some((1, [0; 32])));
+        ran(fs, &mut slot, inputs.clone(), true, Ok(1));
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
+        ran(fs, &mut slot, inputs.clone(), false, Ok(1));
+        assert_eq!(slot.reuse(&key(), &walk(fs)), Some((1, [0; 32])));
         // A failure keeps watching what the good run read.
         let b = Inputs {
             files: [dir.join("b")].into(),
             ..Inputs::default()
         };
-        ran(&mut slot, b, false, Err(()));
-        assert!(slot.reuse(&key(), &walk()).is_none());
+        ran(fs, &mut slot, b, false, Err(()));
+        assert!(slot.reuse(&key(), &walk(fs)).is_none());
         let mut watched = Inputs::new();
         slot.add_inputs(&mut watched);
         assert_eq!(watched.files, [a, dir.join("b")].into());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

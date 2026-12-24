@@ -171,6 +171,7 @@ pub mod classes;
 pub mod config;
 mod depinfo;
 pub mod dist;
+mod files;
 pub mod hooks;
 pub mod html;
 pub mod importer;
@@ -188,6 +189,8 @@ mod source;
 mod stage;
 mod stamp;
 pub mod stop;
+#[cfg(test)]
+mod testing;
 mod tools;
 pub mod update;
 pub mod watch;
@@ -197,6 +200,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use terrarium::Filesystem;
 
 pub use importer::PackageImporter;
 pub use inputs::Inputs;
@@ -344,7 +348,10 @@ fn compile_entry(
     source_map: bool,
     reporter: &Reporter,
 ) -> Result<Compiled, Error> {
-    let source = std::fs::read_to_string(entry).map_err(|e| Error::Io(entry.to_owned(), e))?;
+    let source = importer
+        .fs
+        .read_to_string(entry)
+        .map_err(|e| Error::Io(entry.to_owned(), e))?;
     let url = entry.to_string_lossy();
     let options = sasso::Options::new()
         .with_importer(importer)
@@ -382,17 +389,18 @@ fn warn_handler(reporter: Reporter) -> sasso::WarnHandler {
 
 /// Writes `contents` to `path` through a temporary file beside it, so a reader
 /// never sees a partial file and a failed write leaves the old one.
-pub fn write_atomic(path: &Path, contents: &str) -> Result<(), Error> {
+pub fn write_atomic(fs: &Filesystem, path: &Path, contents: &str) -> Result<(), Error> {
     let io = |e| Error::Io(path.to_owned(), e);
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(io)?;
+        fs.create_dir_all(dir).map_err(io)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".trug-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, contents).map_err(|e| Error::Io(tmp.clone(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+    fs.write(&tmp, contents)
+        .map_err(|e| Error::Io(tmp.clone(), e))?;
+    fs.rename(&tmp, path).map_err(|e| {
+        let _ = fs.remove_file(&tmp);
         io(e)
     })
 }

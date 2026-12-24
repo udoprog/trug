@@ -304,6 +304,7 @@ fn a_failed_build_reports_the_styles_it_read_before_the_error() {
     )
     .unwrap();
     let request = trug::build::BuildRequest {
+        fs: terrarium::Real.into(),
         config: trug::config::Config::default(),
         root: dir.clone(),
         query: query("app"),

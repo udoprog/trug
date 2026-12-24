@@ -22,6 +22,8 @@ use std::sync::Arc;
 
 use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
+use terrarium::Filesystem;
+
 use crate::class_module::ClassModule;
 use crate::classes::{matches, selector_list};
 use crate::config::Style;
@@ -109,6 +111,7 @@ impl Pruner {
     /// the app's (its generated `[style] classes`), `page` its HTML.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        fs: &Filesystem,
         metadata: &Metadata,
         packages: &Packages,
         app: Option<&str>,
@@ -135,7 +138,7 @@ impl Pruner {
             if let Some(target) = target {
                 let root = target.src_path.as_std_path();
                 if let Some(dir) = root.parent() {
-                    lib_files.push((dir.to_owned(), canonical(root)));
+                    lib_files.push((dir.to_owned(), canonical(fs, root)));
                 }
             }
             ids.insert(package.id.as_str());
@@ -147,13 +150,15 @@ impl Pruner {
 
         let error = |e: crate::source::ReadError| e.to_string();
         let mut sources = Sources::default();
-        let module_files = class_module_files(&libraries);
+        let module_files = class_module_files(fs, &libraries);
         let mut modules = Vec::new();
         for path in &module_files {
-            modules.push((Role::ClassModule, sources.file(path).map_err(error)?));
+            modules.push((Role::ClassModule, sources.file(fs, path).map_err(error)?));
         }
         for (dir, root) in &lib_files {
-            let files = sources.under(std::slice::from_ref(dir)).map_err(error)?;
+            let files = sources
+                .under(fs, std::slice::from_ref(dir))
+                .map_err(error)?;
             let tree = module_tree(root, &files);
             for (file, source) in files {
                 if module_files.contains(&file) {
@@ -170,15 +175,16 @@ impl Pruner {
             }
         }
 
-        let skip = skip.map(canonical);
+        let skip = skip.map(|path| canonical(fs, path));
         let mut roots = roots.to_vec();
         roots.extend(between(metadata, app, &ids));
-        let mut files = sources.under(&roots).map_err(error)?;
+        let mut files = sources.under(fs, &roots).map_err(error)?;
         files.retain(|file, _| skip.as_ref() != Some(file) && !module_files.contains(file));
         let mut app: Vec<Arc<Source>> = files.into_values().collect();
         let page = crate::inputs::absolute(page);
-        let html =
-            std::fs::read_to_string(&page).map_err(|e| format!("{}: {e}", page.display()))?;
+        let html = fs
+            .read_to_string(&page)
+            .map_err(|e| format!("{}: {e}", page.display()))?;
         sources.inputs.files.insert(page);
         let page = crate::html::written(&html);
         app.push(Arc::new(Source::writing(&page.classes)));

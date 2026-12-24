@@ -117,11 +117,12 @@ pub(crate) fn analyze(name: &str, module: &ClassModule, styled: BTreeSet<String>
 /// The library check, when there is a `Cargo.toml` (`--manifest-path`, else beside
 /// `Trug.toml`); `None` without one, so the caller reports the missing page.
 pub(crate) fn check(request: &BuildRequest) -> Result<Option<Report>, Error> {
+    let fs = &request.fs;
     let manifest = match &request.query.manifest_path {
         Some(path) => path.clone(),
         None => request.root.join("Cargo.toml"),
     };
-    if !manifest.is_file() {
+    if !fs.is_file(&manifest) {
         return Ok(None);
     }
     let target = request.config.paths(&request.root).target;
@@ -134,7 +135,7 @@ pub(crate) fn check(request: &BuildRequest) -> Result<Option<Report>, Error> {
     let metadata = query
         .metadata()
         .map_err(|e| Error::Build(crate::build::Error::Packages(e)))?;
-    let package = super::package_of(&metadata, &manifest).ok_or_else(|| {
+    let package = super::package_of(fs, &metadata, &manifest).ok_or_else(|| {
         Error::Config(format!(
             "{}: not a package in `cargo metadata`",
             manifest.display()
@@ -153,8 +154,9 @@ pub(crate) fn check(request: &BuildRequest) -> Result<Option<Report>, Error> {
     let style = packages.get(&package.id.repr).ok_or_else(no_module)?;
     let module = style.classes.as_ref().ok_or_else(no_module)?;
 
-    let importer =
-        crate::PackageImporter::new(packages.clone(), Vec::new()).with_app(Some(&package.id.repr));
+    let importer = crate::PackageImporter::new(packages.clone(), Vec::new())
+        .with_app(Some(&package.id.repr))
+        .with_filesystem(fs);
     let mut inputs = crate::Inputs::new();
     let compiled = crate::compile_with_importer(
         &style.entry,

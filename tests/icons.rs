@@ -73,6 +73,7 @@ fn app(name: &str, entry: &str) -> PathBuf {
 
 fn request(app: &Path) -> BuildRequest {
     BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::load(&app.join("Trug.toml")).unwrap(),
         root: app.to_owned(),
         query: Query {

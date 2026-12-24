@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 use cargo_metadata::{Metadata, Package, Target, TargetKind};
 
+use terrarium::Filesystem;
+
 use crate::build::BuildRequest;
 use crate::class_module::ClassModule;
 use crate::classes::{const_name, escape, matches};
@@ -218,8 +220,9 @@ pub struct Omitted {
 /// its Rust sources. Without a page, in a library declaring a class module, it checks the
 /// library's module against its stylesheets instead; see [`library`].
 pub fn check(request: &BuildRequest) -> Result<Report, Error> {
+    let fs = &request.fs;
     let target = request.config.paths(&request.root).target;
-    if !target.exists()
+    if !fs.exists(&target)
         && let Some(report) = library::check(request)?
     {
         return Ok(report);
@@ -230,6 +233,7 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     let style = &request.config.style;
 
     let roots = rust_roots(
+        fs,
         &request.root,
         style,
         scanned.manifest.as_deref(),
@@ -238,8 +242,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
 
     // The generated file names every class; it writes none of them.
     let generated = generated(style, scanned.manifest.as_deref());
-    let skip = generated.as_deref().map(canonical);
-    let found = sources.under(&roots)?;
+    let skip = generated.as_deref().map(|path| canonical(fs, path));
+    let found = sources.under(fs, &roots)?;
     // A library's class module names its classes; it writes none of them.
     let libraries: Vec<&ClassModule> = scanned
         .packages
@@ -248,8 +252,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         .filter(|package| Some(&package.id) != scanned.app.as_ref())
         .filter_map(|package| package.classes.as_ref())
         .collect();
-    let modules = class_module_files(&libraries);
-    let root = canonical(&request.root);
+    let modules = class_module_files(fs, &libraries);
+    let root = canonical(fs, &request.root);
     let mut files = Vec::new();
     let mut writers = Vec::new();
     for (file, source) in &found {
@@ -292,7 +296,9 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     report.pruned = scanned.pruned.iter().cloned().collect();
     let mut sass = Vec::new();
     for path in &scanned.sources {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(path.clone(), e))?;
+        let text = fs
+            .read_to_string(path)
+            .map_err(|e| Error::Io(path.clone(), e))?;
         let shown = path
             .strip_prefix(&root)
             .or_else(|_| path.strip_prefix(crate::inputs::absolute(&request.root)))
@@ -304,7 +310,7 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
     // (path, registry or git): read its libraries for the `undefined` finding only.
     let mut shipped = BTreeMap::new();
     if let (Some(packages), Some(metadata)) = (&scanned.packages, scanned.metadata.as_deref()) {
-        shipped = sources.under(&style_package_dirs(metadata, packages))?;
+        shipped = sources.under(fs, &style_package_dirs(metadata, packages))?;
         shipped.retain(|file, _| !found.contains_key(file));
     }
     let codes: Vec<&str> = files
@@ -339,7 +345,8 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
         // A class it cannot name is the build's error, and `without_prefix` here.
         if let Ok(contents) =
             crate::classes::render(scanned.classes.iter().map(String::as_str), &naming)
-            && !std::fs::read_to_string(&generated)
+            && !fs
+                .read_to_string(&generated)
                 .is_ok_and(|text| crate::classes::class_part(&text) == contents)
         {
             report.stale_file = Some(path.to_owned());
@@ -351,6 +358,7 @@ pub fn check(request: &BuildRequest) -> Result<Report, Error> {
 /// The Rust the app writes classes in: its package's lib and bin targets' directories,
 /// `[style] sources` (under `root`) and the libraries of `[style] crates`.
 pub(crate) fn rust_roots(
+    fs: &Filesystem,
     root: &Path,
     style: &Style,
     manifest: Option<&Path>,
@@ -358,7 +366,7 @@ pub(crate) fn rust_roots(
 ) -> Result<Vec<PathBuf>, Error> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let (Some(manifest), Some(metadata)) = (manifest, metadata) {
-        let package = package_of(metadata, manifest).ok_or_else(|| {
+        let package = package_of(fs, metadata, manifest).ok_or_else(|| {
             Error::Config(format!(
                 "{}: not a package in `cargo metadata`",
                 manifest.display()
@@ -418,12 +426,12 @@ pub(crate) fn is_lib(target: &Target) -> bool {
     })
 }
 
-fn package_of<'m>(metadata: &'m Metadata, manifest: &Path) -> Option<&'m Package> {
-    let manifest = canonical(manifest);
+fn package_of<'m>(fs: &Filesystem, metadata: &'m Metadata, manifest: &Path) -> Option<&'m Package> {
+    let manifest = canonical(fs, manifest);
     metadata
         .packages
         .iter()
-        .find(|p| canonical(p.manifest_path.as_std_path()) == manifest)
+        .find(|p| canonical(fs, p.manifest_path.as_std_path()) == manifest)
 }
 
 /// The directory of each library root of `packages`.

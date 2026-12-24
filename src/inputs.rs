@@ -1,5 +1,7 @@
 //! What build steps read: the paths `trug serve` watches.
 
+use terrarium::Filesystem;
+
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,17 +44,17 @@ impl Inputs {
     /// one tree; the rest is listed down to what is pruned, so build output, worktrees and
     /// other ignored paths inside a path dependency are neither watched nor stamped. A new
     /// entry beside a pruned one counts from the next build, which lists the package again.
-    pub fn add_package(&mut self, dir: &Path, skip: &[&Path]) {
-        let git = crate::watch::GitIgnore::default();
+    pub fn add_package(&mut self, fs: &Filesystem, dir: &Path, skip: &[&Path]) {
+        let git = crate::watch::GitIgnore::new(fs.clone());
         let target = dir.join("target");
         let pruned = |path: &Path, is_dir: bool| {
             path == target
                 || skip.contains(&path)
                 || path.file_name().is_some_and(|n| n == ".git")
-                || (is_dir && path.join("Cargo.toml").is_file())
+                || (is_dir && fs.is_file(path.join("Cargo.toml")))
                 || git.is_ignored(path)
         };
-        if package_entries(dir, &pruned, self) {
+        if package_entries(fs, dir, &pruned, self) {
             self.trees.insert(dir.to_owned());
         }
     }
@@ -60,8 +62,13 @@ impl Inputs {
 
 /// Adds what of `dir` `pruned` leaves to `inputs`; when it prunes nothing, adds nothing and
 /// returns true, so the caller takes `dir` whole.
-fn package_entries(dir: &Path, pruned: &impl Fn(&Path, bool) -> bool, inputs: &mut Inputs) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn package_entries(
+    fs: &Filesystem,
+    dir: &Path,
+    pruned: &impl Fn(&Path, bool) -> bool,
+    inputs: &mut Inputs,
+) -> bool {
+    let Ok(entries) = fs.read_dir(dir) else {
         return true;
     };
     let mut kept = Inputs::new();
@@ -73,7 +80,7 @@ fn package_entries(dir: &Path, pruned: &impl Fn(&Path, bool) -> bool, inputs: &m
             whole = false;
         } else if !is_dir {
             kept.files.insert(path);
-        } else if package_entries(&path, pruned, &mut kept) {
+        } else if package_entries(fs, &path, pruned, &mut kept) {
             kept.trees.insert(path);
         } else {
             whole = false;
@@ -117,12 +124,12 @@ mod tests {
 
     #[test]
     fn a_package_leaves_out_build_output_ignored_paths_and_nested_packages() {
-        let dir = std::env::temp_dir().join(format!("trug-inputs-package-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let fs = &crate::testing::memory();
+        let dir = crate::testing::temp(fs, "inputs-package");
         let write = |path: &str| {
             let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, "").unwrap();
         };
         for path in [
             ".git/HEAD",
@@ -144,10 +151,12 @@ mod tests {
         ] {
             write(path);
         }
-        std::fs::write(dir.join(".gitignore"), "/build\nstyle/gen.css\n").unwrap();
-        std::fs::write(dir.join(".git/info/exclude"), "/.kanban/slots/\n").unwrap();
+        fs.write(dir.join(".gitignore"), "/build\nstyle/gen.css\n")
+            .unwrap();
+        fs.write(dir.join(".git/info/exclude"), "/.kanban/slots/\n")
+            .unwrap();
         let mut inputs = Inputs::new();
-        inputs.add_package(&dir, &[&dir.join("build")]);
+        inputs.add_package(fs, &dir, &[&dir.join("build")]);
         let set = |list: &[&str]| list.iter().map(|p| dir.join(p)).collect::<BTreeSet<_>>();
         assert_eq!(
             inputs.files,
@@ -165,10 +174,9 @@ mod tests {
 
         // Nothing pruned: the package is one tree.
         let mut whole = Inputs::new();
-        whole.add_package(&dir.join("src"), &[]);
+        whole.add_package(fs, &dir.join("src"), &[]);
         assert_eq!(whole.trees, set(&["src"]));
         assert!(whole.files.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

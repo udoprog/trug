@@ -1,5 +1,7 @@
 //! Cargo's dep-info (`.d`) files: the sources and `rerun-if-changed` paths behind an artifact.
 
+use terrarium::Filesystem;
+
 use std::path::{Path, PathBuf};
 
 /// The prerequisites of every rule in a dep-info file, in order; targets are left out.
@@ -57,8 +59,13 @@ fn end_word(word: &mut String, in_target: bool, out: &mut Vec<PathBuf>) {
 
 /// The dep-info file cargo writes beside `artifact`, its prerequisites made absolute against
 /// `base` and those under any of `dropped` left out. `None` when there is none to read.
-pub fn read(artifact: &Path, base: &Path, dropped: &[&Path]) -> Option<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(artifact.with_extension("d")).ok()?;
+pub fn read(
+    fs: &Filesystem,
+    artifact: &Path,
+    base: &Path,
+    dropped: &[&Path],
+) -> Option<Vec<PathBuf>> {
+    let text = fs.read_to_string(artifact.with_extension("d")).ok()?;
     Some(
         parse(&text)
             .into_iter()
@@ -101,20 +108,23 @@ mod tests {
 
     #[test]
     fn reads_beside_the_artifact_and_drops_paths() {
-        let dir = std::env::temp_dir().join(format!("trug-depinfo-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
+        let fs = &crate::testing::memory();
+        let dir = crate::testing::temp(fs, "depinfo");
+        fs.write(
             dir.join("app.d"),
             "app.wasm: src/lib.rs /target/out/gen.rs /home/.cargo/registry/x.rs\n",
         )
         .unwrap();
         let found = read(
+            fs,
             &dir.join("app.wasm"),
             Path::new("/ws"),
             &[Path::new("/target"), Path::new("/home/.cargo")],
         );
         assert_eq!(found, Some(vec![PathBuf::from("/ws/src/lib.rs")]));
-        assert_eq!(read(&dir.join("none.wasm"), Path::new("/ws"), &[]), None);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            read(fs, &dir.join("none.wasm"), Path::new("/ws"), &[]),
+            None
+        );
     }
 }

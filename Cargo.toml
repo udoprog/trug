@@ -48,6 +48,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 tar = { version = "0.4.47", default-features = false }
+terrarium = "0.10.1"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "fs", "macros", "signal", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 toml = "1.2.3"
@@ -61,7 +62,6 @@ trug-module = { path = "crates/trug-module" }
 wat = "1.264.0"
 
 [target."cfg(windows)".dependencies]
-same-file = "1.0.6"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [profile.dev]

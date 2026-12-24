@@ -12,6 +12,8 @@ use fanfare::{App, Stream};
 use trug::build::{OutputKind, Report, StepId};
 use trug::{Event, Reporter};
 
+use terrarium::Filesystem;
+
 use crate::json::{Json, Message, Proxy};
 
 /// Files and directories larger than this are not gzipped for the summary.
@@ -161,13 +163,13 @@ pub(crate) fn reused(steps: &[StepId]) -> String {
 }
 
 /// The gzipped size of each of `report`'s files, gzipped in parallel.
-pub(crate) fn gzip_sizes(report: &Report) -> Vec<Option<u64>> {
+pub(crate) fn gzip_sizes(fs: &Filesystem, report: &Report) -> Vec<Option<u64>> {
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
-    gzip_sizes_on(threads, report)
+    gzip_sizes_on(fs, threads, report)
 }
 
 /// [`gzip_sizes`] on this thread and as many others, up to `threads`, as can be started.
-fn gzip_sizes_on(threads: usize, report: &Report) -> Vec<Option<u64>> {
+fn gzip_sizes_on(fs: &Filesystem, threads: usize, report: &Report) -> Vec<Option<u64>> {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut sizes = Vec::new();
@@ -176,7 +178,10 @@ fn gzip_sizes_on(threads: usize, report: &Report) -> Vec<Option<u64>> {
             let Some(file) = report.files.get(index) else {
                 return sizes;
             };
-            sizes.push((index, gzip_size(&report.dist.join(&file.path), file.size)));
+            sizes.push((
+                index,
+                gzip_size(fs, &report.dist.join(&file.path), file.size),
+            ));
         }
     };
     let mut sizes = vec![None; report.files.len()];
@@ -212,20 +217,20 @@ pub(crate) fn kind(kind: OutputKind) -> &'static str {
 }
 
 /// The gzipped size of the file at `path`, or of each file below it summed.
-fn gzip_size(path: &Path, size: u64) -> Option<u64> {
+fn gzip_size(fs: &Filesystem, path: &Path, size: u64) -> Option<u64> {
     if size > GZIP_LIMIT {
         return None;
     }
-    if path.is_dir() {
+    if fs.is_dir(path) {
         let mut total = 0;
-        for entry in std::fs::read_dir(path).ok()? {
+        for entry in fs.read_dir(path).ok()? {
             let entry = entry.ok()?;
             let len = entry.metadata().ok()?.len();
-            total = gzip_size(&entry.path(), len)?.saturating_add(total);
+            total = gzip_size(fs, &entry.path(), len)?.saturating_add(total);
         }
         return Some(total);
     }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = fs.read(path).ok()?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&bytes).ok()?;
     Some(encoder.finish().ok()?.len() as u64)
@@ -295,10 +300,10 @@ mod tests {
 
     #[test]
     fn files_are_gzipped_on_any_number_of_threads() {
-        let dist = std::env::temp_dir().join(format!("trug-gzip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dist);
-        std::fs::create_dir_all(dist.join("assets")).unwrap();
-        std::fs::write(dist.join("assets/a"), "a").unwrap();
+        let fs = &crate::testing::memory();
+        let dist = crate::testing::temp(fs, "gzip");
+        fs.create_dir_all(dist.join("assets")).unwrap();
+        fs.write(dist.join("assets/a"), "a").unwrap();
         let file = |path: &str, size| trug::build::Output {
             path: path.into(),
             kind: OutputKind::File,
@@ -312,7 +317,7 @@ mod tests {
         let mut expected = vec![Some(21), None, None];
         for n in 0..40 {
             let name = n.to_string();
-            std::fs::write(dist.join(&name), "").unwrap();
+            fs.write(dist.join(&name), "").unwrap();
             files.push(file(&name, 0));
             expected.push(Some(20));
         }
@@ -322,10 +327,9 @@ mod tests {
             ..Report::default()
         };
         for threads in [0, 1, 3, 100] {
-            assert_eq!(gzip_sizes_on(threads, &report), expected, "{threads}");
+            assert_eq!(gzip_sizes_on(fs, threads, &report), expected, "{threads}");
         }
-        assert_eq!(gzip_sizes(&report), expected);
-        std::fs::remove_dir_all(&dist).unwrap();
+        assert_eq!(gzip_sizes(fs, &report), expected);
     }
 
     #[test]

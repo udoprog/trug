@@ -7,6 +7,8 @@
 //!
 //! A class is its name, as Rust and HTML write it: `sm:p-4` for the selector `.sm\:p-4`.
 
+use terrarium::Filesystem;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -187,8 +189,9 @@ pub fn class_part(text: &str) -> &str {
 }
 
 /// Whether `path` already holds `contents`.
-pub fn is_fresh(path: &Path, contents: &str) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| bytes == contents.as_bytes())
+pub fn is_fresh(fs: &Filesystem, path: &Path, contents: &str) -> bool {
+    fs.read(path)
+        .is_ok_and(|bytes| bytes == contents.as_bytes())
 }
 
 /// Where `[style] classes = true` writes, relative to the app's package directory.

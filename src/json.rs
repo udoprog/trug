@@ -289,7 +289,7 @@ impl Json {
     /// `build_finished` with what `report` holds; gzips the outputs as the summary does.
     pub fn finished(&self, report: &Report, release: bool, took: Duration) {
         self.set_failed_step(None);
-        let gzips = crate::term::gzip_sizes(report);
+        let gzips = crate::term::gzip_sizes(&terrarium::Real.into(), report);
         let outputs = report
             .files
             .iter()

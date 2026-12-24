@@ -4,6 +4,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+use terrarium::Filesystem;
+
 use crate::inputs::{Inputs, normalize};
 
 const SASS: &[&str] = &["scss", "sass"];
@@ -39,8 +41,8 @@ impl Target {
 
     /// Adds the directories [`Target::find`] looks in to `inputs`: where a new file could
     /// change what it finds.
-    pub(crate) fn add_inputs(&self, inputs: &mut Inputs) {
-        if self.path.is_dir() {
+    pub(crate) fn add_inputs(&self, fs: &Filesystem, inputs: &mut Inputs) {
+        if fs.is_dir(&self.path) {
             inputs.dirs.insert(self.path.clone());
         }
         if let Some(dir) = self.path.parent() {
@@ -64,6 +66,7 @@ impl Target {
     /// to `miscased`.
     pub(crate) fn find(
         &self,
+        fs: &Filesystem,
         from_import: bool,
         miscased: &mut Vec<Miscased>,
     ) -> Result<Option<PathBuf>, Ambiguous> {
@@ -93,10 +96,10 @@ impl Target {
             for extension in extensions {
                 for partial in ["_", ""] {
                     let path = dir.join(format!("{partial}{stem}{suffix}.{extension}"));
-                    if !path.is_file() {
+                    if !fs.is_file(&path) {
                         continue;
                     }
-                    match on_disk(&path, names) {
+                    match on_disk(fs, &path, names) {
                         actual if actual == path => found.push(path),
                         actual => miscased.push(Miscased(actual)),
                     }
@@ -116,22 +119,22 @@ impl Target {
 /// `path`, which exists, with its last `names` names spelled as their directories list them.
 /// A name listed neither as it is nor in another case (a Windows short name, say, or one in a
 /// directory that cannot be read) is left alone.
-fn on_disk(path: &Path, names: usize) -> PathBuf {
+fn on_disk(fs: &Filesystem, path: &Path, names: usize) -> PathBuf {
     let given = path.components().count().saturating_sub(names);
     let mut actual = PathBuf::new();
     for (n, component) in path.components().enumerate() {
         let name = component.as_os_str();
-        let listed = (n >= given).then(|| listed(&actual, name)).flatten();
+        let listed = (n >= given).then(|| listed(fs, &actual, name)).flatten();
         actual.push(listed.as_deref().unwrap_or(name));
     }
     actual
 }
 
 /// The entry of `dir` that is `name` in another case; none when `name` itself is listed.
-fn listed(dir: &Path, name: &OsStr) -> Option<OsString> {
+fn listed(fs: &Filesystem, dir: &Path, name: &OsStr) -> Option<OsString> {
     let folded = name.to_string_lossy().to_lowercase();
     let mut other = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+    for entry in fs.read_dir(dir).ok()?.flatten() {
         let entry = entry.file_name();
         if entry == name {
             return None;
@@ -177,16 +180,13 @@ mod tests {
 
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trug-resolve-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(fs: &Filesystem, name: &str) -> PathBuf {
+        crate::testing::temp(fs, name)
     }
 
-    fn write(path: &Path) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "").unwrap();
+    fn write(fs: &Filesystem, path: &Path) {
+        fs.create_dir_all(path.parent().unwrap()).unwrap();
+        fs.write(path, "").unwrap();
     }
 
     /// Every set of up to three of `files`.
@@ -209,7 +209,9 @@ mod tests {
     /// by its short name, and finds nothing where a URL is ambiguous.
     #[test]
     fn finds_what_sasso_finds() {
-        let root = temp("sasso");
+        // Sasso only knows this machine's files.
+        let fs = &Filesystem::from(terrarium::Real);
+        let root = std::env::temp_dir().join(format!("trug-resolve-{}", std::process::id()));
         let style = root.join("Style");
         let containing = CanonicalUrl::new(style.join("app.scss").to_string_lossy());
         let absolute = style.join("Part").to_string_lossy().into_owned();
@@ -256,15 +258,15 @@ mod tests {
         ]);
         let sasso = FsImporter::new(Vec::new());
         let listed = |path: &str| match cfg!(windows) {
-            true => std::fs::canonicalize(path).unwrap().display().to_string(),
+            true => fs.canonicalize(path).unwrap().display().to_string(),
             false => path.to_owned(),
         };
         let mut found = 0;
         for files in layouts {
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&style).unwrap();
+            let _ = fs.remove_dir_all(&root);
+            fs.create_dir_all(&style).unwrap();
             for file in &files {
-                write(&normalize(&style.join(file)));
+                write(fs, &normalize(&style.join(file)));
             }
             for url in urls {
                 for from_import in [false, true] {
@@ -275,7 +277,7 @@ mod tests {
                     let theirs = sasso.canonicalize(url, &ctx).unwrap();
                     let theirs = theirs.map(|url| listed(url.as_str()));
                     let ours = Target::new(&style, url)
-                        .find(from_import, &mut Vec::new())
+                        .find(fs, from_import, &mut Vec::new())
                         .ok()
                         .flatten()
                         .map(|path| listed(&path.to_string_lossy()));
@@ -287,17 +289,18 @@ mod tests {
                 }
             }
         }
+        fs.remove_dir_all(&root).unwrap();
         assert!(found > 1000, "{found}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn two_files_at_one_step_are_ambiguous() {
-        let dir = temp("ambiguous");
-        write(&dir.join("_a.scss"));
-        write(&dir.join("a.sass"));
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "ambiguous");
+        write(fs, &dir.join("_a.scss"));
+        write(fs, &dir.join("a.sass"));
         let error = Target::new(&dir, "a")
-            .find(false, &mut Vec::new())
+            .find(fs, false, &mut Vec::new())
             .unwrap_err();
         assert_eq!(
             error,
@@ -310,35 +313,39 @@ mod tests {
         );
         // An extension tells them apart.
         let found = Target::new(&dir, "a.sass")
-            .find(false, &mut Vec::new())
+            .find(fs, false, &mut Vec::new())
             .unwrap();
         assert_eq!(found, Some(dir.join("a.sass")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn looks_in_the_parent_and_the_directory_named() {
-        let dir = temp("inputs");
+        let fs = &crate::testing::memory();
+        let dir = temp(fs, "inputs");
         let mut inputs = Inputs::new();
-        Target::new(&dir, "a/b").add_inputs(&mut inputs);
+        Target::new(&dir, "a/b").add_inputs(fs, &mut inputs);
         assert_eq!(inputs.dirs, [dir.join("a")].into());
-        std::fs::create_dir_all(dir.join("a/b")).unwrap();
-        Target::new(&dir, "a/b").add_inputs(&mut inputs);
+        fs.create_dir_all(dir.join("a/b")).unwrap();
+        Target::new(&dir, "a/b").add_inputs(fs, &mut inputs);
         assert_eq!(inputs.dirs, [dir.join("a"), dir.join("a").join("b")].into());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whether the file system ignores case shows only in `miscased`.
     #[test]
     fn case_matches_exactly() {
-        let root = temp("Case");
+        crate::testing::on_each("Case", matches_case);
+    }
+
+    fn matches_case(fs: &Filesystem, root: PathBuf) {
         let dir = root.join("Style");
-        write(&dir.join("Parts/_Button.scss"));
-        write(&dir.join("Parts/_index.scss"));
-        let ignores_case = dir.join("parts").is_dir();
+        write(fs, &dir.join("Parts/_Button.scss"));
+        write(fs, &dir.join("Parts/_index.scss"));
+        let ignores_case = fs.is_dir(dir.join("parts"));
         let find = |base: &Path, url: &str| {
             let mut miscased = Vec::new();
-            let found = Target::new(base, url).find(false, &mut miscased).unwrap();
+            let found = Target::new(base, url)
+                .find(fs, false, &mut miscased)
+                .unwrap();
             (found, miscased)
         };
         let button = dir.join("Parts").join("_Button.scss");
@@ -369,21 +376,20 @@ mod tests {
             let button = dir.join("Parts").join("_Button.scss");
             assert_eq!(find(&dir, "Parts/Button"), (Some(button), vec![]));
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn names_are_spelled_as_listed() {
-        let root = temp("Listed");
-        write(&root.join("Parts/_Button.scss"));
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "Listed");
+        write(fs, &root.join("Parts/_Button.scss"));
         let actual = root.join("Parts").join("_Button.scss");
-        assert_eq!(on_disk(&actual, 2), actual);
-        assert_eq!(on_disk(&root.join("parts/_BUTTON.scss"), 2), actual);
+        assert_eq!(on_disk(fs, &actual, 2), actual);
+        assert_eq!(on_disk(fs, &root.join("parts/_BUTTON.scss"), 2), actual);
         // Only the last names are looked up, and one not listed stays as it is.
         let path = root.join("Parts").join("_button.scss");
-        assert_eq!(on_disk(&path, 0), path);
+        assert_eq!(on_disk(fs, &path, 0), path);
         let path = root.join("Parts").join("_other.scss");
-        assert_eq!(on_disk(&path, 2), path);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(on_disk(fs, &path, 2), path);
     }
 }

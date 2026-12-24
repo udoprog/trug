@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use terrarium::Filesystem;
+
 use crate::build::{Assets, Error, Output, OutputKind, copy_dir};
 use crate::dist::Place;
 use crate::modules::step::ModuleRun;
@@ -150,18 +152,19 @@ impl Outputs {
 /// overlap is written over in order. A copied directory leaves out `dist` and its staging.
 /// Returns what was written, for the report.
 pub(crate) fn stage(
+    fs: &Filesystem,
     steps: &[(StepId, &Outputs)],
     staging: &Path,
     dist: &Path,
 ) -> Result<Vec<Output>, Error> {
-    let dist = Place::new(dist);
+    let dist = Place::new(fs, dist);
     let mut steps = steps.to_vec();
     steps.sort_by_key(|(id, _)| id.rank());
     check(&steps)?;
     let mut out = Vec::new();
     for (_, outputs) in &steps {
         for file in &outputs.files {
-            if let Some(output) = in_staging(staging, write(file, staging, &dist))? {
+            if let Some(output) = in_staging(fs, staging, write(fs, file, staging, &dist))? {
                 out.push(output);
             }
         }
@@ -170,9 +173,13 @@ pub(crate) fn stage(
 }
 
 /// `result`, its error replaced by one that says so when `staging` is gone.
-pub(crate) fn in_staging<T>(staging: &Path, result: Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn in_staging<T>(
+    fs: &Filesystem,
+    staging: &Path,
+    result: Result<T, Error>,
+) -> Result<T, Error> {
     result.map_err(|error| {
-        if staging.is_dir() {
+        if fs.is_dir(staging) {
             return error;
         }
         gone(
@@ -275,14 +282,16 @@ pub(crate) fn include_set<'a>(
 /// modification time stays and a build script's `rerun-if-changed` does not fire, and files
 /// no longer in the set are removed. Returns the set's hash, for the cargo step's key.
 pub(crate) fn stage_includes(
+    fs: &Filesystem,
     set: &BTreeMap<PathBuf, Arc<[u8]>>,
     dir: &Path,
 ) -> Result<[u8; 32], Error> {
-    std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.to_owned(), e))?;
-    for stale in files_under(dir)? {
+    fs.create_dir_all(dir)
+        .map_err(|e| Error::Io(dir.to_owned(), e))?;
+    for stale in files_under(fs, dir)? {
         if !set.contains_key(&stale) {
             let path = dir.join(&stale);
-            std::fs::remove_file(&path).map_err(|e| Error::Io(path, e))?;
+            fs.remove_file(&path).map_err(|e| Error::Io(path, e))?;
         }
     }
     let mut hasher = Sha256::new();
@@ -291,14 +300,15 @@ pub(crate) fn stage_includes(
         hasher.update([0]);
         hasher.update(Sha256::digest(bytes));
         let to = dir.join(path);
-        if std::fs::read(&to).is_ok_and(|old| *old == **bytes) {
+        if fs.read(&to).is_ok_and(|old| *old == **bytes) {
             continue;
         }
-        if to.is_dir() {
-            std::fs::remove_dir_all(&to).map_err(|e| Error::Io(to.clone(), e))?;
+        if fs.is_dir(&to) {
+            fs.remove_dir_all(&to)
+                .map_err(|e| Error::Io(to.clone(), e))?;
         }
-        create_parent(&to)?;
-        std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
+        create_parent(fs, &to)?;
+        fs.write(&to, bytes).map_err(|e| Error::Io(to, e))?;
     }
     Ok(hasher.finalize().into())
 }
@@ -314,16 +324,21 @@ fn modules_error(message: String) -> Error {
     Error::Modules(crate::modules::Error::Config(message))
 }
 
-fn write(file: &File, staging: &Path, dist: &Place) -> Result<Option<Output>, Error> {
+fn write(
+    fs: &Filesystem,
+    file: &File,
+    staging: &Path,
+    dist: &Place,
+) -> Result<Option<Output>, Error> {
     let to = staging.join(&file.path);
     let from = match &file.blob {
-        Blob::Staged if to.symlink_metadata().is_ok() => return Ok(None),
+        Blob::Staged if fs.symlink_metadata(&to).is_ok() => return Ok(None),
         Blob::Staged => {
             return Err(gone(&to, "a hook wrote it, but it is no longer in staging"));
         }
         Blob::Bytes(bytes) => {
-            create_parent_in(staging, &file.path)?;
-            std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))?;
+            create_parent_in(fs, staging, &file.path)?;
+            fs.write(&to, bytes).map_err(|e| Error::Io(to, e))?;
             return Ok(Some(Output {
                 kind: file.kind,
                 path: file.path.clone(),
@@ -333,12 +348,12 @@ fn write(file: &File, staging: &Path, dist: &Place) -> Result<Option<Output>, Er
         Blob::Cached(from) | Blob::Source(from) => from,
     };
     let (kind, size) = if let OutputKind::Assets(_) = file.kind {
-        create_parent_in(staging, &file.path)?;
-        let (count, size) = copy_dir(from, &to, dist)?;
+        create_parent_in(fs, staging, &file.path)?;
+        let (count, size) = copy_dir(fs, from, &to, dist)?;
         (OutputKind::Assets(count), size)
     } else {
-        create_parent_in(staging, &file.path)?;
-        let size = std::fs::copy(from, &to).map_err(|e| Error::Io(from.clone(), e))?;
+        create_parent_in(fs, staging, &file.path)?;
+        let size = crate::files::copy(fs, from, &to).map_err(|e| Error::Io(from.clone(), e))?;
         (file.kind, size)
     };
     Ok(Some(Output {
@@ -350,43 +365,43 @@ fn write(file: &File, staging: &Path, dist: &Place) -> Result<Option<Output>, Er
 
 /// Creates the directories above `path` below `staging`, never `staging` itself: made again, it
 /// would lack what was in it.
-pub(crate) fn create_parent_in(staging: &Path, path: &Path) -> Result<(), Error> {
+pub(crate) fn create_parent_in(fs: &Filesystem, staging: &Path, path: &Path) -> Result<(), Error> {
     let mut at = staging.to_owned();
     for name in path.parent().into_iter().flat_map(Path::components) {
         at.push(name);
-        create_dir(&at)?;
+        create_dir(fs, &at)?;
     }
     Ok(())
 }
 
 /// Creates the directory `path` unless it exists, but none above it.
-pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
-    match std::fs::create_dir(path) {
-        Err(error) if !path.is_dir() => Err(Error::Io(path.to_owned(), error)),
+pub(crate) fn create_dir(fs: &Filesystem, path: &Path) -> Result<(), Error> {
+    match crate::files::create_dir(fs, path) {
+        Err(error) if !fs.is_dir(path) => Err(Error::Io(path.to_owned(), error)),
         _ => Ok(()),
     }
 }
 
-fn create_parent(to: &Path) -> Result<(), Error> {
+fn create_parent(fs: &Filesystem, to: &Path) -> Result<(), Error> {
     match to.parent() {
-        Some(parent) => {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_owned(), e))
-        }
+        Some(parent) => fs
+            .create_dir_all(parent)
+            .map_err(|e| Error::Io(parent.to_owned(), e)),
         None => Ok(()),
     }
 }
 
 /// The paths of the files under `dir`, relative to it, in order.
-pub(crate) fn files_under(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+pub(crate) fn files_under(fs: &Filesystem, dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut out = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(rel) = pending.pop() {
         let at = dir.join(&rel);
-        let entries = std::fs::read_dir(&at).map_err(|e| Error::Io(at.clone(), e))?;
+        let entries = fs.read_dir(&at).map_err(|e| Error::Io(at.clone(), e))?;
         for entry in entries {
             let entry = entry.map_err(|e| Error::Io(at.clone(), e))?;
             let path = rel.join(entry.file_name());
-            if entry.path().is_dir() {
+            if fs.is_dir(entry.path()) {
                 pending.push(path);
             } else {
                 out.push(path);
@@ -517,14 +532,14 @@ mod tests {
 
     #[test]
     fn stages_in_order_and_reports_all_but_hook_files() {
-        let tmp = std::env::temp_dir().join(format!("trug-stage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("src/dir/sub")).unwrap();
-        std::fs::create_dir_all(tmp.join("out")).unwrap();
-        std::fs::write(tmp.join("src/file.txt"), "file").unwrap();
-        std::fs::write(tmp.join("src/dir/a"), "a").unwrap();
-        std::fs::write(tmp.join("src/dir/sub/b"), "bb").unwrap();
-        std::fs::write(tmp.join("out/hook.txt"), "hook").unwrap();
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "stage");
+        fs.create_dir_all(tmp.join("src/dir/sub")).unwrap();
+        fs.create_dir_all(tmp.join("out")).unwrap();
+        fs.write(tmp.join("src/file.txt"), "file").unwrap();
+        fs.write(tmp.join("src/dir/a"), "a").unwrap();
+        fs.write(tmp.join("src/dir/sub/b"), "bb").unwrap();
+        fs.write(tmp.join("out/hook.txt"), "hook").unwrap();
         let hooks = of(vec![File {
             path: "hook.txt".into(),
             blob: Blob::Staged,
@@ -544,6 +559,7 @@ mod tests {
         ]);
         let html = of(vec![bytes("index.html", OutputKind::Html)]);
         let written = stage(
+            fs,
             &[
                 (StepId::Hooks, &hooks),
                 (StepId::Static(0), &statics),
@@ -563,7 +579,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            files_under(&tmp.join("out")).unwrap(),
+            files_under(fs, &tmp.join("out")).unwrap(),
             [
                 PathBuf::from("assets/a"),
                 "assets/sub/b".into(),
@@ -572,15 +588,14 @@ mod tests {
                 "nested/file.txt".into()
             ]
         );
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
     fn staging_removed_under_a_build_is_an_error() {
-        let tmp = std::env::temp_dir().join(format!("trug-stage-gone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("src/sub")).unwrap();
-        std::fs::write(tmp.join("src/sub/a"), "a").unwrap();
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "stage-gone");
+        fs.create_dir_all(tmp.join("src/sub")).unwrap();
+        fs.write(tmp.join("src/sub/a"), "a").unwrap();
         let out = tmp.join("out");
         let dir = File {
             path: "nested/assets".into(),
@@ -598,19 +613,18 @@ mod tests {
             dir,
             staged.clone(),
         ] {
-            let error = stage(&[(StepId::Hooks, &of(vec![file]))], &out, &tmp).unwrap_err();
+            let error = stage(fs, &[(StepId::Hooks, &of(vec![file]))], &out, &tmp).unwrap_err();
             let error = error.to_string();
             assert!(error.contains("staging directory was removed"), "{error}");
-            assert!(!out.exists());
+            assert!(!fs.exists(&out));
         }
         // Made again by something else, it lacks what the hook wrote.
-        std::fs::create_dir(&out).unwrap();
-        let error = stage(&[(StepId::Hooks, &of(vec![staged]))], &out, &tmp).unwrap_err();
+        crate::files::create_dir(fs, &out).unwrap();
+        let error = stage(fs, &[(StepId::Hooks, &of(vec![staged]))], &out, &tmp).unwrap_err();
         assert!(
             error.to_string().contains("no longer in staging"),
             "{error}"
         );
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -670,24 +684,25 @@ mod tests {
 
     #[test]
     fn stages_exactly_the_include_set() {
-        let tmp = std::env::temp_dir().join(format!("trug-stage-includes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "stage-includes");
         let dir = tmp.join("include");
         let a = includer("a", &[("manual.json", "1"), ("x/y", "2")]);
-        let first = stage_includes(&include_set([&a]).unwrap(), &dir).unwrap();
-        assert_eq!(std::fs::read(dir.join("x/y")).unwrap(), b"2");
-        let time = std::fs::metadata(dir.join("manual.json"))
+        let first = stage_includes(fs, &include_set([&a]).unwrap(), &dir).unwrap();
+        assert_eq!(fs.read(dir.join("x/y")).unwrap(), b"2");
+        let time = fs
+            .metadata(dir.join("manual.json"))
             .unwrap()
             .modified()
             .unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(
-            stage_includes(&include_set([&a]).unwrap(), &dir).unwrap(),
+            stage_includes(fs, &include_set([&a]).unwrap(), &dir).unwrap(),
             first
         );
         assert_eq!(
-            std::fs::metadata(dir.join("manual.json"))
+            fs.metadata(dir.join("manual.json"))
                 .unwrap()
                 .modified()
                 .unwrap(),
@@ -695,17 +710,16 @@ mod tests {
         );
 
         let b = includer("a", &[("manual.json", "changed"), ("x", "file now")]);
-        let second = stage_includes(&include_set([&b]).unwrap(), &dir).unwrap();
+        let second = stage_includes(fs, &include_set([&b]).unwrap(), &dir).unwrap();
         assert_ne!(first, second);
         assert_eq!(
-            files_under(&dir).unwrap(),
+            files_under(fs, &dir).unwrap(),
             [PathBuf::from("manual.json"), "x".into()]
         );
-        assert_eq!(std::fs::read(dir.join("manual.json")).unwrap(), b"changed");
+        assert_eq!(fs.read(dir.join("manual.json")).unwrap(), b"changed");
 
-        let empty = stage_includes(&BTreeMap::new(), &dir).unwrap();
+        let empty = stage_includes(fs, &BTreeMap::new(), &dir).unwrap();
         assert_ne!(empty, second);
-        assert!(files_under(&dir).unwrap().is_empty());
-        std::fs::remove_dir_all(&tmp).unwrap();
+        assert!(files_under(fs, &dir).unwrap().is_empty());
     }
 }

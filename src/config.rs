@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use terrarium::Filesystem;
+
 use crate::inputs::normalize;
 
 pub const FILE_NAME: &str = "Trug.toml";
@@ -572,18 +574,18 @@ pub fn candidates(path: &Path, default: bool) -> Vec<PathBuf> {
 ///
 /// A file named `Trunk.toml` is read as [`Config::parse_trunk`] does, with a warning to rename
 /// it and one per key left out; any other file as [`Config::parse`] does.
-pub fn read(path: &Path, default: bool) -> Result<Loaded, Error> {
+pub fn read(fs: &Filesystem, path: &Path, default: bool) -> Result<Loaded, Error> {
     let mut warnings = Vec::new();
-    let file = if default && !path.exists() {
+    let file = if default && !fs.exists(path) {
         let trunk = path.with_file_name(TRUNK_FILE_NAME);
-        if is_trunk(path) || !trunk.exists() {
+        if is_trunk(path) || !fs.exists(&trunk) {
             return Ok(Loaded::default());
         }
         trunk
     } else {
         if default && !is_trunk(path) {
             let trunk = path.with_file_name(TRUNK_FILE_NAME);
-            if trunk.exists() {
+            if fs.exists(&trunk) {
                 warnings.push(format!(
                     "ignoring {}: {} is used instead",
                     shown(&trunk),
@@ -593,7 +595,9 @@ pub fn read(path: &Path, default: bool) -> Result<Loaded, Error> {
         }
         path.to_owned()
     };
-    let text = std::fs::read_to_string(&file).map_err(|e| Error::Io(file.clone(), e))?;
+    let text = fs
+        .read_to_string(&file)
+        .map_err(|e| Error::Io(file.clone(), e))?;
     let config = if is_trunk(&file) {
         let shown = shown(&file);
         warnings.push(format!(
@@ -1075,26 +1079,26 @@ insecure = true
     }
 
     /// A fresh directory holding `files`.
-    fn dir_with(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trug-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn dir_with(fs: &Filesystem, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = crate::testing::temp(fs, name);
         for (file, text) in files {
-            std::fs::write(dir.join(file), text).unwrap();
+            fs.write(dir.join(file), text).unwrap();
         }
         dir
     }
 
     #[test]
     fn reads_trunk_toml_without_trug_toml() {
+        let fs = &crate::testing::memory();
         let dir = dir_with(
+            fs,
             "trunk-only",
             &[(
                 "Trunk.toml",
                 "[build]\ndist = \"out\"\npublic_url = \"/\"\n",
             )],
         );
-        let loaded = read(&dir.join(FILE_NAME), true).unwrap();
+        let loaded = read(fs, &dir.join(FILE_NAME), true).unwrap();
         let trunk = dir.join(TRUNK_FILE_NAME);
         assert_eq!(loaded.path.as_deref(), Some(trunk.as_path()));
         assert_eq!(loaded.config.build.dist.as_deref(), Some(Path::new("out")));
@@ -1105,7 +1109,7 @@ insecure = true
         assert!(rename.contains("Trunk.toml"), "{rename}");
         assert!(skipped.contains("`build.public_url`"), "{skipped}");
         // Named with `-c`, it is read the same way.
-        assert_eq!(read(&trunk, false).unwrap(), loaded);
+        assert_eq!(read(fs, &trunk, false).unwrap(), loaded);
         assert_eq!(
             candidates(&dir.join(FILE_NAME), true),
             [dir.join(FILE_NAME), trunk.clone()]
@@ -1119,7 +1123,9 @@ insecure = true
 
     #[test]
     fn trug_toml_wins_over_trunk_toml_and_stays_strict() {
+        let fs = &crate::testing::memory();
         let dir = dir_with(
+            fs,
             "both",
             &[
                 ("Trug.toml", "[build]\ndist = \"trug\"\n"),
@@ -1127,7 +1133,7 @@ insecure = true
             ],
         );
         let path = dir.join(FILE_NAME);
-        let loaded = read(&path, true).unwrap();
+        let loaded = read(fs, &path, true).unwrap();
         assert_eq!(loaded.path.as_deref(), Some(path.as_path()));
         assert_eq!(loaded.config.build.dist.as_deref(), Some(Path::new("trug")));
         let [ignored] = loaded.warnings.as_slice() else {
@@ -1138,18 +1144,22 @@ insecure = true
             "{ignored}"
         );
         // Named with `-c`, the Trunk.toml beside it is not looked at.
-        assert!(read(&path, false).unwrap().warnings.is_empty());
+        assert!(read(fs, &path, false).unwrap().warnings.is_empty());
 
-        std::fs::write(&path, "[build]\npublic_url = \"/\"\n").unwrap();
-        assert!(matches!(read(&path, true), Err(Error::Parse(..))));
+        fs.write(&path, "[build]\npublic_url = \"/\"\n").unwrap();
+        assert!(matches!(read(fs, &path, true), Err(Error::Parse(..))));
     }
 
     #[test]
     fn reads_the_defaults_without_either_file() {
-        let dir = dir_with("neither", &[]);
-        assert_eq!(read(&dir.join(FILE_NAME), true).unwrap(), Loaded::default());
+        let fs = &crate::testing::memory();
+        let dir = dir_with(fs, "neither", &[]);
+        assert_eq!(
+            read(fs, &dir.join(FILE_NAME), true).unwrap(),
+            Loaded::default()
+        );
         assert!(matches!(
-            read(&dir.join(FILE_NAME), false),
+            read(fs, &dir.join(FILE_NAME), false),
             Err(Error::Io(..))
         ));
     }

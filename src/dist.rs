@@ -9,14 +9,17 @@
 //! own.
 
 use std::collections::BTreeMap;
-use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use terrarium::Filesystem;
+
+use crate::files::{create_dir, discard_lock, is_at, open_lock};
 use crate::inputs::absolute;
 
 pub struct Staging {
+    fs: Filesystem,
     path: PathBuf,
     /// As it was given.
     dist: PathBuf,
@@ -30,79 +33,53 @@ pub struct Staging {
 /// The locked file of a running build, `<prefix>lock-<id>` beside its `<prefix>staging-<id>`
 /// and `<prefix>old-<id>`. Removed on drop.
 struct Lock {
+    fs: Filesystem,
     path: PathBuf,
     /// Names this build's directories.
     id: String,
-    _file: File,
+    /// `None` where files can't be locked: trying to fails for the other builds too, and they
+    /// leave these directories alone.
+    _lock: Option<terrarium::Lock>,
 }
 
 impl Lock {
     /// Takes the lock of this process's id number `n`, or `None` when that is in use, or when
     /// another build took the file for a leftover and removed it before it was locked.
-    fn take(parent: &Path, prefix: &str, n: usize) -> io::Result<Option<Self>> {
+    fn take(fs: &Filesystem, parent: &Path, prefix: &str, n: usize) -> io::Result<Option<Self>> {
         let id = format!("{}-{n}", std::process::id());
         let path = parent.join(format!("{prefix}lock-{id}"));
-        let file = match File::options().write(true).create_new(true).open(&path) {
+        let file = match fs.create_new(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
             Err(error) => return Err(error),
         };
-        // Where files can't be locked, trying to fails for the other builds too, and they
-        // leave these directories alone.
-        let _ = file.lock();
+        let lock = fs.lock(&path).ok();
+        if !is_at(fs, &file, &path)? {
+            // Locking it may have made it again.
+            drop(lock);
+            discard_lock(fs, &path);
+            return Ok(None);
+        }
         // Not made before it is known to be this build's: dropping it removes the file.
-        Ok(is_at(&file, &path)?.then(|| Self {
+        Ok(Some(Self {
+            fs: fs.clone(),
             path,
             id,
-            _file: file,
+            _lock: lock,
         }))
     }
 }
 
-/// Whether `file` is still what is at `path`, not removed or replaced.
-#[cfg(unix)]
-pub(crate) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let there = match path.metadata() {
-        Ok(there) => there,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let ours = file.metadata()?;
-    Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
-}
-
-/// Whether `file` is still what is at `path`, not removed or replaced.
-#[cfg(windows)]
-pub(crate) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-    use same_file::Handle;
-    let there = match Handle::from_path(path) {
-        Ok(there) => there,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        // Some file systems keep the name of a removed file, which can't be opened, until all
-        // have closed it.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(Handle::from_file(file.try_clone()?)? == there)
-}
-
-/// Whether `file` is still what is at `path`, which can't be told but by the name.
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn is_at(_: &File, path: &Path) -> io::Result<bool> {
-    path.try_exists()
-}
-
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.fs.remove_file(&self.path);
     }
 }
 
 /// Removes the directories in `parent` that builds which no longer run left; returns what was
 /// removed. One without a lock file is from a trug that made none.
-fn sweep(parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(parent) {
+fn sweep(fs: &Filesystem, parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs.read_dir(parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -130,29 +107,45 @@ fn sweep(parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
         let path = parent.join(format!("{prefix}lock-{id}"));
         // Held while removing, so that a build which has made the file but not yet locked it
         // waits, and then sees it gone.
-        let lock = match File::options().write(true).open(&path) {
-            // Another build may have removed it, and a new one taken its place, meanwhile.
-            Ok(file) if file.try_lock().is_ok() && is_at(&file, &path)? => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && dirs.is_empty() => continue,
-            // Made here, so that no new build takes the id, and makes its directories, meanwhile.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match File::options().write(true).create_new(true).open(&path) {
-                    Ok(file) if !matches!(file.try_lock(), Err(TryLockError::WouldBlock)) => file,
-                    _ => continue,
-                }
-            }
-            // In use, or no telling.
-            _ => continue,
+        let Some(lock) = lock_left(fs, &path, !dirs.is_empty()) else {
+            continue;
         };
         for dir in dirs {
-            if remove(&dir)? {
+            if remove(fs, &dir)? {
                 removed.push(dir);
             }
         }
-        remove(&path)?;
+        remove(fs, &path)?;
         drop(lock);
     }
     Ok(removed)
+}
+
+/// Locks the file at `path` of a build which no longer runs. With `make` it is made when it is
+/// missing, so that no new build takes the id, and makes its directories, meanwhile. `None` when
+/// there is nothing to lock, it is in use, or there is no telling; `Some(None)` when it was made
+/// here where files can't be locked.
+fn lock_left(fs: &Filesystem, path: &Path, make: bool) -> Option<Option<terrarium::Lock>> {
+    // Another build may remove it, and a new one take its place, between any two steps.
+    for _ in 0..LOOKS {
+        let (file, made) = match open_lock(fs, path) {
+            Ok(file) => (file, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && make => {
+                (fs.create_new(path).ok()?, true)
+            }
+            Err(_) => return None,
+        };
+        let lock = match fs.try_lock(path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return None,
+            Err(_) if made => None,
+            Err(_) => return None,
+        };
+        if is_at(fs, &file, path).ok()? {
+            return Some(lock);
+        }
+    }
+    None
 }
 
 /// How often to try again what another build got in the way of, each time after waiting a
@@ -172,49 +165,52 @@ pub fn sibling_prefix(dist: &Path) -> String {
 }
 
 /// Where `dist` is on disk, symbolic links resolved; as it is written when that can't be told.
-pub fn real(dist: &Path) -> PathBuf {
-    resolve(dist).unwrap_or_else(|_| absolute(dist))
+pub fn real(fs: &Filesystem, dist: &Path) -> PathBuf {
+    resolve(fs, dist).unwrap_or_else(|_| absolute(dist))
 }
 
 /// Where dist and its builds' staging are, for a step that reads a directory around them.
 pub(crate) struct Place {
+    fs: Filesystem,
     real: PathBuf,
     prefix: String,
 }
 
 impl Place {
-    pub fn new(dist: &Path) -> Self {
+    pub fn new(fs: &Filesystem, dist: &Path) -> Self {
         Self {
-            real: real(dist),
+            fs: fs.clone(),
+            real: real(fs, dist),
             prefix: sibling_prefix(dist),
         }
     }
 
     /// Whether `path` is dist, or something builds keep beside it.
     pub fn is(&self, path: &Path) -> bool {
+        let fs = &self.fs;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let sibling = name.starts_with(&self.prefix);
-        if !sibling && !path.is_dir() {
+        if !sibling && !fs.is_dir(path) {
             return false;
         }
-        let path = real(path);
+        let path = real(fs, path);
         path == self.real || (sibling && path.parent() == self.real.parent())
     }
 }
 
 /// `path` made absolute with `..` applied as written, then with the symbolic links of the part
 /// that exists resolved. A link to something that does not exist is an error.
-fn resolve(path: &Path) -> io::Result<PathBuf> {
+fn resolve(fs: &Filesystem, path: &Path) -> io::Result<PathBuf> {
     let path = absolute(path);
     let mut missing = Vec::new();
     for at in path.ancestors() {
-        match at.canonicalize() {
+        match fs.canonicalize(at) {
             Ok(real) => {
                 let names = missing.iter().rev();
                 return Ok(names.fold(plain(real), |path, name| path.join(name)));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Ok(target) = std::fs::read_link(at) {
+                if let Ok(target) = fs.read_link(at) {
                     return Err(refused(format!(
                         "{} is a symbolic link to {}, which does not exist; create that \
                          directory or remove the link",
@@ -250,32 +246,30 @@ fn refused(message: String) -> io::Error {
 
 /// Whether both name one directory, by its identity too where the platform has one, since a
 /// mount or a case-insensitive file system gives a directory several names.
-fn same(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+fn same(fs: &Filesystem, a: &Path, b: &Path) -> bool {
+    match (fs.metadata(a), fs.metadata(b)) {
+        (Ok(a), Ok(b)) => a.id() == b.id(),
+        _ => a == b,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
-        }
-    }
-    false
 }
 
 /// Fails when `dist` is or contains one of `keep`, each with what to call it: replacing or
 /// removing `dist` would delete it.
-pub fn check(dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
-    check_as("dist", dist, keep)
+pub fn check(fs: &Filesystem, dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
+    check_as(fs, "dist", dist, keep)
 }
 
 /// [`check`] for a directory used as `role`.
-pub(crate) fn check_as(role: &str, dist: &Path, keep: &[(&str, PathBuf)]) -> io::Result<()> {
-    let real = resolve(dist)?;
+pub(crate) fn check_as(
+    fs: &Filesystem,
+    role: &str,
+    dist: &Path,
+    keep: &[(&str, PathBuf)],
+) -> io::Result<()> {
+    let real = resolve(fs, dist)?;
     for (what, path) in keep {
         let path = absolute(path);
-        let Some(relation) = holds(&real, &path) else {
+        let Some(relation) = holds(fs, &real, &path) else {
             continue;
         };
         return Err(refused(format!(
@@ -287,22 +281,22 @@ pub(crate) fn check_as(role: &str, dist: &Path, keep: &[(&str, PathBuf)]) -> io:
 }
 
 /// How the resolved `real` holds the absolute `path`, if it does: it "is" or "contains" it.
-fn holds(real: &Path, path: &Path) -> Option<&'static str> {
-    let target = resolve(path).unwrap_or_else(|_| path.to_owned());
-    if same(&target, real) {
+fn holds(fs: &Filesystem, real: &Path, path: &Path) -> Option<&'static str> {
+    let target = resolve(fs, path).unwrap_or_else(|_| path.to_owned());
+    if same(fs, &target, real) {
         return Some("is");
     }
-    places(path)
+    places(fs, path)
         .chain([target])
-        .any(|place| place.ancestors().any(|dir| same(dir, real)))
+        .any(|place| place.ancestors().any(|dir| same(fs, dir, real)))
         .then_some("contains")
 }
 
 /// Fails when `dist` is or contains the directory trug keeps its caches in under the cargo
 /// target directory `target`, or is in one of them: a build fills them before it replaces
 /// `dist`. Any other directory beside them is fine.
-pub fn check_caches(dist: &Path, target: &Path) -> io::Result<()> {
-    let real = resolve(dist)?;
+pub fn check_caches(fs: &Filesystem, dist: &Path, target: &Path) -> io::Result<()> {
+    let real = resolve(fs, dist)?;
     let refuse = |relation: &str, path: &Path| {
         Err(refused(format!(
             "cannot be used as dist: it {relation} {}, where trug keeps its caches; set `dist` \
@@ -311,19 +305,19 @@ pub fn check_caches(dist: &Path, target: &Path) -> io::Result<()> {
         )))
     };
     let root = absolute(&crate::caches::root(target));
-    if let Some(relation) = holds(&real, &root) {
+    if let Some(relation) = holds(fs, &real, &root) {
         return refuse(relation, &root);
     }
     let given = absolute(dist);
     for name in crate::caches::ALL {
         let cache = root.join(name);
-        if let Some(relation) = holds(&real, &cache) {
+        if let Some(relation) = holds(fs, &real, &cache) {
             return refuse(relation, &cache);
         }
-        let at = resolve(&cache).unwrap_or_else(|_| cache.clone());
-        if places(&given)
+        let at = resolve(fs, &cache).unwrap_or_else(|_| cache.clone());
+        if places(fs, &given)
             .chain([real.clone()])
-            .any(|place| place.ancestors().any(|dir| same(dir, &at)))
+            .any(|place| place.ancestors().any(|dir| same(fs, dir, &at)))
         {
             return refuse("is in", &cache);
         }
@@ -333,9 +327,9 @@ pub fn check_caches(dist: &Path, target: &Path) -> io::Result<()> {
 
 /// Where each component of the absolute `path` is, so that a symbolic link counts as being in
 /// the directory holding it, wherever it points.
-fn places(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+fn places(fs: &Filesystem, path: &Path) -> impl Iterator<Item = PathBuf> {
     path.ancestors().filter_map(|at| {
-        let parent = resolve(at.parent()?).ok()?;
+        let parent = resolve(fs, at.parent()?).ok()?;
         Some(parent.join(at.file_name()?))
     })
 }
@@ -353,28 +347,28 @@ enum Found {
 
 /// What is at `real`. Another build may move its dist there or away between any two steps, and
 /// then it looks like something else for a moment.
-fn find(real: &Path) -> io::Result<Found> {
+fn find(fs: &Filesystem, real: &Path) -> io::Result<Found> {
     for n in 1..LOOKS {
-        let found = look(real)?;
+        let found = look(fs, real)?;
         if found != Found::Other {
             return Ok(found);
         }
         std::thread::sleep(Duration::from_millis(n));
     }
-    look(real)
+    look(fs, real)
 }
 
-fn look(real: &Path) -> io::Result<Found> {
-    match std::fs::symlink_metadata(real) {
+fn look(fs: &Filesystem, real: &Path) -> io::Result<Found> {
+    match fs.symlink_metadata(real) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Empty),
         Err(error) => return Err(error),
         Ok(meta) if !meta.is_dir() => return Ok(Found::Other),
         Ok(_) => {}
     }
-    if real.join(crate::manifest::PATH).is_file() {
+    if fs.is_file(real.join(crate::manifest::PATH)) {
         return Ok(Found::Built);
     }
-    match std::fs::read_dir(real) {
+    match fs.read_dir(real) {
         Ok(mut entries) => Ok(match entries.next() {
             None => Found::Empty,
             Some(_) => Found::Other,
@@ -398,22 +392,22 @@ fn is_passing(error: &io::Error) -> bool {
     }
 }
 
-fn is_link(path: &Path) -> bool {
-    absolute(path).is_symlink()
+fn is_link(fs: &Filesystem, path: &Path) -> bool {
+    fs.is_symlink(absolute(path))
 }
 
 /// Fails when what is at `real`, the resolved `dist`, is not a build's to replace.
-fn replaceable(dist: &Path, real: &Path) -> io::Result<()> {
-    if find(real)? != Found::Other {
+fn replaceable(fs: &Filesystem, dist: &Path, real: &Path) -> io::Result<()> {
+    if find(fs, real)? != Found::Other {
         return Ok(());
     }
     let why = format!(
         "is not empty and has no {}, so trug did not build it and will not replace it",
         crate::manifest::PATH
     );
-    Err(refused(if !real.is_dir() {
+    Err(refused(if !fs.is_dir(real) {
         "is not a directory".to_owned()
-    } else if is_link(dist) {
+    } else if is_link(fs, dist) {
         format!(
             "links to {}, which {why}; empty that directory and build again",
             real.display()
@@ -427,8 +421,8 @@ fn replaceable(dist: &Path, real: &Path) -> io::Result<()> {
 }
 
 /// Fails when `dist` holds something trug did not build, which a build would not replace.
-pub fn check_replaceable(dist: &Path) -> io::Result<()> {
-    replaceable(dist, &resolve(dist)?)
+pub fn check_replaceable(fs: &Filesystem, dist: &Path) -> io::Result<()> {
+    replaceable(fs, dist, &resolve(fs, dist)?)
 }
 
 /// Removes `dist` and the staging and old directories beside it, but those of running builds;
@@ -436,15 +430,15 @@ pub fn check_replaceable(dist: &Path) -> io::Result<()> {
 ///
 /// A `dist` which is a symbolic link stays, and the directory it points at is emptied, but only
 /// when trug built what is there. Does not check what `dist` contains: see [`check`].
-pub fn clean(dist: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn clean(fs: &Filesystem, dist: &Path) -> io::Result<Vec<PathBuf>> {
     let prefix = sibling_prefix(dist);
-    let real = resolve(dist)?;
+    let real = resolve(fs, dist)?;
     let mut removed = Vec::new();
-    if is_link(dist) {
-        match find(&real)? {
+    if is_link(fs, dist) {
+        match find(fs, &real)? {
             Found::Empty => {}
             Found::Built => {
-                empty(&real)?;
+                empty(fs, &real)?;
                 removed.push(dist.to_owned());
             }
             Found::Other => {
@@ -454,7 +448,7 @@ pub fn clean(dist: &Path) -> io::Result<Vec<PathBuf>> {
                 )));
             }
         }
-    } else if remove(&real)? {
+    } else if remove(fs, &real)? {
         removed.push(dist.to_owned());
     }
     // Beside a link too, where trug kept its staging before it followed links.
@@ -462,28 +456,28 @@ pub fn clean(dist: &Path) -> io::Result<Vec<PathBuf>> {
     let mut parents: Vec<&Path> = given.parent().into_iter().chain(real.parent()).collect();
     parents.dedup();
     for parent in parents {
-        removed.extend(sweep(parent, &prefix)?);
+        removed.extend(sweep(fs, parent, &prefix)?);
     }
     Ok(removed)
 }
 
 /// Removes everything in `dist`, the manifest last: until then it is still known as trug's.
-fn empty(dist: &Path) -> io::Result<()> {
+fn empty(fs: &Filesystem, dist: &Path) -> io::Result<()> {
     let manifest = dist.join(crate::manifest::DIR);
-    for entry in std::fs::read_dir(dist)? {
+    for entry in fs.read_dir(dist)? {
         let path = entry?.path();
         if path != manifest {
-            remove(&path)?;
+            remove(fs, &path)?;
         }
     }
-    remove(&manifest).map(drop)
+    remove(fs, &manifest).map(drop)
 }
 
 /// Removes a directory (or a file or symlink) if it exists.
-pub fn remove(path: &Path) -> io::Result<bool> {
-    let result = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
+pub fn remove(fs: &Filesystem, path: &Path) -> io::Result<bool> {
+    let result = match fs.symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs.remove_dir_all(path),
+        Ok(_) => fs.remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
@@ -494,26 +488,27 @@ impl Staging {
     /// Removes staging directories left by killed builds and makes a fresh one, beside the
     /// directory `dist` points at when it is a symbolic link. Fails when `dist` holds something
     /// trug did not build.
-    pub fn create(dist: &Path) -> io::Result<Self> {
+    pub fn create(fs: &Filesystem, dist: &Path) -> io::Result<Self> {
         let prefix = sibling_prefix(dist);
-        let real = resolve(dist)?;
-        replaceable(dist, &real)?;
+        let real = resolve(fs, dist)?;
+        replaceable(fs, dist, &real)?;
         let parent = real.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let _ = sweep(parent, &prefix);
+        fs.create_dir_all(parent)?;
+        let _ = sweep(fs, parent, &prefix);
         // The first free id, so that the builds of one process, which run one after another, all
         // use the same: a step that listed the directory sees no change between them.
         for n in 0..MAX_BUILDS {
-            let Some(lock) = Lock::take(parent, &prefix, n)? else {
+            let Some(lock) = Lock::take(fs, parent, &prefix, n)? else {
                 continue;
             };
             let path = parent.join(format!("{prefix}staging-{}", lock.id));
-            match std::fs::create_dir(&path) {
+            match create_dir(fs, &path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
             return Ok(Self {
+                fs: fs.clone(),
                 path,
                 dist: dist.to_owned(),
                 real,
@@ -537,6 +532,7 @@ impl Staging {
     /// the platform allows, so there is no moment without a complete dist. Fails when something
     /// trug did not build has appeared there since [`Staging::create`].
     pub fn swap(mut self) -> io::Result<()> {
+        let fs = &self.fs.clone();
         let old = self.real.with_file_name(format!(
             "{}old-{}",
             sibling_prefix(&self.dist),
@@ -546,22 +542,22 @@ impl Staging {
         let mut last = None;
         for n in 0..ATTEMPTS {
             std::thread::sleep(Duration::from_millis(n));
-            replaceable(&self.dist, &self.real)?;
-            if !self.path.is_dir() {
+            replaceable(fs, &self.dist, &self.real)?;
+            if !fs.is_dir(&self.path) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "the staging directory was removed while the build ran",
                 ));
             }
-            if self.real.exists() {
-                if exchange(&self.path, &self.real).is_ok() {
-                    let _ = std::fs::remove_dir_all(&self.path);
+            if fs.exists(&self.real) {
+                if fs.exchange(&self.path, &self.real).is_ok() {
+                    let _ = fs.remove_dir_all(&self.path);
                     self.done = true;
                     return Ok(());
                 }
                 // One moved away before, whose place another build's took.
-                let _ = remove(&old);
-                match std::fs::rename(&self.real, &old) {
+                let _ = remove(fs, &old);
+                match fs.rename(&self.real, &old) {
                     Ok(()) => {}
                     Err(error) if is_passing(&error) => {
                         last = Some(error);
@@ -570,16 +566,16 @@ impl Staging {
                     Err(error) => return Err(error),
                 }
             }
-            match std::fs::rename(&self.path, &self.real) {
+            match fs.rename(&self.path, &self.real) {
                 Ok(()) => {
-                    let _ = std::fs::remove_dir_all(&old);
+                    let _ = fs.remove_dir_all(&old);
                     self.done = true;
                     return Ok(());
                 }
                 Err(error) => {
                     // Unless another build's took its place.
                     if error.kind() != io::ErrorKind::DirectoryNotEmpty {
-                        let _ = std::fs::rename(&old, &self.real);
+                        let _ = fs.rename(&old, &self.real);
                     }
                     if !is_passing(&error) {
                         return Err(error);
@@ -589,7 +585,7 @@ impl Staging {
             }
         }
         // Fails when a dist is there.
-        let _ = std::fs::rename(&old, &self.real);
+        let _ = fs.rename(&old, &self.real);
         Err(match last {
             Some(error) if error.kind() != io::ErrorKind::DirectoryNotEmpty => io::Error::new(
                 error.kind(),
@@ -603,60 +599,28 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if !self.done {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = self.fs.remove_dir_all(&self.path);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    const RENAME_EXCHANGE: libc::c_uint = 2;
-    let a = CString::new(a.as_os_str().as_bytes())?;
-    let b = CString::new(b.as_os_str().as_bytes())?;
-    // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            RENAME_EXCHANGE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn exchange(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trug-dist-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(fs: &Filesystem, name: &str) -> PathBuf {
+        crate::testing::temp(fs, name)
     }
 
     /// Makes `dir` look like a dist trug built.
-    fn built(dir: &Path) {
-        std::fs::create_dir_all(dir.join(crate::manifest::DIR)).unwrap();
-        std::fs::write(dir.join(crate::manifest::PATH), "{}").unwrap();
+    fn built(fs: &Filesystem, dir: &Path) {
+        fs.create_dir_all(dir.join(crate::manifest::DIR)).unwrap();
+        fs.write(dir.join(crate::manifest::PATH), "{}").unwrap();
     }
 
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
+    fn names(fs: &Filesystem, dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs
+            .read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -666,22 +630,24 @@ mod tests {
 
     #[test]
     fn swap_replaces_dist() {
-        let root = temp("swap");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "swap");
         let dist = root.join("dist");
-        built(&dist);
-        std::fs::write(dist.join("old.txt"), "old").unwrap();
-        let staging = Staging::create(&dist).unwrap();
-        std::fs::write(staging.path().join("new.txt"), "new").unwrap();
+        built(fs, &dist);
+        fs.write(dist.join("old.txt"), "old").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        fs.write(staging.path().join("new.txt"), "new").unwrap();
         staging.swap().unwrap();
-        assert!(dist.join("new.txt").exists());
-        assert!(!dist.join("old.txt").exists());
-        let leftovers: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        assert!(fs.exists(dist.join("new.txt")));
+        assert!(!fs.exists(dist.join("old.txt")));
+        let leftovers: Vec<_> = fs.read_dir(&root).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
     }
 
     #[test]
     fn clean_removes_dist_and_trug_siblings_only() {
-        let root = temp("clean");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "clean");
         let dist = root.join("dist");
         for name in [
             "dist",
@@ -690,29 +656,31 @@ mod tests {
             "other",
             ".other.trug-staging-1",
         ] {
-            std::fs::create_dir(root.join(name)).unwrap();
-            std::fs::write(root.join(name).join("f"), "x").unwrap();
+            create_dir(fs, root.join(name)).unwrap();
+            fs.write(root.join(name).join("f"), "x").unwrap();
         }
-        let removed = clean(&dist).unwrap();
+        let removed = clean(fs, &dist).unwrap();
         assert_eq!(removed.len(), 3);
-        assert!(!dist.exists());
-        assert!(root.join("other").exists());
-        assert!(root.join(".other.trug-staging-1").exists());
-        assert!(clean(&dist).unwrap().is_empty());
+        assert!(!fs.exists(&dist));
+        assert!(fs.exists(root.join("other")));
+        assert!(fs.exists(root.join(".other.trug-staging-1")));
+        assert!(clean(fs, &dist).unwrap().is_empty());
     }
 
     #[test]
     fn clean_of_missing_parent_is_empty() {
-        let root = temp("clean-missing");
-        assert!(clean(&root.join("nope/dist")).unwrap().is_empty());
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "clean-missing");
+        assert!(clean(fs, &root.join("nope/dist")).unwrap().is_empty());
     }
 
     #[test]
     fn a_dist_colliding_with_the_caches_is_refused() {
-        let root = temp("caches");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "caches");
         let target = root.join("target");
         let refused = |dist: &str| {
-            let error = check_caches(&root.join(dist), &target).unwrap_err();
+            let error = check_caches(fs, &root.join(dist), &target).unwrap_err();
             let error = error.to_string();
             assert!(error.contains("trug keeps its caches"), "{dist}: {error}");
             assert!(error.contains("to another directory"), "{dist}: {error}");
@@ -723,7 +691,8 @@ mod tests {
         for made in [false, true] {
             if made {
                 for name in crate::caches::ALL {
-                    std::fs::create_dir_all(crate::caches::dir(&target, name)).unwrap();
+                    fs.create_dir_all(crate::caches::dir(&target, name))
+                        .unwrap();
                 }
             }
             assert!(refused("target/trug").contains("it is "));
@@ -741,153 +710,158 @@ mod tests {
                 "target/trug/bindgen-dist",
                 "target/trugs",
             ] {
-                check_caches(&root.join(dist), &target).unwrap();
+                check_caches(fs, &root.join(dist), &target).unwrap();
             }
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn a_dist_colliding_with_the_caches_through_a_link_is_refused() {
-        use std::os::unix::fs::symlink;
-        let root = temp("caches-linked");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "caches-linked");
         let target = root.join("target");
         for dir in ["target/trug/bindgen", "www", "elsewhere"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
+            fs.create_dir_all(root.join(dir)).unwrap();
         }
-        let check = |dist: &str| check_caches(&root.join(dist), &target);
+        let check = |dist: &str| check_caches(fs, &root.join(dist), &target);
         // A dist which links to the caches, and one below a link to the target directory.
-        symlink(target.join("trug"), root.join("dist")).unwrap();
+        fs.symlink(target.join("trug"), root.join("dist")).unwrap();
         assert!(check("dist").is_err());
-        symlink(&target, root.join("linked")).unwrap();
+        fs.symlink(&target, root.join("linked")).unwrap();
         assert!(check("linked/trug").is_err());
         assert!(check("linked/trug/modules/x").is_err());
         check("linked/trug/dist").unwrap();
         // A link kept in a cache goes with it, wherever it points.
-        symlink(root.join("www"), target.join("trug/bindgen/out")).unwrap();
+        fs.symlink(root.join("www"), target.join("trug/bindgen/out"))
+            .unwrap();
         assert!(check("target/trug/bindgen/out").is_err());
         check("www").unwrap();
         // A cache which is a link itself.
-        symlink(root.join("elsewhere"), target.join("trug/include")).unwrap();
+        fs.symlink(root.join("elsewhere"), target.join("trug/include"))
+            .unwrap();
         assert!(check("elsewhere").is_err());
         assert!(check("elsewhere/x").is_err());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn swap_creates_missing_dist() {
-        let root = temp("create");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "create");
         let dist = root.join("dist");
-        let staging = Staging::create(&dist).unwrap();
-        std::fs::write(staging.path().join("a"), "a").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        fs.write(staging.path().join("a"), "a").unwrap();
         staging.swap().unwrap();
-        assert!(dist.join("a").exists());
+        assert!(fs.exists(dist.join("a")));
     }
 
     #[test]
     fn dropped_staging_leaves_dist_untouched() {
-        let root = temp("fail");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "fail");
         let dist = root.join("dist");
-        built(&dist);
-        std::fs::write(dist.join("old.txt"), "old").unwrap();
-        let staging = Staging::create(&dist).unwrap();
-        std::fs::write(staging.path().join("partial"), "x").unwrap();
+        built(fs, &dist);
+        fs.write(dist.join("old.txt"), "old").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        fs.write(staging.path().join("partial"), "x").unwrap();
         drop(staging);
-        assert_eq!(
-            std::fs::read_to_string(dist.join("old.txt")).unwrap(),
-            "old"
-        );
-        assert!(!dist.join("partial").exists());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs.read_to_string(dist.join("old.txt")).unwrap(), "old");
+        assert!(!fs.exists(dist.join("partial")));
+        assert_eq!(fs.read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]
     fn stale_staging_is_cleaned() {
-        let root = temp("stale");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "stale");
         let dist = root.join("dist");
         let stale = root.join(".dist.trug-staging-1");
-        std::fs::create_dir(&stale).unwrap();
-        std::fs::write(stale.join("x"), "x").unwrap();
+        create_dir(fs, &stale).unwrap();
+        fs.write(stale.join("x"), "x").unwrap();
         // One whose build made a lock file, which nothing holds any more.
-        std::fs::create_dir(root.join(".dist.trug-old-1-0")).unwrap();
-        std::fs::write(root.join(".dist.trug-lock-1-0"), "").unwrap();
-        std::fs::write(root.join(".dist.trug-lock-2-0"), "").unwrap();
-        let staging = Staging::create(&dist).unwrap();
-        assert!(!stale.exists());
-        assert_eq!(names(&root).len(), 2, "{:?}", names(&root));
+        create_dir(fs, root.join(".dist.trug-old-1-0")).unwrap();
+        fs.write(root.join(".dist.trug-lock-1-0"), "").unwrap();
+        fs.write(root.join(".dist.trug-lock-2-0"), "").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        assert!(!fs.exists(&stale));
+        assert_eq!(names(fs, &root).len(), 2, "{:?}", names(fs, &root));
         drop(staging);
-        assert!(names(&root).is_empty());
-        std::fs::remove_dir_all(&root).unwrap();
+        assert!(names(fs, &root).is_empty());
     }
 
     #[test]
     fn overlapping_builds_leave_each_others_staging() {
-        let root = temp("overlap");
+        crate::testing::on_each("overlap", overlap);
+    }
+
+    fn overlap(fs: &Filesystem, root: PathBuf) {
         let dist = root.join("dist");
         let fill = |staging: &Staging, text: &str| {
-            built(staging.path());
-            std::fs::write(staging.path().join("page"), text).unwrap();
+            built(fs, staging.path());
+            fs.write(staging.path().join("page"), text).unwrap();
         };
-        let page = || std::fs::read_to_string(dist.join("page")).unwrap();
-        let first = Staging::create(&dist).unwrap();
+        let page = || fs.read_to_string(dist.join("page")).unwrap();
+        let first = Staging::create(fs, &dist).unwrap();
         fill(&first, "first");
-        let second = Staging::create(&dist).unwrap();
+        let second = Staging::create(fs, &dist).unwrap();
         fill(&second, "second");
         assert_ne!(first.path(), second.path());
         // Nor does cleaning take what a running build is writing.
-        assert!(clean(&dist).unwrap().is_empty());
-        assert!(first.path().join("page").exists());
+        assert!(clean(fs, &dist).unwrap().is_empty());
+        assert!(fs.exists(first.path().join("page")));
 
         second.swap().unwrap();
         assert_eq!(page(), "second");
-        let third = Staging::create(&dist).unwrap();
-        assert!(first.path().join("page").exists());
+        let third = Staging::create(fs, &dist).unwrap();
+        assert!(fs.exists(first.path().join("page")));
         first.swap().unwrap();
         assert_eq!(page(), "first");
         drop(third);
-        assert_eq!(names(&root), ["dist"]);
+        assert_eq!(names(fs, &root), ["dist"]);
         // One after another, they use the same name.
         let path = |staging: Staging| staging.path().to_owned();
         assert_eq!(
-            path(Staging::create(&dist).unwrap()),
-            path(Staging::create(&dist).unwrap())
+            path(Staging::create(fs, &dist).unwrap()),
+            path(Staging::create(fs, &dist).unwrap())
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn many_builds_at_once_all_finish() {
-        let root = temp("many");
+        crate::testing::on_each("many", many_at_once);
+    }
+
+    fn many_at_once(fs: &Filesystem, root: PathBuf) {
         let dist = root.join("dist");
         std::thread::scope(|scope| {
             for n in 0..8 {
                 let dist = &dist;
                 scope.spawn(move || {
                     for _ in 0..10 {
-                        let staging = Staging::create(dist).unwrap();
-                        built(staging.path());
-                        std::fs::write(staging.path().join("page"), n.to_string()).unwrap();
+                        let staging = Staging::create(fs, dist).unwrap();
+                        built(fs, staging.path());
+                        fs.write(staging.path().join("page"), n.to_string())
+                            .unwrap();
                         staging.swap().unwrap();
                     }
                 });
             }
         });
-        assert_eq!(names(&dist), [".trug", "page"]);
-        assert_eq!(names(&root), ["dist"]);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(names(fs, &dist), [".trug", "page"]);
+        assert_eq!(names(fs, &root), ["dist"]);
     }
 
     #[test]
     fn a_dist_being_read_is_replaced_once_closed() {
-        let root = temp("read");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "read");
         let dist = root.join("dist");
-        built(&dist);
-        std::fs::write(dist.join("page"), "old").unwrap();
-        let staging = Staging::create(&dist).unwrap();
-        built(staging.path());
-        std::fs::write(staging.path().join("page"), "new").unwrap();
-        let read = File::open(dist.join("page")).unwrap();
+        built(fs, &dist);
+        fs.write(dist.join("page"), "old").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        built(fs, staging.path());
+        fs.write(staging.path().join("page"), "new").unwrap();
+        let read = fs.open(dist.join("page")).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));
@@ -895,38 +869,38 @@ mod tests {
             });
             staging.swap().unwrap();
         });
-        assert_eq!(std::fs::read_to_string(dist.join("page")).unwrap(), "new");
-        assert_eq!(names(&root), ["dist"]);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(fs.read_to_string(dist.join("page")).unwrap(), "new");
+        assert_eq!(names(fs, &root), ["dist"]);
     }
 
     #[test]
     fn a_file_whose_name_another_took_is_not_there() {
-        let root = temp("taken");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "taken");
         let path = root.join("lock");
-        let file = File::create(&path).unwrap();
-        assert!(is_at(&file, &path).unwrap());
-        std::fs::remove_file(&path).unwrap();
+        let file = fs.create_new(&path).unwrap();
+        assert!(is_at(fs, &file, &path).unwrap());
+        fs.remove_file(&path).unwrap();
         // Where the name is not free before the file is closed, nothing can take it.
-        if let Ok(other) = File::create_new(&path) {
-            assert!(!is_at(&file, &path).unwrap());
-            assert!(is_at(&other, &path).unwrap());
+        if let Ok(other) = fs.create_new(&path) {
+            assert!(!is_at(fs, &file, &path).unwrap());
+            assert!(is_at(fs, &other, &path).unwrap());
         }
         drop(file);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn only_an_empty_directory_or_a_built_dist_is_replaced() {
-        let root = temp("foreign");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "foreign");
         let dist = root.join("dist");
-        std::fs::create_dir(&dist).unwrap();
+        create_dir(fs, &dist).unwrap();
         // Empty when the build starts, but no longer when it ends.
-        let staging = Staging::create(&dist).unwrap();
-        std::fs::write(dist.join("mine.txt"), "mine").unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
+        fs.write(dist.join("mine.txt"), "mine").unwrap();
         for error in [
             staging.swap().unwrap_err(),
-            Staging::create(&dist).err().unwrap(),
+            Staging::create(fs, &dist).err().unwrap(),
         ] {
             let error = error.to_string();
             assert!(
@@ -934,28 +908,28 @@ mod tests {
                 "{error}"
             );
         }
-        assert_eq!(names(&root), ["dist"]);
-        assert_eq!(names(&dist), ["mine.txt"]);
+        assert_eq!(names(fs, &root), ["dist"]);
+        assert_eq!(names(fs, &dist), ["mine.txt"]);
 
         let file = root.join("file");
-        std::fs::write(&file, "x").unwrap();
-        let error = Staging::create(&file).err().unwrap().to_string();
+        fs.write(&file, "x").unwrap();
+        let error = Staging::create(fs, &file).err().unwrap().to_string();
         assert_eq!(error, "is not a directory");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(fs.read_to_string(&file).unwrap(), "x");
     }
 
     #[test]
     fn dist_must_not_be_or_contain_what_is_kept() {
-        let root = temp("keep");
-        std::fs::create_dir_all(root.join("app/src")).unwrap();
-        std::fs::write(root.join("app/src/main.rs"), "").unwrap();
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "keep");
+        fs.create_dir_all(root.join("app/src")).unwrap();
+        fs.write(root.join("app/src/main.rs"), "").unwrap();
         let keep = [
             ("the project root", root.join("app")),
             ("the source", root.join("app/src/main.rs")),
         ];
         let refusal = |dist: &str| {
-            check(&root.join(dist), &keep)
+            check(fs, &root.join(dist), &keep)
                 .err()
                 .map(|e| e.to_string().split(" (").next().unwrap().to_owned())
         };
@@ -975,21 +949,22 @@ mod tests {
         for fine in ["app/dist", "app/src/dist", "out", "app-dist", "a/b/c"] {
             assert_eq!(refusal(fine), None, "{fine}");
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn links_do_not_hide_what_dist_contains() {
-        use std::os::unix::fs::symlink;
-        let root = temp("keep-links");
-        std::fs::create_dir_all(root.join("app")).unwrap();
-        std::fs::create_dir_all(root.join("shared")).unwrap();
-        std::fs::write(root.join("shared/index.html"), "").unwrap();
-        symlink(root.join("app"), root.join("to-app")).unwrap();
-        symlink(root.join("shared"), root.join("app/pages")).unwrap();
-        let refused =
-            |dist: &str, kept: &str| check(&root.join(dist), &[("it", root.join(kept))]).is_err();
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "keep-links");
+        fs.create_dir_all(root.join("app")).unwrap();
+        fs.create_dir_all(root.join("shared")).unwrap();
+        fs.write(root.join("shared/index.html"), "").unwrap();
+        fs.symlink(root.join("app"), root.join("to-app")).unwrap();
+        fs.symlink(root.join("shared"), root.join("app/pages"))
+            .unwrap();
+        let refused = |dist: &str, kept: &str| {
+            check(fs, &root.join(dist), &[("it", root.join(kept))]).is_err()
+        };
         // Either side reached through a link.
         assert!(refused("to-app", "app"));
         assert!(refused("app", "to-app"));
@@ -998,53 +973,55 @@ mod tests {
         assert!(refused("app", "app/pages/index.html"));
         assert!(!refused("app/dist", "app/pages/index.html"));
 
-        symlink(root.join("gone"), root.join("dangling")).unwrap();
-        let error = check(&root.join("dangling"), &[]).unwrap_err().to_string();
+        fs.symlink(root.join("gone"), root.join("dangling"))
+            .unwrap();
+        let error = check(fs, &root.join("dangling"), &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not exist"), "{error}");
-        assert!(root.join("dangling").is_symlink());
-        std::fs::remove_dir_all(&root).unwrap();
+        assert!(fs.is_symlink(root.join("dangling")));
     }
 
     #[cfg(unix)]
     #[test]
     fn a_linked_dist_is_replaced_and_cleaned_at_its_target() {
-        let root = temp("linked");
+        let fs = &crate::testing::memory();
+        let root = temp(fs, "linked");
         let www = root.join("www/public");
-        built(&www);
-        std::fs::write(www.join("old.txt"), "old").unwrap();
-        std::fs::create_dir(root.join("app")).unwrap();
+        built(fs, &www);
+        fs.write(www.join("old.txt"), "old").unwrap();
+        create_dir(fs, root.join("app")).unwrap();
         let dist = root.join("app/dist");
-        std::os::unix::fs::symlink(&www, &dist).unwrap();
+        fs.symlink(&www, &dist).unwrap();
 
-        let staging = Staging::create(&dist).unwrap();
+        let staging = Staging::create(fs, &dist).unwrap();
         assert_eq!(
             staging.path().parent(),
-            www.canonicalize().unwrap().parent()
+            fs.canonicalize(&www).unwrap().parent()
         );
-        built(staging.path());
-        std::fs::write(staging.path().join("new.txt"), "new").unwrap();
+        built(fs, staging.path());
+        fs.write(staging.path().join("new.txt"), "new").unwrap();
         staging.swap().unwrap();
-        assert!(dist.is_symlink());
-        assert_eq!(names(&www), [".trug", "new.txt"]);
-        assert_eq!(names(&root.join("www")), ["public"]);
+        assert!(fs.is_symlink(&dist));
+        assert_eq!(names(fs, &www), [".trug", "new.txt"]);
+        assert_eq!(names(fs, &root.join("www")), ["public"]);
 
         for leftover in ["www", "app"] {
-            std::fs::create_dir(root.join(leftover).join(".dist.trug-staging-1")).unwrap();
+            create_dir(fs, root.join(leftover).join(".dist.trug-staging-1")).unwrap();
         }
-        assert_eq!(clean(&dist).unwrap().len(), 3);
-        assert!(dist.is_symlink());
-        assert!(names(&www).is_empty());
-        assert_eq!(names(&root.join("www")), ["public"]);
-        assert_eq!(names(&root.join("app")), ["dist"]);
-        assert!(clean(&dist).unwrap().is_empty());
+        assert_eq!(clean(fs, &dist).unwrap().len(), 3);
+        assert!(fs.is_symlink(&dist));
+        assert!(names(fs, &www).is_empty());
+        assert_eq!(names(fs, &root.join("www")), ["public"]);
+        assert_eq!(names(fs, &root.join("app")), ["dist"]);
+        assert!(clean(fs, &dist).unwrap().is_empty());
 
         // What trug did not build is neither replaced nor cleaned through a link.
-        std::fs::write(www.join("mine.txt"), "mine").unwrap();
-        let error = Staging::create(&dist).err().unwrap().to_string();
+        fs.write(www.join("mine.txt"), "mine").unwrap();
+        let error = Staging::create(fs, &dist).err().unwrap().to_string();
         assert!(error.contains("links to"), "{error}");
         assert!(!error.contains("trug clean"), "{error}");
-        assert!(clean(&dist).is_err());
-        assert_eq!(names(&www), ["mine.txt"]);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert!(clean(fs, &dist).is_err());
+        assert_eq!(names(fs, &www), ["mine.txt"]);
     }
 }

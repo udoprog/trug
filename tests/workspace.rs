@@ -159,7 +159,7 @@ fn builds_a_path_module_from_source() {
     let loaded = runtime
         .load(&tiny.name, &std::fs::read(&wasm).unwrap())
         .unwrap();
-    let sandbox = Sandbox::new(&root, &Grants::default()).unwrap();
+    let sandbox = Sandbox::new(&terrarium::Real.into(), &root, &Grants::default()).unwrap();
     let outcome = runtime
         .run(&loaded, &Arc::new(sandbox), br#"{"config":{}}"#)
         .unwrap();

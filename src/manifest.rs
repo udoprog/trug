@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use musli::Encode;
 use sha2::{Digest, Sha256};
 
+use terrarium::Filesystem;
+
 use crate::build::{Assets, Error, Output, OutputKind};
 
 /// The manifest's directory inside dist.
@@ -67,17 +69,17 @@ pub(crate) struct Input<'a> {
 }
 
 /// Writes the manifest into `staging`, which holds everything else the build wrote.
-pub(crate) fn write(staging: &Path, input: &Input<'_>) -> Result<(), Error> {
+pub(crate) fn write(fs: &Filesystem, staging: &Path, input: &Input<'_>) -> Result<(), Error> {
     let dir = staging.join(DIR);
-    if dir.exists() {
+    if fs.exists(&dir) {
         return Err(Error::Html(format!(
             "dist/{DIR} is trug's, for its manifest, but a build step wrote it"
         )));
     }
     let mut files = Vec::new();
-    for path in crate::stage::files_under(staging)? {
+    for path in crate::stage::files_under(fs, staging)? {
         let from = staging.join(&path);
-        let bytes = std::fs::read(&from).map_err(|e| Error::Io(from, e))?;
+        let bytes = fs.read(&from).map_err(|e| Error::Io(from, e))?;
         files.push(File {
             kind: kind_of(&path, input.outputs),
             path: slashed(&path),
@@ -100,9 +102,9 @@ pub(crate) fn write(staging: &Path, input: &Input<'_>) -> Result<(), Error> {
         files,
     };
     let bytes = musli::json::to_vec(&manifest).map_err(|e| Error::Html(e.to_string()))?;
-    std::fs::create_dir(&dir).map_err(|e| Error::Io(dir.clone(), e))?;
+    crate::files::create_dir(fs, &dir).map_err(|e| Error::Io(dir.clone(), e))?;
     let to = staging.join(PATH);
-    std::fs::write(&to, bytes).map_err(|e| Error::Io(to, e))
+    fs.write(&to, bytes).map_err(|e| Error::Io(to, e))
 }
 
 /// The kind of the output `path` is, or is inside.
@@ -189,14 +191,14 @@ mod tests {
 
     #[test]
     fn writes_the_manifest() {
-        let staging = std::env::temp_dir().join(format!("trug-manifest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(staging.join("static/icons")).unwrap();
+        let fs = &crate::testing::memory();
+        let staging = crate::testing::temp(fs, "manifest");
+        fs.create_dir_all(staging.join("static/icons")).unwrap();
         let html = "<html><head>\n<title>t</title>\n</head><body></body></html>";
-        std::fs::write(staging.join("index.html"), html).unwrap();
-        std::fs::write(staging.join("404.html"), html).unwrap();
-        std::fs::write(staging.join("app-1.js"), "js").unwrap();
-        std::fs::write(staging.join("static/icons/a.svg"), "a").unwrap();
+        fs.write(staging.join("index.html"), html).unwrap();
+        fs.write(staging.join("404.html"), html).unwrap();
+        fs.write(staging.join("app-1.js"), "js").unwrap();
+        fs.write(staging.join("static/icons/a.svg"), "a").unwrap();
         let outputs = [
             Output {
                 kind: OutputKind::Js,
@@ -224,6 +226,7 @@ mod tests {
             wasm: "app_bg-1.wasm".into(),
         };
         write(
+            fs,
             &staging,
             &Input {
                 public_url: "/x/",
@@ -235,7 +238,7 @@ mod tests {
         )
         .unwrap();
         let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(staging.join(PATH)).unwrap()).unwrap();
+            serde_json::from_slice(&fs.read(staging.join(PATH)).unwrap()).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["public_url"], "/x/");
         assert_eq!(json["index"], "index.html");
@@ -261,9 +264,8 @@ mod tests {
             outputs: &[],
         };
         assert!(
-            write(&staging, &again).is_err(),
+            write(fs, &staging, &again).is_err(),
             "a second manifest is refused"
         );
-        std::fs::remove_dir_all(&staging).unwrap();
     }
 }

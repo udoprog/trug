@@ -710,7 +710,8 @@ fn gate(
         }
         let mut miscased = Vec::new();
         let found = Target::new(dir, file)
-            .find(false, &mut miscased)
+            // Beside a manifest cargo read.
+            .find(&terrarium::Real.into(), false, &mut miscased)
             .map_err(|e| error(format!("gate.{file}: {e}")))?
             .ok_or_else(|| {
                 error(match miscased.first() {

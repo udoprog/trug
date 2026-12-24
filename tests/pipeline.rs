@@ -73,6 +73,7 @@ fn a_stylesheet_over_budget_fails_the_build() {
     assert_eq!(report.stylesheets[0].source, Path::new("main.scss"));
     // The size is of the CSS a release build writes: dev's source map is not counted.
     let release = trug::build::build(&BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::default(),
         release: true,
         ..builder.request.clone()
@@ -156,6 +157,7 @@ impl Builder {
         let started = Arc::new(Mutex::new(Vec::new()));
         let seen = started.clone();
         let request = BuildRequest {
+            fs: terrarium::Real.into(),
             config,
             root: root.to_owned(),
             query: Query {
@@ -888,6 +890,7 @@ fn rebuilds_read_the_trunk_toml_in_place_of_a_missing_trug_toml() {
         }
     });
     let request = BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::default(),
         root: site.clone(),
         query: Query {

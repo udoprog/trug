@@ -4,17 +4,14 @@ use std::sync::Arc;
 
 use super::*;
 
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("trug-module-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(fs: &Filesystem, name: &str) -> PathBuf {
+    crate::testing::temp(fs, name)
 }
 
-fn file(root: &Path, rel: &str, contents: &str) {
+fn file(fs: &Filesystem, root: &Path, rel: &str, contents: &str) {
     let path = root.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
+    fs.create_dir_all(path.parent().unwrap()).unwrap();
+    fs.write(path, contents).unwrap();
 }
 
 /// A test module: every call's result is logged, data at info level and
@@ -146,12 +143,12 @@ impl Wat {
     }
 }
 
-fn sandbox(root: &Path, read: &[&str], env: &[&str]) -> Sandbox {
+fn sandbox(fs: &Filesystem, root: &Path, read: &[&str], env: &[&str]) -> Sandbox {
     let grants = Grants {
         read: read.iter().map(|s| s.to_string()).collect(),
         env: env.iter().map(|s| s.to_string()).collect(),
     };
-    Sandbox::new(root, &grants).unwrap()
+    Sandbox::new(fs, root, &grants).unwrap()
 }
 
 fn run(sandbox: Sandbox, wat: Wat) -> Result<Outcome, Error> {
@@ -194,13 +191,14 @@ fn answers(outcome: &Outcome) -> Vec<Answer> {
 
 #[test]
 fn reads_granted_files() {
-    let root = temp("read");
-    file(&root, "a.txt", "hello");
-    file(&root, "docs/x.md", "doc");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "read");
+    file(fs, &root, "a.txt", "hello");
+    file(fs, &root, "docs/x.md", "doc");
     let wat = Wat::default()
         .call("read", "a.txt")
         .call("read", "docs/x.md");
-    let out = run(sandbox(&root, &["a.txt", "docs/*.md"], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &["a.txt", "docs/*.md"], &[]), wat).unwrap();
     assert_eq!(logs(&out), [info("hello"), info("doc")]);
     assert_eq!(
         out.trace[0],
@@ -214,13 +212,14 @@ fn reads_granted_files() {
 
 #[test]
 fn denies_ungranted_and_missing() {
-    let root = temp("deny");
-    file(&root, "a.txt", "hello");
-    file(&root, "secret.txt", "no");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "deny");
+    file(fs, &root, "a.txt", "hello");
+    file(fs, &root, "secret.txt", "no");
     let wat = Wat::default()
         .call("read", "secret.txt")
         .call("read", "missing.txt");
-    let out = run(sandbox(&root, &["a.txt", "missing.txt"], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &["a.txt", "missing.txt"], &[]), wat).unwrap();
     warn(&out, 0, "not covered by a read grant");
     warn(&out, 1, "does not exist");
     assert_eq!(
@@ -239,15 +238,16 @@ fn denies_ungranted_and_missing() {
 
 #[test]
 fn only_denials_of_what_exists_are_reportable() {
-    let root = temp("reportable");
-    file(&root, "secret.txt", "no");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "reportable");
+    file(fs, &root, "secret.txt", "no");
     let wat = Wat::default()
         .call("list", "icons")
         .call("read", "secret.txt")
         .call("stat", "gone.txt")
         .call("env", "HOME")
         .call("read", "pkg:kit/a.svg");
-    let open = || sandbox(&root, &[], &[]);
+    let open = || sandbox(fs, &root, &[], &[]);
     let out = run(open(), wat).unwrap();
     assert_eq!(answers(&out), vec![Answer::Error(DENIED); 5]);
 
@@ -258,7 +258,7 @@ fn only_denials_of_what_exists_are_reportable() {
     assert!(reported[1].starts_with("$HOME"), "{reported:?}");
     assert!(reported[2].starts_with("\"pkg:kit/a.svg\""), "{reported:?}");
 
-    std::fs::create_dir(root.join("icons")).unwrap();
+    crate::files::create_dir(fs, root.join("icons")).unwrap();
     let reported = open().reportable(&out.denied);
     assert_eq!(reported.len(), 4, "{reported:?}");
     assert!(reported[0].starts_with("\"icons\""), "{reported:?}");
@@ -267,20 +267,23 @@ fn only_denials_of_what_exists_are_reportable() {
 #[cfg(unix)]
 #[test]
 fn a_denial_names_a_grant_only_when_one_would_help() {
-    let base = temp("denial-hints");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "denial-hints");
     let root = base.join("root");
-    file(&base, "outside.txt", "x");
-    file(&base, "kit/secret.txt", "x");
+    file(fs, &base, "outside.txt", "x");
+    file(fs, &base, "kit/secret.txt", "x");
     for path in ["secret.txt", "dist/a.txt", "dir/a.txt"] {
-        file(&root, path, "x");
+        file(fs, &root, path, "x");
     }
-    std::os::unix::fs::symlink(base.join("outside.txt"), root.join("out.txt")).unwrap();
-    std::os::unix::fs::symlink(root.join("secret.txt"), root.join("in.txt")).unwrap();
+    fs.symlink(base.join("outside.txt"), root.join("out.txt"))
+        .unwrap();
+    fs.symlink(root.join("secret.txt"), root.join("in.txt"))
+        .unwrap();
     let dirs = BTreeMap::from([("kit".to_owned(), base.join("kit"))]);
 
     let denied = |read: &[&str], func: &str, arg: &str| {
         let open = || {
-            let mut sandbox = sandbox(&root, read, &[]).with_packages(&dirs);
+            let mut sandbox = sandbox(fs, &root, read, &[]).with_packages(&dirs);
             sandbox.forbid(&root.join("dist"));
             sandbox
         };
@@ -358,32 +361,40 @@ fn a_denial_names_a_grant_only_when_one_would_help() {
 
 #[test]
 fn rejects_escaping_paths() {
-    let root = temp("escape");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "escape");
     let wat = Wat::default()
         .call("read", "../x")
         .call("read", "/etc/passwd")
         .call("read", "a/./b")
         .call("read", "a\\b");
-    let out = run(sandbox(&root, &["**"], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &["**"], &[]), wat).unwrap();
     assert_eq!(answers(&out), vec![Answer::Error(INVALID_PATH); 4]);
 }
 
 #[cfg(unix)]
 #[test]
 fn symlinks_are_checked_where_they_lead() {
-    let base = temp("symlink");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "symlink");
     let root = base.join("root");
-    file(&base, "outside.txt", "outside");
-    file(&root, "secret.txt", "secret");
-    file(&root, "ok.txt", "ok");
-    std::os::unix::fs::symlink(base.join("outside.txt"), root.join("out")).unwrap();
-    std::os::unix::fs::symlink(root.join("secret.txt"), root.join("in")).unwrap();
-    std::os::unix::fs::symlink(root.join("ok.txt"), root.join("good")).unwrap();
+    file(fs, &base, "outside.txt", "outside");
+    file(fs, &root, "secret.txt", "secret");
+    file(fs, &root, "ok.txt", "ok");
+    fs.symlink(base.join("outside.txt"), root.join("out"))
+        .unwrap();
+    fs.symlink(root.join("secret.txt"), root.join("in"))
+        .unwrap();
+    fs.symlink(root.join("ok.txt"), root.join("good")).unwrap();
     let wat = Wat::default()
         .call("read", "out")
         .call("read", "in")
         .call("read", "good");
-    let out = run(sandbox(&root, &["out", "in", "good", "ok.txt"], &[]), wat).unwrap();
+    let out = run(
+        sandbox(fs, &root, &["out", "in", "good", "ok.txt"], &[]),
+        wat,
+    )
+    .unwrap();
     warn(&out, 0, "outside the project root");
     warn(&out, 1, "no read grant covers");
     assert_eq!(out.logs[2], (Level::Info, "ok".into()));
@@ -391,11 +402,12 @@ fn symlinks_are_checked_where_they_lead() {
 
 #[test]
 fn forbidden_paths_stay_unreadable() {
-    let root = temp("forbid");
-    file(&root, "Trug.lock", "lock");
-    file(&root, "dist/index.html", "dist");
-    file(&root, "a.txt", "a");
-    let mut sandbox = sandbox(&root, &["**"], &[]);
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "forbid");
+    file(fs, &root, "Trug.lock", "lock");
+    file(fs, &root, "dist/index.html", "dist");
+    file(fs, &root, "a.txt", "a");
+    let mut sandbox = sandbox(fs, &root, &["**"], &[]);
     sandbox.forbid(&root.join("dist"));
     let wat = Wat::default()
         .call("read", "Trug.lock")
@@ -413,14 +425,15 @@ fn forbidden_paths_stay_unreadable() {
 #[cfg(unix)]
 #[test]
 fn a_linked_never_readable_directory_is_not_listed() {
-    let base = temp("forbid-link");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "forbid-link");
     let root = base.join("root");
-    file(&root, "a.txt", "a");
-    file(&base, "build/x.txt", "x");
-    file(&base, "other/y.txt", "y");
-    std::os::unix::fs::symlink(base.join("build"), root.join("target")).unwrap();
-    std::os::unix::fs::symlink(base.join("other"), root.join("other")).unwrap();
-    let mut sandbox = sandbox(&root, &["**"], &[]);
+    file(fs, &root, "a.txt", "a");
+    file(fs, &base, "build/x.txt", "x");
+    file(fs, &base, "other/y.txt", "y");
+    fs.symlink(base.join("build"), root.join("target")).unwrap();
+    fs.symlink(base.join("other"), root.join("other")).unwrap();
+    let mut sandbox = sandbox(fs, &root, &["**"], &[]);
     sandbox.forbid(&root.join("target"));
     let out = run(sandbox, Wat::default().call("list", "")).unwrap();
     // A link which only leads outside the root is still listed.
@@ -444,20 +457,23 @@ fn returns<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 #[cfg(unix)]
 #[test]
 fn only_regular_files_are_read() {
+    // A pipe is only made on this machine.
+    let fs: &'static Filesystem = Box::leak(Box::new(terrarium::Real.into()));
     use std::os::unix::ffi::OsStrExt;
 
-    let root = temp("pipe");
-    file(&root, "docs/a/x.md", "x");
-    file(&root, "docs/b", "b");
+    let root = std::env::temp_dir().join(format!("trug-module-pipe-{}", std::process::id()));
+    let _ = fs.remove_dir_all(&root);
+    file(fs, &root, "docs/a/x.md", "x");
+    file(fs, &root, "docs/b", "b");
     let open = {
         let root = root.clone();
-        move || sandbox(&root, &["docs/**"], &[])
+        move || sandbox(fs, &root, &["docs/**"], &[])
     };
     let read = |path: &str| Wat::default().call("read", path);
     let before = run(open(), read("docs/b")).unwrap();
     assert_eq!(logs(&before), [info("b")]);
 
-    std::fs::remove_file(root.join("docs/b")).unwrap();
+    fs.remove_file(root.join("docs/b")).unwrap();
     let pipe = std::ffi::CString::new(root.join("docs/b").as_os_str().as_bytes()).unwrap();
     // SAFETY: `pipe` is a nul-terminated string which outlives the call.
     assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
@@ -486,8 +502,9 @@ fn only_regular_files_are_read() {
 
 #[test]
 fn a_recursive_glob_in_braces_leads_to_every_directory() {
-    let root = temp("braces");
-    file(&root, "docs/a/b/c/d/x.md", "x");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "braces");
+    file(fs, &root, "docs/a/b/c/d/x.md", "x");
     for pattern in [
         "{**/*.md,**/*.txt}",
         "docs/{**/*.md,**/*.txt}",
@@ -500,7 +517,7 @@ fn a_recursive_glob_in_braces_leads_to_every_directory() {
             .call("list", "docs/a/b")
             .call("list", "docs/a/b/c")
             .call("read", "docs/a/b/c/d/x.md");
-        let out = run(sandbox(&root, &[pattern], &[]), wat).unwrap();
+        let out = run(sandbox(fs, &root, &[pattern], &[]), wat).unwrap();
         assert_eq!(
             logs(&out),
             [
@@ -516,11 +533,12 @@ fn a_recursive_glob_in_braces_leads_to_every_directory() {
 
 #[test]
 fn lists_and_stats_what_grants_lead_to() {
-    let root = temp("list");
-    file(&root, "docs/a.md", "a");
-    file(&root, "docs/b.txt", "b");
-    file(&root, "docs/sub/c.md", "c");
-    file(&root, "other.txt", "o");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "list");
+    file(fs, &root, "docs/a.md", "a");
+    file(fs, &root, "docs/b.txt", "b");
+    file(fs, &root, "docs/sub/c.md", "c");
+    file(fs, &root, "other.txt", "o");
     let wat = Wat::default()
         .call("list", "")
         .call("list", "docs")
@@ -528,7 +546,7 @@ fn lists_and_stats_what_grants_lead_to() {
         .call("stat", "docs")
         .call("stat", "docs/b.txt")
         .call("list", "docs/a.md");
-    let out = run(sandbox(&root, &["docs/**/*.md"], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &["docs/**/*.md"], &[]), wat).unwrap();
     assert_eq!(out.logs[0].1, r#"[{"name":"docs","kind":"dir"}]"#);
     assert_eq!(
         out.logs[1].1,
@@ -543,18 +561,21 @@ fn lists_and_stats_what_grants_lead_to() {
 #[cfg(unix)]
 #[test]
 fn pkg_grants_read_a_package_of_the_graph() {
-    let base = temp("pkg");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "pkg");
     let root = base.join("app");
     let kit = base.join("kit");
-    file(&root, "a.txt", "a");
-    file(&kit, "icons/x-mark.svg", "<svg/>");
-    file(&kit, "icons/sub/deep.svg", "deep");
-    file(&kit, "src/lib.rs", "secret");
-    file(&base, "other/icons/y.svg", "other");
-    std::os::unix::fs::symlink(kit.join("src/lib.rs"), kit.join("icons/link.svg")).unwrap();
-    std::os::unix::fs::symlink(base.join("other/icons/y.svg"), kit.join("icons/out.svg")).unwrap();
+    file(fs, &root, "a.txt", "a");
+    file(fs, &kit, "icons/x-mark.svg", "<svg/>");
+    file(fs, &kit, "icons/sub/deep.svg", "deep");
+    file(fs, &kit, "src/lib.rs", "secret");
+    file(fs, &base, "other/icons/y.svg", "other");
+    fs.symlink(kit.join("src/lib.rs"), kit.join("icons/link.svg"))
+        .unwrap();
+    fs.symlink(base.join("other/icons/y.svg"), kit.join("icons/out.svg"))
+        .unwrap();
     let dirs = BTreeMap::from([("my-kit".to_owned(), kit.clone())]);
-    let sandbox = sandbox(&root, &["pkg:my_kit/icons/*.svg"], &[]).with_packages(&dirs);
+    let sandbox = sandbox(fs, &root, &["pkg:my_kit/icons/*.svg"], &[]).with_packages(&dirs);
     let wat = Wat::default()
         .call("read", "pkg:my-kit/icons/x-mark.svg")
         // Crate names normalize `_` to `-`, as Sass's `pkg:` does.
@@ -591,8 +612,9 @@ fn pkg_grants_read_a_package_of_the_graph() {
 
 #[test]
 fn pkg_grant_on_a_package_the_graph_lacks_reads_as_not_found() {
-    let root = temp("pkg-absent");
-    let sandbox = sandbox(&root, &["pkg:kit/icons/*.svg"], &[]).with_packages(&BTreeMap::new());
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "pkg-absent");
+    let sandbox = sandbox(fs, &root, &["pkg:kit/icons/*.svg"], &[]).with_packages(&BTreeMap::new());
     let wat = Wat::default()
         .call("list", "pkg:kit/icons")
         .call("read", "pkg:kit/icons/x.svg");
@@ -607,13 +629,14 @@ fn pkg_grant_on_a_package_the_graph_lacks_reads_as_not_found() {
 
 #[test]
 fn pkg_grants_must_name_a_crate_and_a_glob() {
-    let root = temp("pkg-bad");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "pkg-bad");
     for bad in ["pkg:", "pkg:kit", "pkg:kit/", "pkg:k/it/../x", "pkg:k!t/x"] {
         let grants = Grants {
             read: vec![bad.to_owned()],
             env: Vec::new(),
         };
-        let error = Sandbox::new(&root, &grants).err().unwrap();
+        let error = Sandbox::new(fs, &root, &grants).err().unwrap();
         assert!(
             error.to_string().contains("pkg:<crate>/<glob>"),
             "{bad}: {error}"
@@ -623,14 +646,15 @@ fn pkg_grants_must_name_a_crate_and_a_glob() {
 
 #[test]
 fn pkg_paths_replay_against_the_graph() {
-    let base = temp("pkg-replay");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "pkg-replay");
     let root = base.join("app");
     let kit = base.join("kit");
-    std::fs::create_dir_all(&root).unwrap();
-    file(&kit, "icons/a.svg", "a");
+    fs.create_dir_all(&root).unwrap();
+    file(fs, &kit, "icons/a.svg", "a");
     let dirs = BTreeMap::from([("kit".to_owned(), kit.clone())]);
     let make = |dirs: &BTreeMap<String, PathBuf>| {
-        sandbox(&root, &["pkg:kit/icons/*.svg"], &[]).with_packages(dirs)
+        sandbox(fs, &root, &["pkg:kit/icons/*.svg"], &[]).with_packages(dirs)
     };
     let wat = Wat::default()
         .call("list", "pkg:kit/icons")
@@ -639,24 +663,25 @@ fn pkg_paths_replay_against_the_graph() {
     assert!(make(&dirs).replay(&out.trace));
     assert_eq!(
         make(&dirs).absolute("pkg:kit/icons/a.svg"),
-        Some(kit.canonicalize().unwrap().join("icons/a.svg"))
+        Some(fs.canonicalize(&kit).unwrap().join("icons/a.svg"))
     );
     assert_eq!(
         make(&dirs).grant_dirs(),
-        [kit.canonicalize().unwrap().join("icons")]
+        [fs.canonicalize(&kit).unwrap().join("icons")]
     );
     // The package gated off: the trace no longer holds.
     assert!(!make(&BTreeMap::new()).replay(&out.trace));
     assert_eq!(make(&BTreeMap::new()).absolute("pkg:kit/icons/a.svg"), None);
     // A new icon in it changes the listing.
-    file(&kit, "icons/b.svg", "b");
+    file(fs, &kit, "icons/b.svg", "b");
     assert!(!make(&dirs).replay(&out.trace));
 }
 
 #[test]
 fn env_needs_a_grant() {
-    let root = temp("env");
-    let sandbox = sandbox(&root, &[], &["SET", "UNSET"])
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "env");
+    let sandbox = sandbox(fs, &root, &[], &["SET", "UNSET"])
         .with_env_lookup(|name| (name == "SET" || name == "OTHER").then(|| "value".to_string()));
     let wat = Wat::default()
         .call("env", "SET")
@@ -678,13 +703,14 @@ fn env_needs_a_grant() {
 
 #[test]
 fn writes_collect_outputs() {
-    let root = temp("write");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "write");
     let wat = Wat::default()
         .write("install.sh", "#!/bin/sh")
         .write("a/b.txt", "b")
         .write("../x", "x")
         .write("", "x");
-    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]), wat).unwrap();
     assert_eq!(out.files.len(), 2);
     assert_eq!(out.files["install.sh"], b"#!/bin/sh");
     assert_eq!(out.files["a/b.txt"], b"b");
@@ -694,14 +720,15 @@ fn writes_collect_outputs() {
 
 #[test]
 fn includes_collect_apart_from_writes() {
-    let root = temp("include");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "include");
     let wat = Wat::default()
         .write("manual.json", "dist")
         .include("manual.json", "app")
         .include("a/b.json", "b")
         .include("../x", "x")
         .include("", "x");
-    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]), wat).unwrap();
     assert_eq!(out.files.len(), 1);
     assert_eq!(out.files["manual.json"], b"dist");
     assert_eq!(out.includes.len(), 2);
@@ -713,9 +740,10 @@ fn includes_collect_apart_from_writes() {
 
 #[test]
 fn including_a_path_twice_fails_the_run() {
-    let root = temp("include-twice");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "include-twice");
     let wat = Wat::default().include("a.json", "1").include("a.json", "2");
-    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]), wat).unwrap_err();
     assert!(
         matches!(&error, Error::Trap { message, .. } if message.contains("included \"a.json\" twice")),
         "{error}"
@@ -724,7 +752,8 @@ fn including_a_path_twice_fails_the_run() {
 
 #[test]
 fn includes_share_the_write_quotas() {
-    let root = temp("include-quota");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "include-quota");
     let limits = Limits {
         write_bytes: 4,
         write_files: 2,
@@ -735,7 +764,7 @@ fn includes_share_the_write_quotas() {
         .include("b", "123")
         .include("c", "1")
         .include("d", "1");
-    let out = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]).with_limits(limits), wat).unwrap();
     warn(&out, 0, "write quota");
     warn(&out, 1, "quota of 2 files");
     assert_eq!(out.files.len(), 1);
@@ -744,10 +773,11 @@ fn includes_share_the_write_quotas() {
 
 #[test]
 fn include_needs_abi_1_1() {
-    let root = temp("include-abi");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "include-abi");
     let mut wat = Wat::default().include("a.json", "1");
     wat.include = Some(Abi::new(1, 0));
-    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]), wat).unwrap_err();
     assert_eq!(
         error.to_string(),
         "module test: imports `trug::include`, added in module ABI 1.1, but declares ABI 1.0; \
@@ -757,9 +787,10 @@ fn include_needs_abi_1_1() {
 
 #[test]
 fn writing_a_path_twice_fails_the_run() {
-    let root = temp("twice");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "twice");
     let wat = Wat::default().write("a.txt", "1").write("a.txt", "2");
-    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]), wat).unwrap_err();
     assert!(
         matches!(&error, Error::Trap { message, .. } if message.contains("twice")),
         "{error}"
@@ -768,9 +799,10 @@ fn writing_a_path_twice_fails_the_run() {
 
 #[test]
 fn quotas() {
-    let root = temp("quota");
-    file(&root, "big.txt", "0123456789");
-    file(&root, "small.txt", "01234");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "quota");
+    file(fs, &root, "big.txt", "0123456789");
+    file(fs, &root, "small.txt", "01234");
     let limits = Limits {
         read_bytes: 12,
         write_bytes: 4,
@@ -784,7 +816,7 @@ fn quotas() {
         .write("b", "123")
         .write("c", "1")
         .write("d", "1");
-    let out = run(sandbox(&root, &["*.txt"], &[]).with_limits(limits), wat).unwrap();
+    let out = run(sandbox(fs, &root, &["*.txt"], &[]).with_limits(limits), wat).unwrap();
     assert_eq!(out.logs[0], (Level::Info, "0123456789".into()));
     warn(&out, 1, "read quota");
     warn(&out, 2, "write quota");
@@ -795,30 +827,33 @@ fn quotas() {
 
 #[test]
 fn runs_out_of_fuel() {
-    let root = temp("fuel");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "fuel");
     let limits = Limits {
         fuel: 10_000,
         ..Limits::default()
     };
     let wat = Wat::default().raw("(loop $l (br $l))");
-    let error = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]).with_limits(limits), wat).unwrap_err();
     assert!(error.to_string().contains("out of fuel"), "{error}");
 }
 
 #[test]
 fn memory_is_limited() {
-    let root = temp("memory");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "memory");
     let limits = Limits {
         memory: 4 * 65536,
         ..Limits::default()
     };
     let wat = Wat::default().raw("(drop (memory.grow (i32.const 16)))");
-    let error = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]).with_limits(limits), wat).unwrap_err();
     assert!(matches!(error, Error::Trap { .. }), "{error}");
 }
 
 /// Runs a module with `tables` whose `trug_run` has `body`.
 fn run_tables(tables: &str, body: &str) -> Result<Outcome, Error> {
+    let fs = &crate::testing::memory();
     let wat = format!(
         r#"(module
   (memory (export "memory") 1)
@@ -829,8 +864,8 @@ fn run_tables(tables: &str, body: &str) -> Result<Outcome, Error> {
     );
     let runtime = Runtime::new(None).unwrap();
     let loaded = runtime.load("test", &wat::parse_str(&wat).unwrap())?;
-    let root = temp("tables");
-    runtime.run(&loaded, &Arc::new(sandbox(&root, &[], &[])), b"{}")
+    let root = temp(fs, "tables");
+    runtime.run(&loaded, &Arc::new(sandbox(fs, &root, &[], &[])), b"{}")
 }
 
 #[test]
@@ -865,6 +900,7 @@ fn a_second_memory_is_refused() {
 
 /// Runs `body` 1000 times with 1280 bytes of text quota, then `after`.
 fn run_text(body: &str, after: &str) -> Result<Outcome, Error> {
+    let fs = &crate::testing::memory();
     let limits = Limits {
         text_bytes: 1280,
         ..Limits::default()
@@ -876,7 +912,10 @@ fn run_text(body: &str, after: &str) -> Result<Outcome, Error> {
            (br_if $l (i32.lt_u (local.get 0) (i32.const 1000))))
          {after}"
     ));
-    run(sandbox(&temp("text"), &[], &[]).with_limits(limits), wat)
+    run(
+        sandbox(fs, &temp(fs, "text"), &[], &[]).with_limits(limits),
+        wat,
+    )
 }
 
 #[test]
@@ -919,13 +958,14 @@ fn messages_and_paths_share_a_quota() {
 
 #[test]
 fn reports_failure_message() {
-    let root = temp("fail");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "fail");
     let mut wat = Wat::default();
     let (p, l) = wat.str("no config");
     let wat = wat.raw(&format!(
         "(call $fail (i32.const {p}) (i32.const {l})) (return (i32.const 1))"
     ));
-    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]), wat).unwrap_err();
     assert_eq!(error.to_string(), "module test failed: no config");
 }
 
@@ -992,6 +1032,7 @@ fn checks_exports_and_abi() {
 
 /// Runs a module whose `trug_abi` returns `abi`, declared as `declared`.
 fn run_abi(abi: Abi, declared: Option<Abi>) -> Result<Outcome, Error> {
+    let fs = &crate::testing::memory();
     let runtime = Runtime::new(None).unwrap();
     let wasm = wat::parse_str(format!(
         "(module {})",
@@ -1005,7 +1046,7 @@ fn run_abi(abi: Abi, declared: Option<Abi>) -> Result<Outcome, Error> {
     if let Some(declared) = declared {
         loaded = loaded.declared(declared);
     }
-    let sandbox = Arc::new(sandbox(&temp("abi"), &[], &[]));
+    let sandbox = Arc::new(sandbox(fs, &temp(fs, "abi"), &[], &[]));
     runtime.run(&loaded, &sandbox, b"{}")
 }
 
@@ -1094,15 +1135,16 @@ fn checks_the_exported_abi() {
 
 #[test]
 fn caches_compiled_code() {
-    let cache = temp("cache");
+    let fs = &crate::testing::memory();
+    let cache = temp(fs, "cache");
     let wasm = wat::parse_str(format!("(module {EXPORTS_OK})")).unwrap();
-    let runtime = Runtime::new(Some(cache.clone())).unwrap();
+    let runtime = Runtime::new(Some((fs.clone(), cache.clone()))).unwrap();
     let first = runtime.load("m", &wasm).unwrap();
     let cached = cache.join(format!("{}.cwasm", first.sha256()));
-    assert!(cached.is_file());
-    let runtime = Runtime::new(Some(cache.clone())).unwrap();
+    assert!(fs.is_file(&cached));
+    let runtime = Runtime::new(Some((fs.clone(), cache.clone()))).unwrap();
     let second = runtime.load("m", &wasm).unwrap();
-    let sandbox = Arc::new(sandbox(&temp("cache-run"), &[], &[]));
+    let sandbox = Arc::new(sandbox(fs, &temp(fs, "cache-run"), &[], &[]));
     runtime.run(&second, &sandbox, b"{}").unwrap();
 }
 
@@ -1167,31 +1209,34 @@ fn input_is_json_with_toml_config() {
 
 #[test]
 fn style_sets_the_section_once() {
-    let root = temp("style");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "style");
     let wat = Wat::default()
         .style("pub(crate) enum Icon {}", 0)
         .style("pub(crate) enum Other {}", -3)
         .raw("(call $code (i32.const 1))");
-    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]), wat).unwrap();
     assert_eq!(out.style.as_deref(), Some("pub(crate) enum Icon {}"));
     warn(&out, 0, "one style section per run");
 }
 
 #[test]
 fn style_rejects_non_utf8() {
-    let root = temp("style-utf8");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "style-utf8");
     let mut wat = Wat::default();
     wat.data.extend_from_slice(&[0xff, 0xfe]);
     wat.style = Some(STYLE_ABI);
     let wat = wat
         .raw("(if (i32.ne (call $style (i32.const 0) (i32.const 2)) (i32.const -3)) (then unreachable))\n");
-    let out = run(sandbox(&root, &[], &[]), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]), wat).unwrap();
     assert_eq!(out.style, None);
 }
 
 #[test]
 fn style_shares_the_write_quota() {
-    let root = temp("style-quota");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "style-quota");
     let limits = Limits {
         write_bytes: 4,
         ..Limits::default()
@@ -1200,16 +1245,17 @@ fn style_shares_the_write_quota() {
         .write("a", "12")
         .style("abc", -4)
         .style("ab", 0);
-    let out = run(sandbox(&root, &[], &[]).with_limits(limits), wat).unwrap();
+    let out = run(sandbox(fs, &root, &[], &[]).with_limits(limits), wat).unwrap();
     assert_eq!(out.style.as_deref(), Some("ab"));
 }
 
 #[test]
 fn style_needs_abi_1_2() {
-    let root = temp("style-abi");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "style-abi");
     let mut wat = Wat::default().style("x", 0);
     wat.style = Some(Abi::new(1, 1));
-    let error = run(sandbox(&root, &[], &[]), wat).unwrap_err();
+    let error = run(sandbox(fs, &root, &[], &[]), wat).unwrap_err();
     assert_eq!(
         error.to_string(),
         "module test: imports `trug::style`, added in module ABI 1.2, but declares ABI 1.1; \

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use sasso::{CanonicalUrl, CanonicalizeContext, Importer, ImporterError, ImporterResult, Syntax};
 
+use terrarium::{Filesystem, Real};
+
 use crate::inputs::Inputs;
 use crate::packages::{Packages, StylePackage, Unresolved};
 use crate::resolve::Target;
@@ -37,6 +39,7 @@ const FEATURES: &str = "features";
 /// It records what it read and the directories it resolved URLs in; see
 /// [`PackageImporter::inputs`].
 pub struct PackageImporter {
+    pub(crate) fs: Filesystem,
     packages: Packages,
     gated_off: HashSet<String>,
     load_paths: Vec<PathBuf>,
@@ -64,6 +67,7 @@ impl PackageImporter {
             })
             .collect();
         Self {
+            fs: Real.into(),
             packages,
             gated_off,
             load_paths,
@@ -73,6 +77,12 @@ impl PackageImporter {
             library_classes: RefCell::new(BTreeSet::new()),
             app_classes: RefCell::new(BTreeSet::new()),
         }
+    }
+
+    /// Loads stylesheets from `fs` instead of the machine's own filesystem.
+    pub fn with_filesystem(mut self, fs: &Filesystem) -> Self {
+        self.fs = fs.clone();
+        self
     }
 
     /// Counts the stylesheets of the package with id `app` as the app's own in
@@ -122,7 +132,7 @@ impl PackageImporter {
         match text {
             Some(text) => crate::classes::sass_classes(text, &mut classes),
             None => {
-                if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(text) = self.fs.read_to_string(path) {
                     crate::classes::sass_classes(&text, &mut classes);
                 }
             }
@@ -155,9 +165,9 @@ impl PackageImporter {
         let mut miscased = Vec::new();
         for base in bases {
             let target = Target::new(base, url);
-            target.add_inputs(&mut self.inputs.borrow_mut());
+            target.add_inputs(&self.fs, &mut self.inputs.borrow_mut());
             let found = target
-                .find(from_import, &mut miscased)
+                .find(&self.fs, from_import, &mut miscased)
                 .map_err(|error| ImporterError {
                     message: error.to_string(),
                 })?;
@@ -272,7 +282,7 @@ impl Importer for PackageImporter {
         let Some(rest) = canonical.as_str().strip_prefix(SCHEME) else {
             let path = PathBuf::from(canonical.as_str());
             self.inputs.borrow_mut().files.insert(path.clone());
-            let contents = match std::fs::read_to_string(&path) {
+            let contents = match self.fs.read_to_string(&path) {
                 Ok(contents) => contents,
                 // Gone since it was found.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -343,13 +353,12 @@ mod tests {
     use super::*;
 
     /// A fresh directory holding `files`, with upper case in its path.
-    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trug-Importer-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn project(fs: &Filesystem, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = crate::testing::temp(fs, &format!("Importer-{name}"));
         for (path, text) in files {
             let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, text).unwrap();
         }
         dir
     }
@@ -369,7 +378,9 @@ mod tests {
     /// rest of trug has for it, upper case included, however deep the load.
     #[test]
     fn paths_keep_their_case() {
+        let fs = &crate::testing::memory();
         let dir = project(
+            fs,
             "case",
             &[
                 ("App.scss", "@use \"pkg:kit\" as kit;\n@use \"Own/Card\";\n"),
@@ -399,7 +410,7 @@ mod tests {
             deps: Default::default(),
             classes: None,
         }]);
-        let importer = PackageImporter::new(packages, Vec::new());
+        let importer = PackageImporter::new(packages, Vec::new()).with_filesystem(fs);
         let mut inputs = Inputs::new();
         let css = compile(&dir.join("App.scss"), &importer, &mut inputs).unwrap();
         assert!(
@@ -426,12 +437,12 @@ mod tests {
         let set = |classes: &[&str]| classes.iter().map(|c| (*c).to_owned()).collect();
         assert_eq!(importer.library_classes(), set(&["kit-button", "kit-off"]));
         assert_eq!(importer.app_classes(), set(&["own-card", "own-part"]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crate from crates.io and its fork from git may share a name and a version.
     #[test]
     fn features_are_a_packages_own() {
+        let fs = &crate::testing::memory();
         let source = |class: &str| {
             format!(
                 "@use \"pkg:kit/features\" as f;\n\
@@ -439,6 +450,7 @@ mod tests {
             )
         };
         let dir = project(
+            fs,
             "features",
             &[
                 (
@@ -464,27 +476,27 @@ mod tests {
             package("git+https://example.com/kit#1.0.0", "one", false),
             package("registry+https://example.com#kit@1.0.0", "two", true),
         ]);
-        let importer = PackageImporter::new(packages, Vec::new());
+        let importer = PackageImporter::new(packages, Vec::new()).with_filesystem(fs);
         let css = compile(&dir.join("app.scss"), &importer, &mut Inputs::new()).unwrap();
         assert!(css.contains(".two") && !css.contains(".one"), "{css}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_ambiguous_url_names_the_files() {
+        let fs = &crate::testing::memory();
         for load in ["@use", "@import"] {
             let source = format!("{load} \"part\";\n");
             let dir = project(
+                fs,
                 "ambiguous",
                 &[("app.scss", &source), ("_part.scss", ""), ("part.scss", "")],
             );
-            let importer = PackageImporter::without_cargo(Vec::new());
+            let importer = PackageImporter::without_cargo(Vec::new()).with_filesystem(fs);
             let error = compile(&dir.join("app.scss"), &importer, &mut Inputs::new())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("not clear which file"), "{error}");
             assert!(error.contains("_part.scss"), "{error}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

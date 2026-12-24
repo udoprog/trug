@@ -40,6 +40,7 @@ fn app(name: &str, toml: Option<&str>) -> PathBuf {
 
 fn request(app: &Path) -> BuildRequest {
     BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::load(&app.join("Trug.toml")).unwrap(),
         root: app.to_owned(),
         query: Query {
@@ -453,6 +454,7 @@ fn with_lib(test: &str, name: &str) -> (PathBuf, PathBuf) {
 
 fn library_request(lib: &Path) -> BuildRequest {
     BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::default(),
         ..request_at(lib)
     }
@@ -460,6 +462,7 @@ fn library_request(lib: &Path) -> BuildRequest {
 
 fn request_at(root: &Path) -> BuildRequest {
     BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::default(),
         root: root.to_owned(),
         query: Query {
@@ -564,6 +567,7 @@ fn cli_checks_a_library() {
 fn prune_checks_the_pruned_css() {
     let (_, app) = with_lib("prune", "prune-app");
     let loaded = |app: &Path| BuildRequest {
+        fs: terrarium::Real.into(),
         config: Config::load(&app.join("Trug.toml")).unwrap(),
         ..request_at(app)
     };

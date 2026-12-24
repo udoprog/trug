@@ -9,6 +9,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use terrarium::Filesystem;
+
 use super::{Error, Obtain, Workspace, obtain};
 use crate::config::{Module, ModuleLimits};
 use crate::inputs::Inputs;
@@ -20,6 +22,8 @@ use crate::report::{Event, Reporter};
 
 /// What the step needs besides the `[[module]]` list.
 pub struct StepRequest<'a> {
+    /// What the modules read, and their outputs are cached in.
+    pub fs: &'a Filesystem,
     /// The directory of `Trug.toml`.
     pub root: &'a Path,
     /// The cargo target dir the hidden workspace lives under.
@@ -78,12 +82,13 @@ pub fn run(
     request: &StepRequest<'_>,
     staging: &Path,
 ) -> Result<Vec<ModuleOutput>, Error> {
+    let fs = request.fs;
     if modules.is_empty() {
         return Ok(Vec::new());
     }
     let roots = modules
         .iter()
-        .map(|module| module_root(module, request.root))
+        .map(|module| module_root(fs, module, request.root))
         .collect::<Result<Vec<_>, _>>()?;
     let workspace = Workspace::new(request.root, request.target);
     let resolved = workspace.resolve(modules, request.query)?;
@@ -91,7 +96,7 @@ pub fn run(
     let cache = request
         .cache
         .as_ref()
-        .map(|dir| Cache::new(dir.join("out")));
+        .map(|dir| Cache::new(fs, dir.join("out")));
     let mut runs: Vec<ModuleOutput> = Vec::new();
     for (module, module_root) in modules.iter().zip(&roots) {
         let key = normalize(&module.package);
@@ -108,14 +113,16 @@ pub fn run(
                 workspace.build(package, request.query, request.jobs, request.quiet)?
             }
         };
-        let wasm = std::fs::read(&wasm_path).map_err(|e| Error::Io(wasm_path.clone(), e))?;
+        let wasm = fs
+            .read(&wasm_path)
+            .map_err(|e| Error::Io(wasm_path.clone(), e))?;
         let grants = Grants {
             read: module.read.clone(),
             env: module.env.clone(),
         };
         let mut forbidden = vec![request.target, staging];
         forbidden.extend(request.forbidden);
-        let sandbox = sandbox(module_root, request.root, &grants, &forbidden)?;
+        let sandbox = sandbox(fs, module_root, request.root, &grants, &forbidden)?;
         let (dirs, packages) = granted_packages(module, &sandbox, request.dependencies)?;
         let sandbox = Arc::new(
             sandbox
@@ -131,8 +138,13 @@ pub fn run(
                 let runtime = match &mut runtime {
                     Some(runtime) => runtime,
                     None => runtime.insert(
-                        Runtime::new(request.cache.as_ref().map(|d| d.join("compiled")))
-                            .map_err(Error::Run)?,
+                        Runtime::new(
+                            request
+                                .cache
+                                .as_ref()
+                                .map(|d| (fs.clone(), d.join("compiled"))),
+                        )
+                        .map_err(Error::Run)?,
                     ),
                 };
                 let loaded = runtime
@@ -184,7 +196,7 @@ pub fn run(
                 if package.source == super::SourceKind::Path
                     && let Some(dir) = package.manifest_path.parent()
                 {
-                    inputs.add_package(dir, &[]);
+                    inputs.add_package(fs, dir, &[]);
                 }
             }
         }
@@ -226,12 +238,12 @@ pub fn run(
 /// The directory a `[[module]]` entry's guest paths are relative to:
 /// `root` joined to `project` (the directory of `Trug.toml`), checked to be a
 /// directory.
-fn module_root(module: &Module, project: &Path) -> Result<PathBuf, Error> {
+fn module_root(fs: &Filesystem, module: &Module, project: &Path) -> Result<PathBuf, Error> {
     let Some(root) = &module.root else {
         return Ok(project.to_owned());
     };
     let path = project.join(root);
-    if !path.is_dir() {
+    if !fs.is_dir(&path) {
         return Err(Error::Config(format!(
             "{}: root {:?} is not a directory",
             module.package,
@@ -244,12 +256,13 @@ fn module_root(module: &Module, project: &Path) -> Result<PathBuf, Error> {
 /// The sandbox of a module rooted at `root`: `Trug.lock` of `project` and
 /// everything under `forbidden` stay unreadable however wide the root is.
 fn sandbox(
+    fs: &Filesystem,
     root: &Path,
     project: &Path,
     grants: &Grants,
     forbidden: &[&Path],
 ) -> Result<Sandbox, Error> {
-    let mut sandbox = Sandbox::new(root, grants).map_err(Error::Run)?;
+    let mut sandbox = Sandbox::new(fs, root, grants).map_err(Error::Run)?;
     sandbox.forbid(&project.join(super::LOCK_FILE));
     for path in forbidden {
         sandbox.forbid(path);
@@ -368,16 +381,16 @@ fn output_dir(module: &Module) -> Result<PathBuf, Error> {
 /// before any module has run, so a module whose first run fails still rebuilds once its
 /// input is fixed. A module whose `root` or grants are invalid is left out; the build
 /// reports those.
-pub fn grant_paths(modules: &[Module], project: &Path) -> Vec<PathBuf> {
+pub fn grant_paths(fs: &Filesystem, modules: &[Module], project: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = modules
         .iter()
         .filter_map(|module| {
-            let root = module_root(module, project).ok()?;
+            let root = module_root(fs, module, project).ok()?;
             let grants = Grants {
                 read: module.read.clone(),
                 env: Vec::new(),
             };
-            let sandbox = Sandbox::new(&root, &grants).ok()?;
+            let sandbox = Sandbox::new(fs, &root, &grants).ok()?;
             Some(watch_paths(&[], &sandbox))
         })
         .flatten()
@@ -467,26 +480,31 @@ const ENTRY: &str = "entry.json";
 
 /// Verified-trace output cache under `$TRUG_CACHE_DIR/modules/out`.
 pub struct Cache {
+    fs: Filesystem,
     dir: PathBuf,
 }
 
 impl Cache {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(fs: &Filesystem, dir: PathBuf) -> Self {
+        Self {
+            fs: fs.clone(),
+            dir,
+        }
     }
 
     /// The stored outcome of `key` if replaying its trace against `sandbox`
     /// gives every answer it recorded.
     pub fn lookup(&self, key: &str, sandbox: &Sandbox) -> Option<Outcome> {
+        let fs = &self.fs;
         let dir = self.dir.join(key);
-        let entry: Entry = serde_json::from_slice(&std::fs::read(dir.join(ENTRY)).ok()?).ok()?;
+        let entry: Entry = serde_json::from_slice(&fs.read(dir.join(ENTRY)).ok()?).ok()?;
         if !sandbox.replay(&entry.trace) {
             return None;
         }
         let stored = |sub: &str, paths: Vec<String>| {
             let mut out = BTreeMap::new();
             for (n, path) in paths.into_iter().enumerate() {
-                let bytes = std::fs::read(dir.join(sub).join(n.to_string())).ok()?;
+                let bytes = fs.read(dir.join(sub).join(n.to_string())).ok()?;
                 out.insert(path, bytes);
             }
             Some(out)
@@ -504,9 +522,10 @@ impl Cache {
     /// Replaces the entry of `key`; best effort, since a cache that cannot
     /// be written only costs a run.
     pub fn store(&self, key: &str, outcome: &Outcome) {
+        let fs = &self.fs;
         let dir = self.dir.join(key);
         let tmp = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs.remove_dir_all(&tmp);
         let entry = Entry {
             trace: outcome.trace.clone(),
             logs: outcome.logs.clone(),
@@ -517,17 +536,17 @@ impl Cache {
         };
         let written = (|| {
             for (sub, set) in [("files", &outcome.files), ("includes", &outcome.includes)] {
-                std::fs::create_dir_all(tmp.join(sub))?;
+                fs.create_dir_all(tmp.join(sub))?;
                 for (n, bytes) in set.values().enumerate() {
-                    std::fs::write(tmp.join(sub).join(n.to_string()), bytes)?;
+                    fs.write(tmp.join(sub).join(n.to_string()), bytes)?;
                 }
             }
-            std::fs::write(tmp.join(ENTRY), serde_json::to_vec(&entry)?)?;
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::rename(&tmp, &dir)
+            fs.write(tmp.join(ENTRY), serde_json::to_vec(&entry)?)?;
+            let _ = fs.remove_dir_all(&dir);
+            fs.rename(&tmp, &dir)
         })();
         if written.is_err() {
-            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = fs.remove_dir_all(&tmp);
         }
     }
 }

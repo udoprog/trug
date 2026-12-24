@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use terrarium::Filesystem;
+
 use crate::class_module::ClassModule;
 use crate::inputs::Inputs;
 
@@ -92,12 +94,14 @@ pub(crate) struct Sources {
 
 impl Sources {
     /// The source at `path`, a canonical one.
-    pub fn file(&mut self, path: &Path) -> Result<Arc<Source>, ReadError> {
+    pub fn file(&mut self, fs: &Filesystem, path: &Path) -> Result<Arc<Source>, ReadError> {
         if let Some(source) = self.read.get(path) {
             return Ok(source.clone());
         }
         self.inputs.files.insert(path.to_owned());
-        let text = std::fs::read_to_string(path).map_err(|e| ReadError(path.to_owned(), e))?;
+        let text = fs
+            .read_to_string(path)
+            .map_err(|e| ReadError(path.to_owned(), e))?;
         let source = Arc::new(Source::new(path, &text));
         self.read.insert(path.to_owned(), source.clone());
         Ok(source)
@@ -107,15 +111,16 @@ impl Sources {
     /// test code. A missing root is an error.
     pub fn under(
         &mut self,
+        fs: &Filesystem,
         roots: &[PathBuf],
     ) -> Result<BTreeMap<PathBuf, Arc<Source>>, ReadError> {
         let mut files = BTreeSet::new();
         for root in roots {
-            rust_files(root, &mut files, &mut self.inputs)?;
+            rust_files(fs, root, &mut files, &mut self.inputs)?;
         }
         let mut sources = BTreeMap::new();
         for file in files {
-            let source = self.file(&file)?;
+            let source = self.file(fs, &file)?;
             sources.insert(file, source);
         }
         let tests = test_files(&sources);
@@ -126,6 +131,7 @@ impl Sources {
 
 /// Adds the `.rs` files at or under `path`, canonical, and records the directories listed.
 fn rust_files(
+    fs: &Filesystem,
     path: &Path,
     files: &mut BTreeSet<PathBuf>,
     inputs: &mut Inputs,
@@ -134,35 +140,36 @@ fn rust_files(
         let path = path.to_owned();
         |e: std::io::Error| ReadError(path, e)
     };
-    if std::fs::metadata(path).map_err(error(path))?.is_file() {
-        files.insert(canonical(path));
+    if fs.metadata(path).map_err(error(path))?.is_file() {
+        files.insert(canonical(fs, path));
         return Ok(());
     }
     let mut stack = vec![path.to_owned()];
     while let Some(dir) = stack.pop() {
         inputs.dirs.insert(crate::inputs::absolute(&dir));
-        for entry in std::fs::read_dir(&dir).map_err(error(&dir))? {
+        for entry in fs.read_dir(&dir).map_err(error(&dir))? {
             let entry = entry.map_err(error(&dir))?;
             let path = entry.path();
             if entry.file_type().map_err(error(&path))?.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") && path.is_file() {
-                files.insert(canonical(&path));
+            } else if path.extension().is_some_and(|ext| ext == "rs") && fs.is_file(&path) {
+                files.insert(canonical(fs, &path));
             }
         }
     }
     Ok(())
 }
 
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| crate::inputs::absolute(path))
+pub(crate) fn canonical(fs: &Filesystem, path: &Path) -> PathBuf {
+    fs.canonicalize(path)
+        .unwrap_or_else(|_| crate::inputs::absolute(path))
 }
 
 /// The files of `modules`, canonical.
-pub(crate) fn class_module_files(modules: &[&ClassModule]) -> BTreeSet<PathBuf> {
+pub(crate) fn class_module_files(fs: &Filesystem, modules: &[&ClassModule]) -> BTreeSet<PathBuf> {
     modules
         .iter()
-        .map(|module| canonical(&module.path))
+        .map(|module| canonical(fs, &module.path))
         .collect()
 }
 

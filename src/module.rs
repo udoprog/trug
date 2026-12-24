@@ -11,6 +11,8 @@
     clippy::arithmetic_side_effects
 )]
 
+use terrarium::Filesystem;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -585,6 +587,7 @@ fn scope(patterns: &[&str]) -> Result<Scope, Error> {
 
 /// The project a module runs against: its root, grants, forbidden paths and limits.
 pub struct Sandbox {
+    fs: Filesystem,
     root: PathBuf,
     /// Grants on paths under the root.
     main: Scope,
@@ -601,9 +604,9 @@ impl Sandbox {
     /// `[[module]] root`. A `Trug.lock` there is never readable. A grant
     /// `pkg:<crate>/<glob>` is on a package of the app's dependency graph, whose
     /// directory [`Sandbox::with_packages`] gives.
-    pub fn new(root: &Path, grants: &Grants) -> Result<Self, Error> {
-        let root = root
-            .canonicalize()
+    pub fn new(fs: &Filesystem, root: &Path, grants: &Grants) -> Result<Self, Error> {
+        let root = fs
+            .canonicalize(root)
             .map_err(|e| Error::Io(root.to_owned(), e))?;
         let mut main = Vec::new();
         let mut packages: BTreeMap<String, Vec<&str>> = BTreeMap::new();
@@ -634,6 +637,7 @@ impl Sandbox {
             .map(|(name, patterns)| Ok((name, scope(&patterns)?)))
             .collect::<Result<_, Error>>()?;
         let mut sandbox = Self {
+            fs: fs.clone(),
             forbidden: Vec::new(),
             root,
             main,
@@ -655,18 +659,20 @@ impl Sandbox {
     /// Where each granted `pkg:` crate lives, by normalized name; a granted crate left out
     /// (not in the app's dependency graph) reads as not found.
     pub fn with_packages(mut self, dirs: &BTreeMap<String, PathBuf>) -> Self {
+        let fs = &self.fs;
         for (name, scope) in &mut self.packages {
             scope.dir = dirs
                 .get(name)
-                .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()));
+                .map(|dir| fs.canonicalize(dir).unwrap_or_else(|_| dir.clone()));
         }
         self
     }
 
     /// Makes `path` and everything under it unreadable, whatever the grants say.
     pub fn forbid(&mut self, path: &Path) {
-        let path = path
-            .canonicalize()
+        let fs = &self.fs;
+        let path = fs
+            .canonicalize(path)
             .or_else(|_| std::path::absolute(path))
             .unwrap_or_else(|_| path.to_owned());
         self.forbidden.push(path);
@@ -732,7 +738,7 @@ impl Sandbox {
             scope
                 .dir
                 .as_ref()
-                .is_none_or(|dir| matches!(dir.join(&rel).try_exists(), Ok(false)))
+                .is_none_or(|dir| matches!(self.fs.try_exists(dir.join(&rel)), Ok(false)))
         })
     }
 
@@ -815,6 +821,7 @@ impl Sandbox {
 
     /// Resolves a guest path for a read-like call to its normalized form and where it is.
     fn resolve(&self, raw: &str, want: Want) -> Result<(String, PathBuf), Refused> {
+        let fs = &self.fs;
         let Some((package, rel)) = split_guest(raw) else {
             return Err(Refused::new(
                 INVALID_PATH,
@@ -866,7 +873,7 @@ impl Sandbox {
         } else {
             dir.join(&rel)
         };
-        let canonical = match path.canonicalize() {
+        let canonical = match fs.canonicalize(&path) {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(Refused::new(NOT_FOUND, format!("{raw:?} does not exist")));
@@ -992,12 +999,12 @@ impl Loaded {
 pub struct Runtime {
     engine: Engine,
     linker: Linker<State>,
-    cache: Option<PathBuf>,
+    cache: Option<(Filesystem, PathBuf)>,
 }
 
 impl Runtime {
     /// Compiled code is cached in `cache` (`$TRUG_CACHE_DIR/modules/compiled`) when given.
-    pub fn new(cache: Option<PathBuf>) -> Result<Self, Error> {
+    pub fn new(cache: Option<(Filesystem, PathBuf)>) -> Result<Self, Error> {
         let mut config = Config::new();
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| Error::Engine(e.to_string()))?;
@@ -1050,34 +1057,33 @@ impl Runtime {
         })
     }
 
-    fn cache_path(&self, sha256: &str) -> Option<PathBuf> {
-        Some(self.cache.as_ref()?.join(format!("{sha256}.cwasm")))
+    fn cache_path(&self, sha256: &str) -> Option<(&Filesystem, PathBuf)> {
+        let (fs, dir) = self.cache.as_ref()?;
+        Some((fs, dir.join(format!("{sha256}.cwasm"))))
     }
 
     fn cached(&self, sha256: &str) -> Option<Module> {
-        let path = self.cache_path(sha256)?;
-        if !path.is_file() {
-            return None;
-        }
+        let (fs, path) = self.cache_path(sha256)?;
+        let bytes = fs.read(path).ok()?;
         // SAFETY: the file is one `store_cached` wrote with `Module::serialize`
         // into trug's own cache; wasmtime rejects one from another engine or version.
-        unsafe { Module::deserialize_file(&self.engine, &path) }.ok()
+        unsafe { Module::deserialize(&self.engine, bytes) }.ok()
     }
 
     /// Best effort: a cache that cannot be written only costs a recompile.
     fn store_cached(&self, sha256: &str, module: &Module) {
-        let (Some(path), Ok(bytes)) = (self.cache_path(sha256), module.serialize()) else {
+        let (Some((fs, path)), Ok(bytes)) = (self.cache_path(sha256), module.serialize()) else {
             return;
         };
         let Some(dir) = path.parent() else {
             return;
         };
-        if std::fs::create_dir_all(dir).is_err() {
+        if fs.create_dir_all(dir).is_err() {
             return;
         }
         let tmp = dir.join(format!("{sha256}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if fs.write(&tmp, bytes).is_err() || fs.rename(&tmp, &path).is_err() {
+            let _ = fs.remove_file(&tmp);
         }
     }
 
@@ -1390,7 +1396,7 @@ fn give(caller: &mut Caller<'_, State>, data: &[u8]) -> wasmtime::Result<i64> {
     Ok((i64::from(ptr) << 32) | i64::from(len))
 }
 
-fn kind(meta: &std::fs::Metadata) -> Kind {
+fn kind(meta: &terrarium::Metadata) -> Kind {
     if meta.is_file() {
         Kind::File
     } else if meta.is_dir() {
@@ -1402,8 +1408,10 @@ fn kind(meta: &std::fs::Metadata) -> Kind {
 
 /// The bytes of a granted file, if no more than `left` bytes of read quota remain.
 fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, Refused> {
+    let fs = &sandbox.fs;
     let (_, path) = sandbox.resolve(raw, Want::File)?;
-    let meta = std::fs::metadata(&path)
+    let meta = fs
+        .metadata(&path)
         .map_err(|e| Refused::new(NOT_FOUND, format!("reading {raw:?}: {e}")))?;
     // Opening a named pipe waits for a writer, which may never come.
     if !meta.is_file() {
@@ -1418,7 +1426,8 @@ fn read_file(sandbox: &Sandbox, raw: &str, left: u64) -> Result<Vec<u8>, Refused
             format!("reading {raw:?} exceeds the read quota"),
         ));
     }
-    let bytes = std::fs::read(&path)
+    let bytes = fs
+        .read(&path)
         .map_err(|e| Refused::new(NOT_FOUND, format!("reading {raw:?}: {e}")))?;
     if bytes.len() as u64 > left {
         return Err(Refused::new(
@@ -1464,16 +1473,17 @@ struct ListEntry {
 
 /// The JSON entry list of a granted directory.
 fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, Refused> {
+    let fs = &sandbox.fs;
     let (rel, path) = sandbox.resolve(raw, Want::Dir)?;
     let io = |e: io::Error| Refused::new(NOT_FOUND, format!("listing {raw:?}: {e}"));
-    if !path.is_dir() {
+    if !fs.is_dir(&path) {
         return Err(Refused::new(
             INVALID_PATH,
             format!("{raw:?} is not a directory"),
         ));
     }
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&path).map_err(io)? {
+    for entry in fs.read_dir(&path).map_err(io)? {
         let entry = entry.map_err(io)?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -1487,13 +1497,14 @@ fn list_dir(sandbox: &Sandbox, raw: &str) -> Result<Vec<u8>, Refused> {
         // Compared where a link leads, as opening it would be.
         let linked = entry.file_type().is_ok_and(|t| t.is_symlink());
         if sandbox.forbidden(&full)
-            || linked && full.canonicalize().is_ok_and(|to| sandbox.forbidden(&to))
+            || linked
+                && fs
+                    .canonicalize(&full)
+                    .is_ok_and(|to| sandbox.forbidden(&to))
         {
             continue;
         }
-        let kind = std::fs::metadata(&full)
-            .map(|m| kind(&m))
-            .unwrap_or(Kind::Other);
+        let kind = fs.metadata(&full).map(|m| kind(&m)).unwrap_or(Kind::Other);
         let want = if kind == Kind::Dir {
             Want::Dir
         } else {
@@ -1527,8 +1538,10 @@ fn list(caller: &mut Caller<'_, State>, raw: &str) -> wasmtime::Result<i64> {
 }
 
 fn stat_path(sandbox: &Sandbox, raw: &str) -> Result<Stat, Refused> {
+    let fs = &sandbox.fs;
     let (rel, path) = sandbox.resolve(raw, Want::Any)?;
-    let meta = std::fs::metadata(&path)
+    let meta = fs
+        .metadata(&path)
         .map_err(|e| Refused::new(NOT_FOUND, format!("stat {raw:?}: {e}")))?;
     let want = if meta.is_dir() { Want::Dir } else { Want::File };
     if !sandbox.granted(&rel, want) {

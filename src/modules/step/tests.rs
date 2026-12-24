@@ -3,11 +3,8 @@ use std::sync::Arc;
 
 use super::*;
 
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("trug-step-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(fs: &Filesystem, name: &str) -> PathBuf {
+    crate::testing::temp(fs, name)
 }
 
 /// Reads `a.txt` and writes it to `out.txt`, or `missing` when the read fails.
@@ -47,8 +44,14 @@ fn grants(read: &[&str]) -> Grants {
 }
 
 /// Looks `wasm` up in `cache` and runs it on a miss, as the step does.
-fn run_cached(cache: &Cache, root: &Path, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
-    run_in(cache, Sandbox::new(root, grants).unwrap(), wasm, grants)
+fn run_cached(
+    fs: &Filesystem,
+    cache: &Cache,
+    root: &Path,
+    wasm: &[u8],
+    grants: &Grants,
+) -> (Vec<u8>, bool) {
+    run_in(cache, Sandbox::new(fs, root, grants).unwrap(), wasm, grants)
 }
 
 fn run_in(cache: &Cache, sandbox: Sandbox, wasm: &[u8], grants: &Grants) -> (Vec<u8>, bool) {
@@ -77,103 +80,103 @@ fn run_declared(
 
 #[test]
 fn cache_hits_until_an_observed_file_or_a_grant_changes() {
-    let root = temp("cache");
-    let cache = Cache::new(root.join("cache"));
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "cache");
+    let cache = Cache::new(fs, root.join("cache"));
     let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("a.txt"), "one").unwrap();
-    std::fs::write(project.join("b.txt"), "unrelated").unwrap();
+    fs.create_dir_all(&project).unwrap();
+    fs.write(project.join("a.txt"), "one").unwrap();
+    fs.write(project.join("b.txt"), "unrelated").unwrap();
     let wasm = copier();
     let granted = grants(&["a.txt"]);
 
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"one".to_vec(), false)
     );
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"one".to_vec(), true)
     );
 
     // A file the module never observed does not matter.
-    std::fs::write(project.join("b.txt"), "changed").unwrap();
+    fs.write(project.join("b.txt"), "changed").unwrap();
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"one".to_vec(), true)
     );
 
     // The observed file changed: the trace no longer matches and the module runs again.
-    std::fs::write(project.join("a.txt"), "two").unwrap();
+    fs.write(project.join("a.txt"), "two").unwrap();
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"two".to_vec(), false)
     );
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"two".to_vec(), true)
     );
 
     // Without the grant the read is denied: another key, so another run.
     let none = grants(&[]);
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &none),
+        run_cached(fs, &cache, &project, &wasm, &none),
         (b"missing".to_vec(), false)
     );
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &none),
+        run_cached(fs, &cache, &project, &wasm, &none),
         (b"missing".to_vec(), true)
     );
     // A denied read stays denied when the file changes, so the entry still holds.
-    std::fs::write(project.join("a.txt"), "three").unwrap();
+    fs.write(project.join("a.txt"), "three").unwrap();
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &none),
+        run_cached(fs, &cache, &project, &wasm, &none),
         (b"missing".to_vec(), true)
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_cached_run_does_not_hide_a_wrong_declared_abi() {
-    let root = temp("declared-abi");
-    let cache = Cache::new(root.join("cache"));
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "declared-abi");
+    let cache = Cache::new(fs, root.join("cache"));
     let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("a.txt"), "one").unwrap();
+    fs.create_dir_all(&project).unwrap();
+    fs.write(project.join("a.txt"), "one").unwrap();
     let wasm = copier();
     let granted = grants(&["a.txt"]);
     let run = |abi| {
-        let sandbox = Sandbox::new(&project, &granted).unwrap();
+        let sandbox = Sandbox::new(fs, &project, &granted).unwrap();
         run_declared(&cache, sandbox, &wasm, &granted, abi)
     };
     assert_eq!(run(Abi::new(1, 0)).unwrap(), (b"one".to_vec(), false));
     assert_eq!(run(Abi::new(1, 0)).unwrap(), (b"one".to_vec(), true));
     let error = run(Abi::new(1, 1)).unwrap_err().to_string();
     assert!(error.contains("its metadata declares ABI 1.1"), "{error}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_missing_file_that_appears_misses_the_cache() {
-    let root = temp("appears");
-    let cache = Cache::new(root.join("cache"));
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "appears");
+    let cache = Cache::new(fs, root.join("cache"));
     let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
+    fs.create_dir_all(&project).unwrap();
     let wasm = copier();
     let granted = grants(&["*.txt"]);
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"missing".to_vec(), false)
     );
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"missing".to_vec(), true)
     );
-    std::fs::write(project.join("a.txt"), "new").unwrap();
+    fs.write(project.join("a.txt"), "new").unwrap();
     assert_eq!(
-        run_cached(&cache, &project, &wasm, &granted),
+        run_cached(fs, &cache, &project, &wasm, &granted),
         (b"new".to_vec(), false)
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -196,7 +199,8 @@ fn keys_cover_what_a_run_depends_on() {
 
 #[test]
 fn watch_paths_are_observations_and_grant_prefixes() {
-    let root = temp("watch-paths").canonicalize().unwrap();
+    let fs = &crate::testing::memory();
+    let root = fs.canonicalize(temp(fs, "watch-paths")).unwrap();
     let trace = vec![
         Observation::Read {
             path: "a.txt".into(),
@@ -207,17 +211,18 @@ fn watch_paths_are_observations_and_grant_prefixes() {
             answer: module::Answer::Error(-1),
         },
     ];
-    let sandbox = Sandbox::new(&root, &grants(&["docs/**/*.md", "a.txt", "*.toml"])).unwrap();
+    let sandbox = Sandbox::new(fs, &root, &grants(&["docs/**/*.md", "a.txt", "*.toml"])).unwrap();
     let watch = watch_paths(&trace, &sandbox);
     assert_eq!(watch, [root.clone(), root.join("a.txt"), root.join("docs")]);
 }
 
 #[test]
 fn grant_paths_are_under_each_modules_root_before_any_run() {
-    let base = temp("grant-paths");
+    let fs = &crate::testing::memory();
+    let base = temp(fs, "grant-paths");
     let project = base.join("site");
-    std::fs::create_dir_all(project.join("content")).unwrap();
-    std::fs::create_dir_all(base.join("manual")).unwrap();
+    fs.create_dir_all(project.join("content")).unwrap();
+    fs.create_dir_all(base.join("manual")).unwrap();
     let modules: Vec<Module> = [
         "package = \"a\"\npath = \"a\"\nread = [\"content/**/*.md\"]",
         "package = \"b\"\npath = \"b\"\nroot = \"..\"\nread = [\"manual/*.md\", \"name.txt\"]",
@@ -226,9 +231,9 @@ fn grant_paths_are_under_each_modules_root_before_any_run() {
     .iter()
     .map(|entry| toml::from_str(entry).unwrap())
     .collect();
-    let base = base.canonicalize().unwrap();
+    let base = fs.canonicalize(&base).unwrap();
     assert_eq!(
-        grant_paths(&modules, &project),
+        grant_paths(fs, &modules, &project),
         [
             base.join("manual"),
             base.join("name.txt"),
@@ -260,9 +265,10 @@ fn failing() -> Vec<u8> {
 
 #[test]
 fn a_failed_run_returns_what_it_observed() {
-    let root = temp("failed-trace");
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "failed-trace");
     let granted = grants(&["a.txt"]);
-    let sandbox = Arc::new(Sandbox::new(&root, &granted).unwrap());
+    let sandbox = Arc::new(Sandbox::new(fs, &root, &granted).unwrap());
     let runtime = Runtime::new(None).unwrap();
     let loaded = runtime.load("failing", &failing()).unwrap();
     let Err((error, trace)) = runtime.run_traced(&loaded, &sandbox, b"{}") else {
@@ -292,26 +298,27 @@ fn output_dirs_stay_inside_dist() {
 }
 
 /// A project at `repo/site` whose module reads `repo/a.txt` through `root = ".."`.
-fn wider(name: &str) -> (PathBuf, PathBuf, Module) {
-    let dir = temp(name);
+fn wider(fs: &Filesystem, name: &str) -> (PathBuf, PathBuf, Module) {
+    let dir = temp(fs, name);
     let repo = dir.join("repo");
     let site = repo.join("site");
-    std::fs::create_dir_all(&site).unwrap();
+    fs.create_dir_all(&site).unwrap();
     let module: Module = toml::from_str("package = \"m\"\npath = \"m\"\nroot = \"..\"").unwrap();
     (dir, site, module)
 }
 
 #[test]
 fn a_wider_root_reads_and_invalidates_outside_trug_toml() {
-    let (dir, site, module) = wider("wider");
+    let fs = &crate::testing::memory();
+    let (dir, site, module) = wider(fs, "wider");
     let repo = site.parent().unwrap().to_owned();
-    std::fs::write(repo.join("a.txt"), "outside").unwrap();
-    let cache = Cache::new(dir.join("cache"));
+    fs.write(repo.join("a.txt"), "outside").unwrap();
+    let cache = Cache::new(fs, dir.join("cache"));
     let wasm = copier();
     let granted = grants(&["a.txt"]);
-    let root = module_root(&module, &site).unwrap();
-    let open = || sandbox(&root, &site, &granted, &[]).unwrap();
-    assert_eq!(open().root(), repo.canonicalize().unwrap());
+    let root = module_root(fs, &module, &site).unwrap();
+    let open = || sandbox(fs, &root, &site, &granted, &[]).unwrap();
+    assert_eq!(open().root(), fs.canonicalize(&repo).unwrap());
 
     assert_eq!(
         run_in(&cache, open(), &wasm, &granted),
@@ -322,30 +329,31 @@ fn a_wider_root_reads_and_invalidates_outside_trug_toml() {
         (b"outside".to_vec(), true)
     );
     // Editing the file outside `Trug.toml`'s directory misses the cache.
-    std::fs::write(repo.join("a.txt"), "edited").unwrap();
+    fs.write(repo.join("a.txt"), "edited").unwrap();
     assert_eq!(
         run_in(&cache, open(), &wasm, &granted),
         (b"edited".to_vec(), false)
     );
     let watch = watch_paths(&[], &open());
-    assert_eq!(watch, [repo.canonicalize().unwrap().join("a.txt")]);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(watch, [fs.canonicalize(&repo).unwrap().join("a.txt")]);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_wider_root_keeps_never_readable_paths() {
-    let (dir, site, module) = wider("never");
+    let fs = &crate::testing::memory();
+    let (dir, site, module) = wider(fs, "never");
     let repo = site.parent().unwrap().to_owned();
     let target = site.join("target");
-    std::fs::create_dir_all(target.join("trug/modules")).unwrap();
-    std::fs::write(target.join("trug/modules/Cargo.toml"), "x").unwrap();
-    std::fs::create_dir_all(site.join("dist")).unwrap();
-    std::fs::write(site.join("dist/index.html"), "x").unwrap();
-    std::fs::write(site.join("Trug.lock"), "x").unwrap();
-    std::fs::write(site.join("ok.txt"), "x").unwrap();
+    fs.create_dir_all(target.join("trug/modules")).unwrap();
+    fs.write(target.join("trug/modules/Cargo.toml"), "x")
+        .unwrap();
+    fs.create_dir_all(site.join("dist")).unwrap();
+    fs.write(site.join("dist/index.html"), "x").unwrap();
+    fs.write(site.join("Trug.lock"), "x").unwrap();
+    fs.write(site.join("ok.txt"), "x").unwrap();
     let wasm = copier();
-    let root = module_root(&module, &site).unwrap();
+    let root = module_root(fs, &module, &site).unwrap();
     let dist = site.join("dist");
     for path in [
         "site/Trug.lock",
@@ -355,11 +363,11 @@ fn a_wider_root_keeps_never_readable_paths() {
     ] {
         // Put the file where the copier reads it: `a.txt` links to `path`.
         let link = repo.join("a.txt");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(repo.join(path), &link).unwrap();
+        let _ = fs.remove_file(&link);
+        fs.symlink(repo.join(path), &link).unwrap();
         let granted = grants(&["a.txt", "site/**"]);
-        let sandbox = sandbox(&root, &site, &granted, &[&target, &dist]).unwrap();
-        let cache = Cache::new(dir.join("cache").join(path));
+        let sandbox = sandbox(fs, &root, &site, &granted, &[&target, &dist]).unwrap();
+        let cache = Cache::new(fs, dir.join("cache").join(path));
         let (out, _) = run_in(&cache, sandbox, &wasm, &granted);
         let expected: &[u8] = if path == "site/ok.txt" {
             b"x"
@@ -368,21 +376,20 @@ fn a_wider_root_keeps_never_readable_paths() {
         };
         assert_eq!(out, expected, "{path}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_root_must_be_a_directory() {
-    let (dir, site, mut module) = wider("root");
-    std::fs::write(site.join("file"), "").unwrap();
+    let fs = &crate::testing::memory();
+    let (_, site, mut module) = wider(fs, "root");
+    fs.write(site.join("file"), "").unwrap();
     for root in ["missing", "file"] {
         module.root = Some(root.into());
-        let error = module_root(&module, &site).unwrap_err().to_string();
+        let error = module_root(fs, &module, &site).unwrap_err().to_string();
         assert!(error.contains("m: root") && error.contains(root), "{error}");
     }
     module.root = None;
-    assert_eq!(module_root(&module, &site).unwrap(), site);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(module_root(fs, &module, &site).unwrap(), site);
 }
 
 /// Reads `a.txt`, includes it as `inc/a.txt` and writes `done` to `out.txt` (ABI 1.1).
@@ -417,14 +424,15 @@ fn includer() -> Vec<u8> {
 
 #[test]
 fn the_cache_replays_includes() {
-    let root = temp("include-cache");
-    let cache = Cache::new(root.join("cache"));
+    let fs = &crate::testing::memory();
+    let root = temp(fs, "include-cache");
+    let cache = Cache::new(fs, root.join("cache"));
     let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("a.txt"), "one").unwrap();
+    fs.create_dir_all(&project).unwrap();
+    fs.write(project.join("a.txt"), "one").unwrap();
     let wasm = includer();
     let granted = grants(&["a.txt"]);
-    let sandbox = Arc::new(Sandbox::new(&project, &granted).unwrap());
+    let sandbox = Arc::new(Sandbox::new(fs, &project, &granted).unwrap());
     let key = cache_key(&wasm, Abi::new(1, 1), b"{}", &granted, &Limits::default());
     assert!(cache.lookup(&key, &sandbox).is_none());
 
@@ -439,7 +447,6 @@ fn the_cache_replays_includes() {
     assert_eq!(replayed.includes, outcome.includes);
 
     // The included file's source changed: the trace misses and the module runs again.
-    std::fs::write(project.join("a.txt"), "two").unwrap();
+    fs.write(project.join("a.txt"), "two").unwrap();
     assert!(cache.lookup(&key, &sandbox).is_none());
-    let _ = std::fs::remove_dir_all(&root);
 }

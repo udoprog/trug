@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 
+use terrarium::Filesystem;
+
 use crate::config::Hook;
 use crate::inputs::normalize;
 use crate::stamp::Walk;
@@ -65,25 +67,26 @@ impl Declared {
     }
 
     /// Whether every output exists.
-    pub fn outputs_exist(&self) -> bool {
-        self.outputs.iter().all(|output| output.exists())
+    pub fn outputs_exist(&self, fs: &Filesystem) -> bool {
+        self.outputs.iter().all(|output| fs.exists(output))
     }
 
     /// The files that match now, sorted, skipping what `walk` skips and the outputs.
     pub fn files(&self, walk: &Walk) -> Vec<PathBuf> {
+        let fs = &walk.fs;
         let mut files = Vec::new();
         let mut pending: Vec<PathBuf> = self.bases();
         while let Some(at) = pending.pop() {
             if walk.skipped(&at) || self.is_output(&at) {
                 continue;
             }
-            if at.is_file() {
+            if fs.is_file(&at) {
                 if self.matches(&at) {
                     files.push(at);
                 }
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(&at) else {
+            let Ok(entries) = fs.read_dir(&at) else {
                 continue;
             };
             pending.extend(entries.flatten().map(|entry| entry.path()));
@@ -219,10 +222,10 @@ mod tests {
 
     #[test]
     fn lists_matching_files_skipping_outputs_and_build_dirs() {
-        let root = std::env::temp_dir().join(format!("trug-hooks-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "hooks-files");
         for dir in ["style/deep", "dist", "target"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
+            fs.create_dir_all(root.join(dir)).unwrap();
         }
         for file in [
             "style/a.scss",
@@ -232,12 +235,13 @@ mod tests {
             "dist/d.scss",
             "target/e.scss",
         ] {
-            std::fs::write(root.join(file), "").unwrap();
+            fs.write(root.join(file), "").unwrap();
         }
         let declared = Declared::new(&hook(&["**/*.scss"], &["style/_gen.scss"]), &root)
             .unwrap()
             .unwrap();
         let walk = Walk {
+            fs: fs.clone(),
             skip: vec![root.join("dist"), root.join("target")],
             staging_prefix: ".dist.trug-".into(),
             beside: None,
@@ -246,9 +250,8 @@ mod tests {
             declared.files(&walk),
             [root.join("style/a.scss"), root.join("style/deep/b.scss")]
         );
-        assert!(declared.outputs_exist());
-        std::fs::remove_file(root.join("style/_gen.scss")).unwrap();
-        assert!(!declared.outputs_exist());
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(declared.outputs_exist(fs));
+        fs.remove_file(root.join("style/_gen.scss")).unwrap();
+        assert!(!declared.outputs_exist(fs));
     }
 }

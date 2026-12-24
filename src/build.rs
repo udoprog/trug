@@ -15,6 +15,8 @@ use cargo_metadata::diagnostic::{Diagnostic, DiagnosticLevel};
 use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
+use terrarium::Filesystem;
+
 use crate::bindgen::Cache;
 use crate::config::{Config, Hook, Paths, Stage};
 use crate::dist::{Place, Staging};
@@ -128,6 +130,9 @@ impl From<crate::packages::Error> for Error {
 
 #[derive(Clone, Debug)]
 pub struct BuildRequest {
+    /// What the build reads and writes. What it runs, cargo and the hooks among it, uses the
+    /// machine's own, so only a page without either can be built in another.
+    pub fs: Filesystem,
     pub config: Config,
     /// The directory holding Trug.toml.
     pub root: PathBuf,
@@ -333,8 +338,8 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
-    fn load(&self) -> Result<crate::config::Loaded, crate::config::Error> {
-        crate::config::read(&self.path, self.optional)
+    fn load(&self, fs: &Filesystem) -> Result<crate::config::Loaded, crate::config::Error> {
+        crate::config::read(fs, &self.path, self.optional)
     }
 
     /// Every file whose change may change what [`ConfigFile::load`] reads.
@@ -399,9 +404,10 @@ impl Pipeline {
     /// Reads `file` at the start of every build, so its edits apply to the next one; a file
     /// that fails to load fails that build.
     pub fn with_config_file(mut self, mut file: ConfigFile) -> Self {
+        let fs = &self.request.fs;
         // Named as the root is when it is there, so that it is not watched under a second name.
         let root = &self.request.root;
-        let real = |dir: &Path| dir.canonicalize().ok();
+        let real = |dir: &Path| fs.canonicalize(dir).ok();
         if let (Some(dir), Some(name)) = (file.path.parent(), file.path.file_name())
             && real(dir).is_some_and(|dir| real(root) == Some(dir))
         {
@@ -483,7 +489,7 @@ impl Pipeline {
     /// while a step ran are among them, whether or not it read them before.
     pub fn stale(&mut self) -> Vec<PathBuf> {
         let records = &mut self.records;
-        let mut stale: BTreeSet<_> = records.before.stale().cloned().collect();
+        let mut stale: BTreeSet<_> = records.before.stale(&self.request.fs).cloned().collect();
         let (Some(walk), Some(start)) = (&records.walk, records.start) else {
             return stale.into_iter().collect();
         };
@@ -518,15 +524,16 @@ impl Pipeline {
             warned,
             on_write,
         } = self;
+        let fs = &request.fs.clone();
         records.before = Before::default();
         if let Some(file) = config_file {
             // Until it loads, what the last good plan read is still watched.
             for path in file.candidates() {
                 let path = absolute(&path);
-                records.before.note(path.clone());
+                records.before.note(fs, path.clone());
                 records.plan.files.insert(path);
             }
-            let loaded = file.load().map_err(Error::Config)?;
+            let loaded = file.load(fs).map_err(Error::Config)?;
             for warning in loaded.warnings.iter().filter(|w| !warned.contains(w)) {
                 request.reporter.emit(&Event::Warning(warning));
             }
@@ -557,9 +564,10 @@ impl Pipeline {
             }
         }
         let page = absolute(&paths.target);
-        records.before.note(page.clone());
+        records.before.note(fs, page.clone());
         records.plan.files.insert(page);
-        let html = std::fs::read_to_string(&paths.target)
+        let html = fs
+            .read_to_string(&paths.target)
             .map_err(|e| Error::Io(paths.target.clone(), e))?;
         if let Some(line) = html::missed_directive(&html) {
             return Err(Error::Html(format!(
@@ -573,7 +581,7 @@ impl Pipeline {
         let base = html::public_url_base(&html);
         let public_url = public_url_of(request, base.as_ref());
         timer.report.public_url = public_url.clone();
-        let plan = Plan::new(&directives, &paths)?;
+        let plan = Plan::new(fs, &directives, &paths)?;
         let not_found = request
             .config
             .build
@@ -585,14 +593,16 @@ impl Pipeline {
             classes_file(&request.config.style, &plan.manifest)?;
         }
         crate::dist::check(
+            fs,
             &paths.dist,
-            &dist_keep(&request.config, &paths, &directives),
+            &dist_keep(fs, &request.config, &paths, &directives),
         )
         .map_err(|e| Error::Io(paths.dist.clone(), e))?;
         let mut walk = Walk {
+            fs: fs.clone(),
             skip: vec![
                 paths.dist.clone(),
-                crate::dist::real(&paths.dist),
+                crate::dist::real(fs, &paths.dist),
                 paths.root.join("target"),
             ],
             staging_prefix: crate::dist::sibling_prefix(&paths.dist),
@@ -632,24 +642,28 @@ impl Pipeline {
         {
             Some(metadata.target_directory.clone().into_std_path_buf())
         } else if !request.config.hooks.is_empty()
-            || crate::dist::check_replaceable(&paths.dist).is_err()
+            || crate::dist::check_replaceable(fs, &paths.dist).is_err()
         {
             crate::modules::cargo_target_dir(&plan.manifest, stop)
         } else {
             None
         };
         if let Some(target) = target {
-            check_caches(&paths, &target)?;
+            check_caches(fs, &paths, &target)?;
         }
 
-        let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
+        let staging =
+            Staging::create(fs, &paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
         walk.start_beside(staging.parent());
         records.walk = Some(walk.clone());
         // By the clock files get their times from, unlike `since`, so that nothing written before
         // the build counts.
-        let made = std::fs::metadata(staging.path()).and_then(|meta| meta.modified());
+        let made = fs.metadata(staging.path()).and_then(|meta| meta.modified());
         let tick = std::time::Duration::from_nanos(1);
-        records.start = made.ok().and_then(|made| made.checked_add(tick));
+        records.start = made
+            .ok()
+            .and_then(|made| made.checked_add(tick))
+            .map(Into::into);
         let mut steps: Vec<(StepId, Outputs)> = Vec::new();
 
         if !request.config.hooks.is_empty() {
@@ -674,7 +688,7 @@ impl Pipeline {
                     let key = Key::new("hook").debug(hook).debug(&files).finish();
                     let reused = declared
                         .as_ref()
-                        .filter(|d| d.outputs_exist())
+                        .filter(|d| d.outputs_exist(fs))
                         .and_then(|_| slot.reuse(&key, &walk))
                         .map(|(run, _)| run);
                     (hook, files, slot, key, reused)
@@ -683,15 +697,15 @@ impl Pipeline {
             let restore = |run: &HookRun| -> Result<(), Error> {
                 for (path, bytes) in run.iter() {
                     let to = staging.path().join(path);
-                    crate::stage::create_parent_in(staging.path(), path)?;
-                    std::fs::write(&to, bytes).map_err(|e| Error::Io(to.clone(), e))?;
+                    crate::stage::create_parent_in(fs, staging.path(), path)?;
+                    fs.write(&to, bytes).map_err(|e| Error::Io(to.clone(), e))?;
                 }
                 Ok(())
             };
             if planned.iter().all(|(.., reused)| reused.is_some()) {
                 for (.., reused) in &planned {
                     if let Some(run) = reused {
-                        in_staging(staging.path(), restore(run))?;
+                        in_staging(fs, staging.path(), restore(run))?;
                     }
                 }
                 timer.report.reused.push(StepId::Hooks);
@@ -699,7 +713,7 @@ impl Pipeline {
                 timer.step("hooks", true, || {
                     for (hook, files, slot, key, reused) in &mut planned {
                         if let Some(run) = reused {
-                            in_staging(staging.path(), restore(run))?;
+                            in_staging(fs, staging.path(), restore(run))?;
                             continue;
                         }
                         slot.run(
@@ -710,8 +724,9 @@ impl Pipeline {
                                     Some(files) => seen.inputs.files.extend(files.iter().cloned()),
                                     None => seen.unknown = true,
                                 }
-                                let run = run_hook(hook, &paths, staging.path(), reporter, stop);
-                                in_staging(staging.path(), run)
+                                let run =
+                                    run_hook(fs, hook, &paths, staging.path(), reporter, stop);
+                                in_staging(fs, staging.path(), run)
                             },
                             |_| [0; 32],
                         )?;
@@ -725,7 +740,7 @@ impl Pipeline {
                     std::thread::sleep(crate::stamp::RACY_MARGIN.saturating_mul(2));
                 }
             }
-            let outputs = in_staging(staging.path(), hook_outputs(staging.path()))?;
+            let outputs = in_staging(fs, staging.path(), hook_outputs(fs, staging.path()))?;
             steps.push((StepId::Hooks, outputs));
         } else {
             // What a step read which there no longer is changes nothing.
@@ -752,7 +767,7 @@ impl Pipeline {
                     }
                 };
                 if plan.rust_app {
-                    check_caches(&paths, found.0.target_directory.as_std_path())?;
+                    check_caches(fs, &paths, found.0.target_directory.as_std_path())?;
                 }
                 walk.skip
                     .push(found.0.target_directory.clone().into_std_path_buf());
@@ -765,7 +780,7 @@ impl Pipeline {
             }
         };
         let metadata_hash = metadata.as_ref().map_or([0; 32], |(_, hash)| *hash);
-        let app_package = module_metadata_package(&query, metadata.as_ref().map(|(m, _)| &**m))
+        let app_package = module_metadata_package(fs, &query, metadata.as_ref().map(|(m, _)| &**m))
             .filter(|_| plan.rust_app)
             .map(|package| package.id.repr.clone());
 
@@ -830,6 +845,7 @@ impl Pipeline {
                                 );
                             }
                             run_style(
+                                fs,
                                 style,
                                 packages.as_ref().and_then(Option::as_ref),
                                 pruner.as_ref().and_then(Option::as_ref),
@@ -879,8 +895,9 @@ impl Pipeline {
         let metadata = metadata.filter(|_| plan.rust_app);
 
         if !request.config.modules.is_empty() {
-            let package = module_package(&query, metadata.as_ref().map(|(m, _)| &**m));
-            let dependencies = module_dependencies(&query, metadata.as_ref().map(|(m, _)| &**m));
+            let package = module_package(fs, &query, metadata.as_ref().map(|(m, _)| &**m));
+            let dependencies =
+                module_dependencies(fs, &query, metadata.as_ref().map(|(m, _)| &**m));
             let key = Key::new("modules")
                 .debug(&request.config.modules)
                 .debug(&package)
@@ -993,7 +1010,7 @@ impl Pipeline {
                     timer.report.ran.push(id);
                     let run = |seen: &mut Seen| {
                         item.sources(&mut seen.inputs);
-                        static_outputs(item, *at, &directives, &public_url)
+                        static_outputs(fs, item, *at, &directives, &public_url)
                     };
                     slot.run(key, &walk, run, Outputs::hash)?.0
                 }
@@ -1010,8 +1027,8 @@ impl Pipeline {
             // in cargo's dep-info like any other source.
             let hooks = request.config.hooks.iter().any(|hook| !hook.declared());
             // Under the target dir, which cargo's dep-info inputs leave out: the key holds it.
-            let include_dir = include_dir(metadata, &query);
-            let include_hash = crate::stage::stage_includes(&includes, &include_dir)?;
+            let include_dir = include_dir(fs, metadata, &query);
+            let include_hash = crate::stage::stage_includes(fs, &includes, &include_dir)?;
             let key = Key::new("cargo")
                 .debug(&(&query, request.release, request.jobs))
                 .bytes(metadata_hash)
@@ -1031,11 +1048,15 @@ impl Pipeline {
                             &walk,
                             |seen| {
                                 let default_run =
-                                    module_metadata_package(&query, Some(&**metadata))
+                                    module_metadata_package(fs, &query, Some(&**metadata))
                                         .and_then(|package| package.default_run.as_deref());
-                                let built = cargo_build(&query, request, &include_dir, default_run);
-                                let (inputs, found) =
-                                    cargo_inputs(metadata, built.as_ref().ok().map(|b| &b.wasm));
+                                let built =
+                                    cargo_build(fs, &query, request, &include_dir, default_run);
+                                let (inputs, found) = cargo_inputs(
+                                    fs,
+                                    metadata,
+                                    built.as_ref().ok().map(|b| &b.wasm),
+                                );
                                 seen.inputs = inputs;
                                 seen.inputs.extend(metadata_inputs);
                                 seen.unknown = hooks || !found;
@@ -1046,7 +1067,7 @@ impl Pipeline {
                             |built| {
                                 Key::new("wasm")
                                     .path(&built.wasm)
-                                    .stat(&built.wasm)
+                                    .stat(fs, &built.wasm)
                                     .finish()
                             },
                         )
@@ -1054,7 +1075,7 @@ impl Pipeline {
                 }
             };
             let target = metadata.target_directory.as_std_path();
-            let outputs = Cache::open(target, &app_key(metadata, &query))
+            let outputs = Cache::open(fs, target, &app_key(fs, metadata, &query))
                 .map_err(|e| Error::Io(crate::bindgen::dir(target), e))?;
             let key = Key::new("bindgen")
                 .bytes(&wasm.1)
@@ -1072,8 +1093,14 @@ impl Pipeline {
                             key,
                             &walk,
                             |seen| {
-                                let built =
-                                    run_bindgen(metadata, &wasm.0.wasm, &outputs, reporter, stop)?;
+                                let built = run_bindgen(
+                                    fs,
+                                    metadata,
+                                    &wasm.0.wasm,
+                                    &outputs,
+                                    reporter,
+                                    stop,
+                                )?;
                                 seen.guards.push(built.dir.join(&built.wasm));
                                 seen.guards
                                     .push(built.dir.join(format!("{}.js", built.name)));
@@ -1102,17 +1129,17 @@ impl Pipeline {
                         } else if request.config.build.wasm_opt == Some(false) {
                             (WasmOpt::Disabled, None)
                         } else {
-                            let before =
-                                std::fs::metadata(built.dir.join(&built.wasm)).map(|m| m.len());
+                            let before = fs.metadata(built.dir.join(&built.wasm)).map(|m| m.len());
                             let ran = timer.step("wasm-opt", false, || {
-                                built.optimize(|from, to| run_wasm_opt(from, to, reporter, stop))
+                                built
+                                    .optimize(fs, |from, to| run_wasm_opt(from, to, reporter, stop))
                             })?;
                             let unoptimized = matches!(ran, WasmOpt::Ran | WasmOpt::Cached)
                                 .then(|| before.ok())
                                 .flatten();
                             (ran, unoptimized)
                         };
-                        let outputs = built.outputs()?;
+                        let outputs = built.outputs(fs)?;
                         for file in &outputs.files {
                             if let Blob::Cached(path) = &file.blob {
                                 seen.guards.push(path.clone());
@@ -1148,8 +1175,11 @@ impl Pipeline {
             // when nothing trug watches changed.
             if let (Some(built), Some((metadata, _))) = (&cargo_built, &metadata) {
                 for style in &plan.cargo_styles {
-                    let dir = cargo_out_dir(style, metadata, &plan.manifest, built)?;
-                    steps.push((StepId::Cargo, cargo_style_outputs(style, dir, &public_url)?));
+                    let dir = cargo_out_dir(fs, style, metadata, &plan.manifest, built)?;
+                    steps.push((
+                        StepId::Cargo,
+                        cargo_style_outputs(fs, style, dir, &public_url)?,
+                    ));
                 }
             }
             let assets = steps.iter().find_map(|(_, outputs)| match &outputs.value {
@@ -1188,8 +1218,9 @@ impl Pipeline {
             let assets = assets.cloned();
             steps.push((StepId::Output, output));
             let steps: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-            let files = stage(&steps, staging.path(), &paths.dist)?;
+            let files = stage(fs, &steps, staging.path(), &paths.dist)?;
             let manifest = crate::manifest::write(
+                fs,
                 staging.path(),
                 &crate::manifest::Input {
                     public_url: &public_url,
@@ -1199,7 +1230,7 @@ impl Pipeline {
                     outputs: &files,
                 },
             );
-            in_staging(staging.path(), manifest)?;
+            in_staging(fs, staging.path(), manifest)?;
             Ok(files)
         })?;
 
@@ -1219,49 +1250,55 @@ impl Pipeline {
 
 /// Fails when the `dist` of `config` is or contains something its build needs, which building
 /// into it or cleaning it would delete. A page that can't be read is left to the build.
-pub fn check_dist(config: &Config, root: &Path) -> Result<(), Error> {
+pub fn check_dist(fs: &Filesystem, config: &Config, root: &Path) -> Result<(), Error> {
     let paths = config.paths(root);
-    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
-    let keep = dist_keep(config, &paths, &html::directives(&html));
-    crate::dist::check(&paths.dist, &keep).map_err(|e| Error::Io(paths.dist, e))
+    let html = fs.read_to_string(&paths.target).unwrap_or_default();
+    let keep = dist_keep(fs, config, &paths, &html::directives(&html));
+    crate::dist::check(fs, &paths.dist, &keep).map_err(|e| Error::Io(paths.dist, e))
 }
 
 /// Fails when a build of `config` would refuse its `dist`: for what [`check_dist`] finds, or
 /// for holding something trug did not build.
-pub fn check_dist_to_build(config: &Config, root: &Path) -> Result<(), Error> {
-    check_dist(config, root)?;
+pub fn check_dist_to_build(fs: &Filesystem, config: &Config, root: &Path) -> Result<(), Error> {
+    check_dist(fs, config, root)?;
     let dist = config.paths(root).dist;
-    crate::dist::check_replaceable(&dist).map_err(|e| Error::Io(dist, e))
+    crate::dist::check_replaceable(fs, &dist).map_err(|e| Error::Io(dist, e))
 }
 
 /// Fails when the `dist` of `config` collides with what trug keeps under the target directory of
 /// the page's app, or under `target` in `root` without one: see [`crate::dist::check_caches`].
-pub fn check_dist_caches(config: &Config, root: &Path, stop: &Stop) -> Result<(), Error> {
+pub fn check_dist_caches(
+    fs: &Filesystem,
+    config: &Config,
+    root: &Path,
+    stop: &Stop,
+) -> Result<(), Error> {
     let paths = config.paths(root);
-    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
-    let manifest = app_manifest(&paths, &html::directives(&html));
+    let html = fs.read_to_string(&paths.target).unwrap_or_default();
+    let manifest = app_manifest(fs, &paths, &html::directives(&html));
     let target = crate::modules::cargo_target_dir(&manifest, stop)
         .unwrap_or_else(|| paths.root.join("target"));
-    check_caches(&paths, &target)
+    check_caches(fs, &paths, &target)
 }
 
-fn check_caches(paths: &Paths, target: &Path) -> Result<(), Error> {
-    crate::dist::check_caches(&paths.dist, target).map_err(|e| Error::Io(paths.dist.clone(), e))
+fn check_caches(fs: &Filesystem, paths: &Paths, target: &Path) -> Result<(), Error> {
+    crate::dist::check_caches(fs, &paths.dist, target).map_err(|e| Error::Io(paths.dist.clone(), e))
 }
 
 /// The `Cargo.toml` of the page's app, whether or not it is there.
-fn app_manifest(paths: &Paths, directives: &[Directive]) -> PathBuf {
+fn app_manifest(fs: &Filesystem, paths: &Paths, directives: &[Directive]) -> PathBuf {
     let dir = paths.target.parent().unwrap_or(&paths.root);
     let href = directives
         .iter()
         .rfind(|directive| directive.attr("rel") == Some("rust"))
         .and_then(|directive| directive.value("href"))
         .unwrap_or_else(|| "Cargo.toml".to_owned());
-    manifest_at(dir.join(href))
+    manifest_at(fs, dir.join(href))
 }
 
 /// What a build of `config` needs, and what to call each in an error.
 fn dist_keep(
+    fs: &Filesystem,
     config: &Config,
     paths: &Paths,
     directives: &[Directive],
@@ -1279,8 +1316,8 @@ fn dist_keep(
             keep.push(("a directive's source", dir.join(href)));
         }
     }
-    let manifest = app_manifest(paths, directives);
-    if manifest.is_file() {
+    let manifest = app_manifest(fs, paths, directives);
+    if fs.is_file(&manifest) {
         for (what, name) in [
             ("the app's sources", "src"),
             ("the app's build script", "build.rs"),
@@ -1299,8 +1336,8 @@ fn dist_keep(
 }
 
 /// The `Cargo.toml` a rust link names, itself or by its directory.
-fn manifest_at(mut path: PathBuf) -> PathBuf {
-    if path.is_dir() {
+fn manifest_at(fs: &Filesystem, mut path: PathBuf) -> PathBuf {
+    if fs.is_dir(&path) {
         path.push("Cargo.toml");
     }
     path
@@ -1349,9 +1386,9 @@ fn hash_metadata(metadata: &Arc<Metadata>) -> Hash {
 }
 
 /// What the hooks wrote into staging.
-fn hook_outputs(staging: &Path) -> Result<Outputs, Error> {
+fn hook_outputs(fs: &Filesystem, staging: &Path) -> Result<Outputs, Error> {
     let mut outputs = Outputs::default();
-    for path in crate::stage::files_under(staging)? {
+    for path in crate::stage::files_under(fs, staging)? {
         outputs = outputs.file(path, Blob::Staged, OutputKind::File);
     }
     Ok(outputs)
@@ -1366,11 +1403,13 @@ fn run_modules(
     dependencies: &BTreeMap<String, Vec<crate::packages::Dependency>>,
     staging: &Path,
 ) -> Result<Vec<crate::modules::step::ModuleOutput>, Error> {
+    let fs = &request.fs;
     let target = match metadata {
         Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
         None => request.root.join("target"),
     };
     let step = crate::modules::step::StepRequest {
+        fs,
         root: &request.root,
         target: &target,
         forbidden: &[&paths.dist],
@@ -1388,11 +1427,12 @@ fn run_modules(
 
 /// The app's package: the one at the query's manifest, else the root package.
 fn module_metadata_package<'a>(
+    fs: &Filesystem,
     query: &Query,
     metadata: Option<&'a Metadata>,
 ) -> Option<&'a cargo_metadata::Package> {
     let m = metadata?;
-    let manifest = query.manifest_path.as_ref()?.canonicalize().ok()?;
+    let manifest = fs.canonicalize(query.manifest_path.as_ref()?).ok()?;
     m.packages
         .iter()
         .find(|p| p.manifest_path.as_std_path() == manifest)
@@ -1401,18 +1441,26 @@ fn module_metadata_package<'a>(
 
 /// The app's dependency graph by crate name, for `pkg:` grants.
 fn module_dependencies(
+    fs: &Filesystem,
     query: &Query,
     metadata: Option<&Metadata>,
 ) -> BTreeMap<String, Vec<crate::packages::Dependency>> {
     let Some(m) = metadata else {
         return BTreeMap::new();
     };
-    crate::packages::dependencies(m, module_metadata_package(query, metadata).map(|p| &p.id))
+    crate::packages::dependencies(
+        m,
+        module_metadata_package(fs, query, metadata).map(|p| &p.id),
+    )
 }
 
 /// The app's package, as module input.
-fn module_package(query: &Query, metadata: Option<&Metadata>) -> Option<crate::module::Package> {
-    module_metadata_package(query, metadata).map(|p| crate::module::Package {
+fn module_package(
+    fs: &Filesystem,
+    query: &Query,
+    metadata: Option<&Metadata>,
+) -> Option<crate::module::Package> {
+    module_metadata_package(fs, query, metadata).map(|p| crate::module::Package {
         name: p.name.to_string(),
         version: p.version.to_string(),
         repository: p.repository.clone(),
@@ -1422,8 +1470,9 @@ fn module_package(query: &Query, metadata: Option<&Metadata>) -> Option<crate::m
 /// The public URL a build of `request` would use, without building: `--public-url`, else the
 /// target HTML's `<base data-trug-public-url>` (when it can be read), else `/`.
 pub fn public_url(request: &BuildRequest) -> String {
+    let fs = &request.fs;
     let target = request.config.paths(&request.root).target;
-    let html = std::fs::read_to_string(target).unwrap_or_default();
+    let html = fs.read_to_string(target).unwrap_or_default();
     public_url_of(request, html::public_url_base(&html).as_ref())
 }
 
@@ -1501,6 +1550,7 @@ impl Static {
 
 /// What a copy-dir, copy-file or icon link puts in dist; an icon's link is directive `at`.
 fn static_outputs(
+    fs: &Filesystem,
     item: &Static,
     at: usize,
     directives: &[Directive],
@@ -1509,7 +1559,7 @@ fn static_outputs(
     let outputs = Outputs::default();
     Ok(match item {
         Static::CopyDir { from, to } => {
-            if !from.is_dir() {
+            if !fs.is_dir(from) {
                 return Err(Error::Html(format!(
                     "rel=\"copy-dir\" source {} is not a directory",
                     from.display()
@@ -1518,7 +1568,7 @@ fn static_outputs(
             outputs.file(to, Blob::Source(from.clone()), OutputKind::Assets(0))
         }
         Static::CopyFile { from, to } => {
-            if !from.is_file() {
+            if !fs.is_file(from) {
                 return Err(Error::Html(format!(
                     "rel=\"copy-file\" source {} is not a file",
                     from.display()
@@ -1527,7 +1577,7 @@ fn static_outputs(
             outputs.file(to, Blob::Source(from.clone()), OutputKind::File)
         }
         Static::Icon { from } => {
-            let bytes = std::fs::read(from).map_err(|e| Error::Io(from.clone(), e))?;
+            let bytes = fs.read(from).map_err(|e| Error::Io(from.clone(), e))?;
             let stem = from
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1555,19 +1605,25 @@ fn static_outputs(
 
 /// Copies `from` into `to`, but for `dist` and its staging, which `to` is in; returns how many
 /// files and bytes it copied.
-pub(crate) fn copy_dir(from: &Path, to: &Path, dist: &Place) -> Result<(usize, u64), Error> {
-    copy_below(from, to, dist, &mut Vec::new())
+pub(crate) fn copy_dir(
+    fs: &Filesystem,
+    from: &Path,
+    to: &Path,
+    dist: &Place,
+) -> Result<(usize, u64), Error> {
+    copy_below(fs, from, to, dist, &mut Vec::new())
 }
 
 /// [`copy_dir`] inside the resolved directories `above`.
 fn copy_below(
+    fs: &Filesystem,
     from: &Path,
     to: &Path,
     dist: &Place,
     above: &mut Vec<PathBuf>,
 ) -> Result<(usize, u64), Error> {
-    let real = from
-        .canonicalize()
+    let real = fs
+        .canonicalize(from)
         .map_err(|e| Error::Io(from.to_owned(), e))?;
     if above.contains(&real) {
         let error = io::Error::other(format!(
@@ -1577,8 +1633,10 @@ fn copy_below(
         return Err(Error::Io(from.to_owned(), error));
     }
     above.push(real);
-    crate::stage::create_dir(to)?;
-    let entries = std::fs::read_dir(from).map_err(|e| Error::Io(from.to_owned(), e))?;
+    crate::stage::create_dir(fs, to)?;
+    let entries = fs
+        .read_dir(from)
+        .map_err(|e| Error::Io(from.to_owned(), e))?;
     let (mut count, mut size) = (0usize, 0u64);
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(from.to_owned(), e))?;
@@ -1587,12 +1645,12 @@ fn copy_below(
         if dist.is(&path) {
             continue;
         }
-        if path.is_dir() {
-            let (c, s) = copy_below(&path, &target, dist, above)?;
+        if fs.is_dir(&path) {
+            let (c, s) = copy_below(fs, &path, &target, dist, above)?;
             count = count.saturating_add(c);
             size = size.saturating_add(s);
         } else {
-            let copied = std::fs::copy(&path, &target).map_err(|e| Error::Io(path, e))?;
+            let copied = crate::files::copy(fs, &path, &target).map_err(|e| Error::Io(path, e))?;
             size = size.saturating_add(copied);
             count = count.saturating_add(1);
         }
@@ -1651,7 +1709,7 @@ fn relative_target(path: &str) -> Result<PathBuf, Error> {
 }
 
 impl Plan {
-    fn new(directives: &[Directive], paths: &Paths) -> Result<Self, Error> {
+    fn new(fs: &Filesystem, directives: &[Directive], paths: &Paths) -> Result<Self, Error> {
         let dir = paths.target.parent().unwrap_or(&paths.root);
         let mut rust = None;
         let mut styles = Vec::new();
@@ -1759,8 +1817,8 @@ impl Plan {
         let href = rust
             .and_then(|at| directives.get(at)?.value("href"))
             .unwrap_or_else(|| "Cargo.toml".to_owned());
-        let manifest = manifest_at(dir.join(href));
-        let rust_app = rust.is_some() || manifest.is_file();
+        let manifest = manifest_at(fs, dir.join(href));
+        let rust_app = rust.is_some() || fs.is_file(&manifest);
         if !rust_app && !cargo_styles.is_empty() {
             return Err(Error::Html(format!(
                 "data-cargo-out needs a Rust app, a rel=\"rust\" link or {} beside the page",
@@ -1781,6 +1839,7 @@ impl Plan {
 /// Compiles or copies each style.
 #[cfg(test)]
 fn run_styles(
+    fs: &Filesystem,
     styles: &[Style],
     packages: Option<&Packages>,
     public_url: &str,
@@ -1792,7 +1851,7 @@ fn run_styles(
         .iter()
         .map(|style| {
             run_style(
-                style, packages, None, None, public_url, source_map, reporter, inputs,
+                fs, style, packages, None, None, public_url, source_map, reporter, inputs,
             )
         })
         .collect()
@@ -1803,6 +1862,7 @@ fn run_styles(
 /// Cargo project), `pkg:` URLs fail.
 #[allow(clippy::too_many_arguments)]
 fn run_style(
+    fs: &Filesystem,
     style: &Style,
     packages: Option<&Packages>,
     prune: Option<&crate::prune::Pruner>,
@@ -1813,7 +1873,9 @@ fn run_style(
     inputs: &mut Inputs,
 ) -> Result<Outputs, Error> {
     {
-        let compiled = compile_style(style, packages, prune, app, source_map, reporter, inputs)?;
+        let compiled = compile_style(
+            fs, style, packages, prune, app, source_map, reporter, inputs,
+        )?;
         let (contents, classes, pruned) = (compiled.css, compiled.own, compiled.pruned);
         let compiled = compiled.plain;
         let stem = style
@@ -1864,16 +1926,24 @@ fn pruner_for(
     app: Option<&str>,
     manifest: Option<&Path>,
 ) -> Result<Option<crate::prune::Pruner>, String> {
+    let fs = &request.fs;
     let style = &request.config.style;
     if !style.prune {
         return Ok(None);
     }
     let manifest = manifest.map(absolute);
-    let roots = crate::check::rust_roots(&request.root, style, manifest.as_deref(), Some(metadata))
-        .map_err(|e| format!("[style] prune: {e}"))?;
+    let roots = crate::check::rust_roots(
+        fs,
+        &request.root,
+        style,
+        manifest.as_deref(),
+        Some(metadata),
+    )
+    .map_err(|e| format!("[style] prune: {e}"))?;
     let skip = crate::check::generated(style, manifest.as_deref());
     let page = request.config.paths(&request.root).target;
     crate::prune::Pruner::new(
+        fs,
         metadata,
         packages,
         app,
@@ -1886,7 +1956,9 @@ fn pruner_for(
 }
 
 /// Compiles (or reads, for plain CSS) `style`, as [`run_style`] does.
+#[allow(clippy::too_many_arguments)]
 fn compile_style(
+    fs: &Filesystem,
     style: &Style,
     packages: Option<&Packages>,
     prune: Option<&crate::prune::Pruner>,
@@ -1900,7 +1972,8 @@ fn compile_style(
             Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
             None => crate::PackageImporter::without_cargo(Vec::new()),
         }
-        .with_app(app);
+        .with_app(app)
+        .with_filesystem(fs);
         // Pruning moves the rules a source map points at: a pruned stylesheet has none.
         let compiled = crate::compile_with_importer(
             &style.path,
@@ -1920,7 +1993,7 @@ fn compile_style(
             let mut unused = prune.unreached(&styled);
             // The app's own rules are never pruned: nor any class its own Sass spells out.
             let mut app_classes = importer.app_classes();
-            if let Ok(entry) = std::fs::read_to_string(&style.path) {
+            if let Ok(entry) = fs.read_to_string(&style.path) {
                 crate::classes::sass_classes(&entry, &mut app_classes);
             }
             unused.retain(|class| !app_classes.contains(class));
@@ -1948,8 +2021,9 @@ fn compile_style(
         })
     } else {
         inputs.files.insert(absolute(&style.path));
-        let css =
-            std::fs::read_to_string(&style.path).map_err(|e| Error::Io(style.path.clone(), e))?;
+        let css = fs
+            .read_to_string(&style.path)
+            .map_err(|e| Error::Io(style.path.clone(), e))?;
         let styled = crate::classes::css_classes(&css);
         Ok(Compiled {
             own: styled.clone(),
@@ -1972,6 +2046,7 @@ fn write_classes(
     steps: &[(StepId, Outputs)],
     on_write: Option<&OnWrite>,
 ) -> Result<(), Error> {
+    let fs = &request.fs;
     let style = &request.config.style;
     let classes_on = style.classes_path();
     // Each `[[module]]` entry's run, by its index in `[[module]]`.
@@ -2035,7 +2110,7 @@ fn write_classes(
     } else {
         crate::classes::HEADER.to_owned()
     };
-    if !generated_or_empty(&path)? {
+    if !generated_or_empty(fs, &path)? {
         return Err(Error::Classes(format!(
             "{} holds code trug did not generate, so {} cannot go there; set [style] classes = \
              \"<path>\" to write them elsewhere",
@@ -2048,7 +2123,7 @@ fn write_classes(
         )));
     }
     crate::classes::render_sections(&mut contents, &sections);
-    if crate::classes::is_fresh(&path, &contents) {
+    if crate::classes::is_fresh(fs, &path, &contents) {
         return Ok(());
     }
     if request.query.locked {
@@ -2061,7 +2136,7 @@ fn write_classes(
     if let Some(on_write) = on_write {
         on_write(&path, contents.as_bytes());
     }
-    crate::write_atomic(&path, &contents).map_err(|e| Error::Classes(e.to_string()))?;
+    crate::write_atomic(fs, &path, &contents).map_err(|e| Error::Classes(e.to_string()))?;
     request
         .reporter
         .emit(&Event::Info(&format!("wrote {}", path.display())));
@@ -2092,8 +2167,8 @@ fn classes_file(style: &crate::config::Style, manifest: &Path) -> Result<PathBuf
 
 /// Whether trug may write its style module to `path`: it generated what is there, or there is
 /// nothing to lose.
-fn generated_or_empty(path: &Path) -> Result<bool, Error> {
-    match std::fs::read(path) {
+fn generated_or_empty(fs: &Filesystem, path: &Path) -> Result<bool, Error> {
+    match fs.read(path) {
         // Without its line end, which git may have converted.
         Ok(bytes) => Ok(
             bytes.starts_with(crate::classes::HEADER.trim_end().as_bytes())
@@ -2136,11 +2211,13 @@ pub(crate) struct Scanned {
 /// Compiles the page's `rel="scss"` and `rel="css"` stylesheets as a build would and returns
 /// the app's own classes.
 pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
+    let fs = &request.fs;
     let paths = request.config.paths(&request.root);
-    let html =
-        std::fs::read_to_string(&paths.target).map_err(|e| Error::Io(paths.target.clone(), e))?;
+    let html = fs
+        .read_to_string(&paths.target)
+        .map_err(|e| Error::Io(paths.target.clone(), e))?;
     let directives = html::directives(&html);
-    let plan = Plan::new(&directives, &paths)?;
+    let plan = Plan::new(fs, &directives, &paths)?;
     let mut query = request.query.clone();
     query.manifest_path = Some(plan.manifest.clone());
     query.target = Some(WASM_TARGET.to_owned());
@@ -2162,8 +2239,8 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
         None => paths.root.join("target"),
     };
-    check_caches(&paths, &target)?;
-    let app_id = module_metadata_package(&query, metadata.as_deref())
+    check_caches(fs, &paths, &target)?;
+    let app_id = module_metadata_package(fs, &query, metadata.as_deref())
         .filter(|_| plan.rust_app)
         .map(|package| package.id.repr.clone());
     let packages = match (&metadata, first_scss) {
@@ -2192,6 +2269,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
     let mut css = Vec::new();
     for style in &plan.styles {
         let compiled = compile_style(
+            fs,
             style,
             packages.as_ref(),
             pruner.as_ref(),
@@ -2247,13 +2325,14 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
 
 /// Runs `hook`, returning what it wrote into staging: the files it added or changed.
 fn run_hook(
+    fs: &Filesystem,
     hook: &Hook,
     paths: &Paths,
     staging: &Path,
     reporter: &Reporter,
     stop: &Stop,
 ) -> Result<HookRun, Error> {
-    let before = staged(staging)?;
+    let before = staged(fs, staging)?;
     match hook.stage {
         Stage::PreBuild => {}
     }
@@ -2272,7 +2351,7 @@ fn run_hook(
         return Err(Error::Hook(format!("hook `{line}` failed: {status}")));
     }
     let mut wrote = Vec::new();
-    for file in staged_files(staging)? {
+    for file in staged_files(fs, staging)? {
         if before.get(&file.path) != Some(&file.hash) {
             wrote.push((file.path, file.bytes));
         }
@@ -2289,19 +2368,19 @@ struct StagedFile {
 }
 
 /// The files in staging, relative to it, by content hash.
-fn staged(staging: &Path) -> Result<HashMap<PathBuf, Hash>, Error> {
-    Ok(staged_files(staging)?
+fn staged(fs: &Filesystem, staging: &Path) -> Result<HashMap<PathBuf, Hash>, Error> {
+    Ok(staged_files(fs, staging)?
         .into_iter()
         .map(|file| (file.path, file.hash))
         .collect())
 }
 
 /// The files in staging with their contents.
-fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
+fn staged_files(fs: &Filesystem, staging: &Path) -> Result<Vec<StagedFile>, Error> {
     let mut out = Vec::new();
-    for path in crate::stage::files_under(staging)? {
+    for path in crate::stage::files_under(fs, staging)? {
         let from = staging.join(&path);
-        let bytes = std::fs::read(&from).map_err(|e| Error::Io(from, e))?;
+        let bytes = fs.read(&from).map_err(|e| Error::Io(from, e))?;
         out.push(StagedFile {
             path,
             hash: Sha256::digest(&bytes).into(),
@@ -2316,18 +2395,18 @@ fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
 /// path. Staging makes the dir hold exactly one app's set, so apps sharing a target dir (a
 /// workspace, `CARGO_TARGET_DIR`) each get their own; the path stays the same between one
 /// app's builds, so cargo's `rerun-if-env-changed` does not fire.
-fn include_dir(metadata: &Metadata, query: &Query) -> PathBuf {
+fn include_dir(fs: &Filesystem, metadata: &Metadata, query: &Query) -> PathBuf {
     let target = metadata.target_directory.as_std_path();
-    crate::caches::dir(target, crate::caches::INCLUDE).join(app_key(metadata, query))
+    crate::caches::dir(target, crate::caches::INCLUDE).join(app_key(fs, metadata, query))
 }
 
 /// A name for the app's own directories under the cargo target directory: a hash of its
 /// manifest path.
-fn app_key(metadata: &Metadata, query: &Query) -> String {
+fn app_key(fs: &Filesystem, metadata: &Metadata, query: &Query) -> String {
     let app = query
         .manifest_path
         .as_ref()
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .map(|path| fs.canonicalize(path).unwrap_or_else(|_| path.clone()))
         .unwrap_or_else(|| metadata.workspace_root.as_std_path().to_owned());
     let digest = Sha256::digest(app.as_os_str().as_encoded_bytes());
     let short: Vec<u8> = digest.iter().take(8).copied().collect();
@@ -2347,6 +2426,7 @@ struct Built {
 
 /// Runs `cargo build`; `default_run` is the app package's.
 fn cargo_build(
+    fs: &Filesystem,
     query: &Query,
     request: &BuildRequest,
     include_dir: &Path,
@@ -2434,7 +2514,9 @@ fn cargo_build(
     let stderr = stderr.map_err(|e| cargo_error(format!("`{line}`: starting a thread: {e}")))?;
     let ansi = request.color;
     let mut errors = String::new();
-    let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
+    let wanted = fs
+        .canonicalize(manifest)
+        .unwrap_or_else(|_| manifest.clone());
     let mut cdylib = None;
     let mut bins = BTreeMap::new();
     let mut out_dirs = Vec::new();
@@ -2472,7 +2554,9 @@ fn cargo_build(
             }
             _ => continue,
         };
-        let same = std::fs::canonicalize(&artifact.manifest_path).is_ok_and(|path| path == wanted);
+        let same = fs
+            .canonicalize(&artifact.manifest_path)
+            .is_ok_and(|path| path == wanted);
         let kinds = |wanted: &str| artifact.target.kind.iter().any(|k| k.to_string() == wanted);
         if same
             && let Some(file) = artifact
@@ -2624,6 +2708,7 @@ fn compiler_message(reporter: &Reporter, id: &PackageId, diagnostic: &Diagnostic
 /// own package's. A package built both for the host and the wasm target has two; the wasm
 /// one is taken.
 fn cargo_out_dir<'a>(
+    fs: &Filesystem,
     style: &CargoStyle,
     metadata: &Metadata,
     manifest: &Path,
@@ -2643,12 +2728,15 @@ fn cargo_out_dir<'a>(
             .map(|p| &p.id)
             .collect(),
         None => {
-            let wanted = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
+            let wanted = fs
+                .canonicalize(manifest)
+                .unwrap_or_else(|_| manifest.to_owned());
             metadata
                 .packages
                 .iter()
                 .filter(|p| {
-                    std::fs::canonicalize(&p.manifest_path).is_ok_and(|path| path == wanted)
+                    fs.canonicalize(&p.manifest_path)
+                        .is_ok_and(|path| path == wanted)
                 })
                 .map(|p| &p.id)
                 .collect()
@@ -2690,9 +2778,14 @@ fn cargo_out_dir<'a>(
 
 /// The stylesheet a `data-cargo-out` link names, read from `dir` and staged under a hashed
 /// name, with the link replacing its directive.
-fn cargo_style_outputs(style: &CargoStyle, dir: &Path, public_url: &str) -> Result<Outputs, Error> {
+fn cargo_style_outputs(
+    fs: &Filesystem,
+    style: &CargoStyle,
+    dir: &Path,
+    public_url: &str,
+) -> Result<Outputs, Error> {
     let from = dir.join(&style.path);
-    let bytes = std::fs::read(&from).map_err(|e| {
+    let bytes = fs.read(&from).map_err(|e| {
         Error::Css(format!(
             "data-cargo-out {:?}: {}: {e}; does the build script write it?",
             style.path.display(),
@@ -2716,20 +2809,20 @@ fn cargo_style_outputs(style: &CargoStyle, dir: &Path, public_url: &str) -> Resu
 /// [`Inputs::add_package`]), since a build script that prints no `rerun-if-changed` reruns on
 /// any change to them. Without a dep-info file (cargo failed, or wrote none), every path
 /// package so, and `false` with them.
-fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
+fn cargo_inputs(fs: &Filesystem, metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
     let mut inputs = Inputs::new();
     let target = metadata.target_directory.as_std_path();
     let cargo_home = cargo_home();
     let mut dropped = vec![target];
     dropped.extend(cargo_home.as_deref());
     let deps = wasm.and_then(|wasm| {
-        crate::depinfo::read(wasm, metadata.workspace_root.as_std_path(), &dropped)
+        crate::depinfo::read(fs, wasm, metadata.workspace_root.as_std_path(), &dropped)
     });
     let path_packages = metadata.packages.iter().filter(|p| p.source.is_none());
     let found = deps.is_some();
     for path in deps.into_iter().flatten() {
         let path = crate::inputs::normalize(&path);
-        if path.is_dir() {
+        if fs.is_dir(&path) {
             inputs.trees.insert(path);
         } else {
             inputs.files.insert(path);
@@ -2740,7 +2833,7 @@ fn cargo_inputs(metadata: &Metadata, wasm: Option<&PathBuf>) -> (Inputs, bool) {
         if (build_script || !found)
             && let Some(dir) = package.manifest_path.parent()
         {
-            inputs.add_package(dir.as_std_path(), &[target]);
+            inputs.add_package(fs, dir.as_std_path(), &[target]);
         }
     }
     (inputs, found)
@@ -2909,6 +3002,7 @@ impl Bindgen {
     /// unless it is there; stages the unoptimized wasm when there is no wasm-opt.
     fn optimize(
         &mut self,
+        fs: &Filesystem,
         run: impl FnOnce(&Path, &Path) -> Result<bool, Error>,
     ) -> Result<WasmOpt, Error> {
         let how = Key::new("wasm-opt")
@@ -2918,7 +3012,7 @@ impl Bindgen {
         let how = hex(how.get(..4).unwrap_or(&how));
         let optimized = format!("{}_bg.opt-{how}.wasm", self.name);
         let out = self.dir.join(&optimized);
-        let ran = if out.exists() {
+        let ran = if fs.exists(&out) {
             WasmOpt::Cached
         } else {
             let tmp = out.with_extension(format!("tmp{}", std::process::id()));
@@ -2926,11 +3020,12 @@ impl Bindgen {
                 Ok(true) => {}
                 Ok(false) => return Ok(WasmOpt::Missing),
                 Err(error) => {
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = fs.remove_file(&tmp);
                     return Err(error);
                 }
             }
-            std::fs::rename(&tmp, &out).map_err(|e| Error::Io(out.clone(), e))?;
+            fs.rename(&tmp, &out)
+                .map_err(|e| Error::Io(out.clone(), e))?;
             WasmOpt::Ran
         };
         self.wasm = optimized;
@@ -2938,10 +3033,10 @@ impl Bindgen {
     }
 
     /// The wasm, the js and any snippets, under the names the html loads them by.
-    fn outputs(&self) -> Result<Outputs, Error> {
+    fn outputs(&self, fs: &Filesystem) -> Result<Outputs, Error> {
         let named = |file: &str, stem: &str, ext: &str| -> Result<(String, PathBuf), Error> {
             let from = self.dir.join(file);
-            let bytes = std::fs::read(&from).map_err(|e| Error::Io(from.clone(), e))?;
+            let bytes = fs.read(&from).map_err(|e| Error::Io(from.clone(), e))?;
             Ok((hashed_name(stem, ext, &bytes), from))
         };
         let (wasm, wasm_from) = named(&self.wasm, &format!("{}_bg", self.name), "wasm")?;
@@ -2950,7 +3045,7 @@ impl Bindgen {
             .file(&wasm, Blob::Cached(wasm_from), OutputKind::Wasm)
             .file(&js, Blob::Cached(js_from), OutputKind::Js);
         let snippets = self.dir.join("snippets");
-        if snippets.is_dir() {
+        if fs.is_dir(&snippets) {
             outputs = outputs.file("snippets", Blob::Cached(snippets), OutputKind::Assets(0));
         }
         outputs.value = Value::Assets(Assets { js, wasm });
@@ -2977,6 +3072,7 @@ fn run_wasm_opt(from: &Path, to: &Path, reporter: &Reporter, stop: &Stop) -> Res
 }
 
 fn run_bindgen(
+    fs: &Filesystem,
     metadata: &Metadata,
     wasm: &Path,
     cache: &Cache,
@@ -2993,20 +3089,21 @@ fn run_bindgen(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let bytes = std::fs::read(wasm).map_err(|e| Error::Io(wasm.to_owned(), e))?;
+    let bytes = fs.read(wasm).map_err(|e| Error::Io(wasm.to_owned(), e))?;
     let key = hex(&Sha256::new()
         .chain_update(&bytes)
         .chain_update(&version)
         .finalize());
     let dir = cache.output(key.get(..16).unwrap_or(&key));
-    if dir.join(format!("{name}.js")).exists() && dir.join(format!("{name}_bg.wasm")).exists() {
-        Cache::used(&dir);
+    if fs.exists(dir.join(format!("{name}.js"))) && fs.exists(dir.join(format!("{name}_bg.wasm"))) {
+        cache.used(&dir);
         return Ok(Bindgen::new(dir, name));
     }
     let binary = crate::tools::wasm_bindgen(&version, reporter, stop).map_err(Error::Bindgen)?;
     let tmp = crate::bindgen::temporary(&dir);
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| Error::Io(tmp.clone(), e))?;
+    let _ = fs.remove_dir_all(&tmp);
+    fs.create_dir_all(&tmp)
+        .map_err(|e| Error::Io(tmp.clone(), e))?;
     let mut command = Command::new(&binary);
     command
         .args([
@@ -3025,12 +3122,13 @@ fn run_bindgen(
         .status(command.stdin(Stdio::null()))
         .map_err(|e| Error::Bindgen(format!("`{line}`: {e}")))?;
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs.remove_dir_all(&tmp);
         return Err(Error::Bindgen(format!("`{line}` failed: {status}")));
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&tmp, &dir).map_err(|e| Error::Io(dir.clone(), e))?;
-    Cache::used(&dir);
+    let _ = fs.remove_dir_all(&dir);
+    fs.rename(&tmp, &dir)
+        .map_err(|e| Error::Io(dir.clone(), e))?;
+    cache.used(&dir);
     Ok(Bindgen::new(dir, name))
 }
 
@@ -3071,12 +3169,17 @@ fn home_dir() -> Option<PathBuf> {
 
 /// Fails when the cache directory `cache` is or contains something a build of `config` needs, or
 /// the home directory: removing it would delete that.
-pub fn check_cache(cache: &Path, config: &Config, root: &Path) -> Result<(), Error> {
+pub fn check_cache(
+    fs: &Filesystem,
+    cache: &Path,
+    config: &Config,
+    root: &Path,
+) -> Result<(), Error> {
     let paths = config.paths(root);
-    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
-    let mut keep = dist_keep(config, &paths, &html::directives(&html));
+    let html = fs.read_to_string(&paths.target).unwrap_or_default();
+    let mut keep = dist_keep(fs, config, &paths, &html::directives(&html));
     keep.extend(home_dir().map(|home| ("the home directory", home)));
-    crate::dist::check_as("the cache", cache, &keep).map_err(|e| Error::Io(cache.to_owned(), e))
+    crate::dist::check_as(fs, "the cache", cache, &keep).map_err(|e| Error::Io(cache.to_owned(), e))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -3284,9 +3387,13 @@ mod tests {
     }
 
     /// Stages `steps` into `to`; returns what was written and every step's links.
-    fn staged(steps: &[(StepId, Outputs)], to: &Path) -> (Vec<Output>, HashMap<usize, String>) {
+    fn staged(
+        fs: &Filesystem,
+        steps: &[(StepId, Outputs)],
+        to: &Path,
+    ) -> (Vec<Output>, HashMap<usize, String>) {
         let refs: Vec<_> = steps.iter().map(|(id, outputs)| (*id, outputs)).collect();
-        let files = stage(&refs, to, &to.join("dist")).unwrap();
+        let files = stage(fs, &refs, to, &to.join("dist")).unwrap();
         let links = steps
             .iter()
             .flat_map(|(_, outputs)| outputs.links.iter().cloned())
@@ -3295,9 +3402,10 @@ mod tests {
     }
 
     fn plan_for(html: &str) -> (Vec<Directive>, Plan) {
+        let fs = &crate::testing::memory();
         let directives = html::directives(html);
         let paths = Config::default().paths(Path::new("/app"));
-        let plan = Plan::new(&directives, &paths).unwrap();
+        let plan = Plan::new(fs, &directives, &paths).unwrap();
         (directives, plan)
     }
 
@@ -3355,65 +3463,64 @@ mod tests {
 
     #[test]
     fn wasm_opt_output_is_staged_when_found() {
-        let tmp = std::env::temp_dir().join(format!("trug-wasm-opt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("app_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "wasm-opt");
+        fs.write(tmp.join("app_bg.wasm"), b"\0asm\x01\0\0\0")
+            .unwrap();
         let mut bindgen = Bindgen::new(tmp.clone(), "app".into());
         assert_eq!(
-            bindgen.optimize(|_, _| Ok(false)).unwrap(),
+            bindgen.optimize(fs, |_, _| Ok(false)).unwrap(),
             WasmOpt::Missing
         );
         assert_eq!(bindgen.wasm, "app_bg.wasm");
-        let failed = bindgen.optimize(|_, to| {
-            std::fs::write(to, "half").unwrap();
+        let failed = bindgen.optimize(fs, |_, to| {
+            fs.write(to, "half").unwrap();
             Err(Error::Bindgen("failed".into()))
         });
         assert!(failed.is_err());
-        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+        assert_eq!(fs.read_dir(&tmp).unwrap().count(), 1);
 
         let unoptimized = bindgen.clone();
         let copy = |from: &Path, to: &Path| {
-            std::fs::copy(from, to).unwrap();
+            crate::files::copy(fs, from, to).unwrap();
             Ok(true)
         };
-        assert_eq!(bindgen.optimize(copy).unwrap(), WasmOpt::Ran);
+        assert_eq!(bindgen.optimize(fs, copy).unwrap(), WasmOpt::Ran);
         // Named for how it was made: another wasm-opt's is not taken for it.
         let name = bindgen.wasm.strip_prefix("app_bg.opt-").unwrap();
         assert_eq!(name.strip_suffix(".wasm").unwrap().len(), 8);
-        assert!(tmp.join(&bindgen.wasm).exists());
+        assert!(fs.exists(tmp.join(&bindgen.wasm)));
         let mut again = unoptimized;
         assert_eq!(
-            again.optimize(|_, _| panic!("it is there")).unwrap(),
+            again.optimize(fs, |_, _| panic!("it is there")).unwrap(),
             WasmOpt::Cached
         );
         assert_eq!(again.wasm, bindgen.wasm);
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
     fn icon_and_copy_dir_are_staged() {
-        let tmp = std::env::temp_dir().join(format!("trug-static-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("icons/sub")).unwrap();
-        std::fs::create_dir_all(tmp.join("out")).unwrap();
-        std::fs::write(tmp.join("icons/a.txt"), "a").unwrap();
-        std::fs::write(tmp.join("icons/sub/b.txt"), "b").unwrap();
-        std::fs::write(tmp.join("fav.png"), "png").unwrap();
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "static");
+        fs.create_dir_all(tmp.join("icons/sub")).unwrap();
+        fs.create_dir_all(tmp.join("out")).unwrap();
+        fs.write(tmp.join("icons/a.txt"), "a").unwrap();
+        fs.write(tmp.join("icons/sub/b.txt"), "b").unwrap();
+        fs.write(tmp.join("fav.png"), "png").unwrap();
         let html = "<head><base data-trug-public-url><link data-trug rel=\"icon\" type=\"image/png\" href=\"fav.png\"><link data-trug rel=\"copy-dir\" href=\"icons\" data-target-path=\"static/icons\"><link data-trug rel=\"copy-dir\" href=\"icons\"></head>";
         let directives = html::directives(html);
         let paths = Config::default().paths(&tmp);
-        let plan = Plan::new(&directives, &paths).unwrap();
+        let plan = Plan::new(fs, &directives, &paths).unwrap();
         let steps: Vec<_> = plan
             .statics
             .iter()
             .enumerate()
             .map(|(n, (at, item))| {
-                let outputs = static_outputs(item, *at, &directives, "/app/").unwrap();
+                let outputs = static_outputs(fs, item, *at, &directives, "/app/").unwrap();
                 (StepId::Static(n), outputs)
             })
             .collect();
-        let (files, links) = staged(&steps, &tmp.join("out"));
+        let (files, links) = staged(fs, &steps, &tmp.join("out"));
         let kinds: Vec<_> = files.iter().map(|f| f.kind).collect();
         assert_eq!(
             kinds,
@@ -3449,22 +3556,24 @@ mod tests {
             "<link rel=\"icon\" type=\"image/png\" href=\"/app/{name}\">"
         )));
         assert!(!out.contains("data-trug") && !out.contains("icons"));
-        assert!(tmp.join("out").join(&name).exists());
+        assert!(fs.exists(tmp.join("out").join(&name)));
         assert_eq!(
-            std::fs::read(tmp.join("out/static/icons/sub/b.txt")).unwrap(),
+            fs.read(tmp.join("out/static/icons/sub/b.txt")).unwrap(),
             b"b"
         );
-        assert!(tmp.join("out/icons/a.txt").exists());
-        std::fs::remove_dir_all(&tmp).unwrap();
+        assert!(fs.exists(tmp.join("out/icons/a.txt")));
     }
 
     #[test]
     fn a_missing_copy_dir_source_names_its_directive() {
+        let fs = &crate::testing::memory();
         let item = Static::CopyDir {
             from: "/nowhere/assets".into(),
             to: "assets".into(),
         };
-        let error = static_outputs(&item, 0, &[], "/").unwrap_err().to_string();
+        let error = static_outputs(fs, &item, 0, &[], "/")
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             error,
             "rel=\"copy-dir\" source /nowhere/assets is not a directory"
@@ -3473,30 +3582,29 @@ mod tests {
 
     #[test]
     fn copied_directories_leave_out_dist_and_end_at_links_to_themselves() {
-        let tmp = std::env::temp_dir().join(format!("trug-copy-dist-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "copy-dist");
         let from = tmp.join("site");
         let staging = from.join("app/.dist.trug-staging-1-0");
         for dir in ["app/dist", "app/.dist.trug-staging-1-0", "dist"] {
-            std::fs::create_dir_all(from.join(dir)).unwrap();
-            std::fs::write(from.join(dir).join("f"), "x").unwrap();
+            fs.create_dir_all(from.join(dir)).unwrap();
+            fs.write(from.join(dir).join("f"), "x").unwrap();
         }
-        std::fs::write(from.join("app/.dist.trug-lock-1-0"), "").unwrap();
-        let place = Place::new(&from.join("app/dist"));
+        fs.write(from.join("app/.dist.trug-lock-1-0"), "").unwrap();
+        let place = Place::new(fs, &from.join("app/dist"));
         // Another directory called dist is like any other.
-        let copied = copy_dir(&from, &staging.join("site"), &place).unwrap();
+        let copied = copy_dir(fs, &from, &staging.join("site"), &place).unwrap();
         assert_eq!(copied, (1, 1));
-        assert!(staging.join("site/dist/f").is_file());
-        assert!(!staging.join("site/app/dist").exists());
+        assert!(fs.is_file(staging.join("site/dist/f")));
+        assert!(!fs.exists(staging.join("site/app/dist")));
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink("..", from.join("app/up")).unwrap();
-            let error = copy_dir(&from, &tmp.join("out"), &place).unwrap_err();
+            fs.symlink("..", from.join("app/up")).unwrap();
+            let error = copy_dir(fs, &from, &tmp.join("out"), &place).unwrap_err();
             let error = error.to_string();
             assert!(error.contains("app/up: links to"), "{error}");
         }
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -3559,11 +3667,10 @@ mod tests {
 
     #[test]
     fn copy_file_targets() {
-        let tmp = std::env::temp_dir().join(format!("trug-copy-file-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let fs = &crate::testing::memory();
+        let tmp = crate::testing::temp(fs, "copy-file");
         let paths = Config::default().paths(&tmp);
-        let plan = |html: &str| Plan::new(&html::directives(html), &paths);
+        let plan = |html: &str| Plan::new(fs, &html::directives(html), &paths);
         let to = |html: &str| match plan(html).unwrap().statics.pop() {
             Some((_, Static::CopyFile { to, .. })) => to,
             _ => panic!("no copy-file in {html}"),
@@ -3586,7 +3693,6 @@ mod tests {
         ] {
             assert!(plan(bad).is_err(), "{bad}");
         }
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -3599,20 +3705,21 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_and_duplicate_links() {
+        let fs = &crate::testing::memory();
         let paths = Config::default().paths(Path::new("/app"));
         let d = html::directives("<link data-trug rel=\"sass\" href=\"a.scss\">");
-        assert!(Plan::new(&d, &paths).is_err());
+        assert!(Plan::new(fs, &d, &paths).is_err());
         let d = html::directives("<link data-trug rel=\"rust\"><link data-trug rel=\"rust\">");
-        assert!(Plan::new(&d, &paths).is_err());
+        assert!(Plan::new(fs, &d, &paths).is_err());
     }
 
     #[test]
     fn cargo_out_links_are_planned_and_checked() {
-        let root = std::env::temp_dir().join(format!("trug-cargo-out-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "cargo-out");
+        fs.write(root.join("Cargo.toml"), "").unwrap();
         let paths = Config::default().paths(&root);
-        let plan = |html: &str| Plan::new(&html::directives(html), &paths);
+        let plan = |html: &str| Plan::new(fs, &html::directives(html), &paths);
         let ok = plan(
             "<link data-trug rel=\"css\" data-cargo-out=\"style.css\">\
              <link data-trug rel=\"css\" data-cargo-package=\"dep\" data-cargo-out=\"a/b.css\">",
@@ -3644,22 +3751,25 @@ mod tests {
         // A static site has no build scripts to read.
         let paths = Config::default().paths(Path::new("/nowhere"));
         let html = "<link data-trug rel=\"css\" data-cargo-out=\"style.css\">";
-        let error = Plan::new(&html::directives(html), &paths).err().unwrap();
+        let error = Plan::new(fs, &html::directives(html), &paths)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("needs a Rust app"), "{error}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn cargo_out_styles_are_hashed_and_linked() {
-        let root = std::env::temp_dir().join(format!("trug-cargo-out-css-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("sheets")).unwrap();
-        std::fs::write(root.join("sheets/app.css"), "a { b: c }\n").unwrap();
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "cargo-out-css");
+        fs.create_dir_all(root.join("sheets")).unwrap();
+        fs.write(root.join("sheets/app.css"), "a { b: c }\n")
+            .unwrap();
         let style = CargoStyle {
             at: 3,
             package: None,
             path: PathBuf::from("sheets/app.css"),
         };
-        let outputs = cargo_style_outputs(&style, &root, "/pub/").unwrap();
+        let outputs = cargo_style_outputs(fs, &style, &root, "/pub/").unwrap();
         let name = hashed_name("app", "css", b"a { b: c }\n");
         assert_eq!(outputs.files.len(), 1);
         assert_eq!(outputs.files[0].path, PathBuf::from(&name));
@@ -3671,33 +3781,33 @@ mod tests {
             path: PathBuf::from("gone.css"),
             ..style
         };
-        let error = cargo_style_outputs(&missing, &root, "/").err().unwrap();
+        let error = cargo_style_outputs(fs, &missing, &root, "/").err().unwrap();
         assert!(
             error.to_string().contains("does the build script write it"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scss_and_css_links_are_hashed_and_replaced() {
-        let root = std::env::temp_dir().join(format!("trug-styles-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "styles");
         let staging = root.join("staging");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(
+        fs.create_dir_all(&staging).unwrap();
+        fs.write(
             root.join("main.scss"),
             "@use \"pkg:dep-a\" as x;\na { b: c }\n",
         )
         .unwrap();
-        std::fs::write(root.join("plain.css"), "p { d: e }\n").unwrap();
+        fs.write(root.join("plain.css"), "p { d: e }\n").unwrap();
         let html = "<head><link data-trug rel=\"scss\" href=\"main.scss\">\n<link data-trug rel=\"css\" href=\"plain.css\"></head>";
         let directives = html::directives(html);
         let paths = Config::default().paths(&root);
-        let plan = Plan::new(&directives, &paths).unwrap();
+        let plan = Plan::new(fs, &directives, &paths).unwrap();
         assert_eq!(plan.styles.len(), 2);
         // Given packages, not ones found by `cargo metadata`: dep-a with `extra` enabled.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
+        copy_fixture(fs, &dir);
         let package = crate::StylePackage {
             id: "dep-a".into(),
             name: "dep-a".into(),
@@ -3713,6 +3823,7 @@ mod tests {
         let packages = crate::Packages::new([package]);
         let mut inputs = Inputs::new();
         let outputs = run_styles(
+            fs,
             &plan.styles,
             Some(&packages),
             "/pub/",
@@ -3727,7 +3838,7 @@ mod tests {
             .enumerate()
             .map(|(n, outputs)| (StepId::Style(n), outputs))
             .collect();
-        let (_, links) = staged(&steps, &staging);
+        let (_, links) = staged(fs, &steps, &staging);
         // The entry, which the compiler reads itself, every file loaded, and the directories
         // the URLs were resolved in.
         let read = [
@@ -3749,7 +3860,8 @@ mod tests {
             "/pub/",
             vec![],
         );
-        let mut files: Vec<_> = std::fs::read_dir(&staging)
+        let mut files: Vec<_> = fs
+            .read_dir(&staging)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -3762,24 +3874,38 @@ mod tests {
                 "{out}"
             );
         }
-        let main = std::fs::read_to_string(staging.join(&files[0])).unwrap();
+        let main = fs.read_to_string(staging.join(&files[0])).unwrap();
         assert!(main.contains("a {"), "{main}");
         assert!(
             main.contains(".a-base") && main.contains(".a-extra-partial"),
             "{main}"
         );
         assert_eq!(
-            std::fs::read_to_string(staging.join(&files[1])).unwrap(),
+            fs.read_to_string(staging.join(&files[1])).unwrap(),
             "p { d: e }\n"
         );
         assert!(!out.contains("data-trug") && !out.contains(".scss"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     const DEP_A: &str = "path+file:///dep-a#1.0.0";
 
-    fn dep_a(features: &[&str]) -> StylePackage {
+    /// Puts what the directory `dir` holds on this machine at the same place in `fs`.
+    fn copy_fixture(fs: &Filesystem, dir: &Path) {
+        fs.create_dir_all(dir).unwrap();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                copy_fixture(fs, &path);
+            } else {
+                fs.write(&path, std::fs::read(&path).unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// The fixture's styles, copied into `fs`.
+    fn dep_a(fs: &Filesystem, features: &[&str]) -> StylePackage {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
+        copy_fixture(fs, &dir);
         StylePackage {
             id: DEP_A.into(),
             name: "dep-a".into(),
@@ -3802,10 +3928,9 @@ mod tests {
 
     #[test]
     fn a_stylesheets_own_classes_leave_out_its_packages() {
-        let root = std::env::temp_dir().join(format!("trug-own-classes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "own-classes");
+        fs.write(
             root.join("main.scss"),
             "@use \"pkg:dep-a\" as a;\n@use \"pkg:dep-a/helper\";\n@use \"pkg:dep-a/uses_gated\";\n\
              .app-x { a: b }\n\
@@ -3822,6 +3947,7 @@ mod tests {
         let run = |packages: &[StylePackage], app: Option<&str>| {
             let packages = crate::Packages::new(packages.iter().cloned());
             let outputs = run_style(
+                fs,
                 &style,
                 Some(&packages),
                 None,
@@ -3836,26 +3962,28 @@ mod tests {
         };
         // `_gated.scss` is off, but its class is still dep-a's.
         assert_eq!(
-            run(&[dep_a(&[])], None),
+            run(&[dep_a(fs, &[])], None),
             ["app-bar", "app-ext", "app-mod", "app-x"]
         );
         // Another version of dep-a as the app leaves this one a library.
         assert_eq!(
-            run(&[dep_a(&[])], Some("path+file:///dep-a#2.0.0")),
+            run(&[dep_a(fs, &[])], Some("path+file:///dep-a#2.0.0")),
             ["app-bar", "app-ext", "app-mod", "app-x"]
         );
         // The app's own package's stylesheets are the app's.
-        let all = run(&[dep_a(&[])], Some(DEP_A));
+        let all = run(&[dep_a(fs, &[])], Some(DEP_A));
         assert!(all.contains(&"a-base".to_owned()), "{all:?}");
         assert!(all.contains(&"helper".to_owned()), "{all:?}");
 
-        std::fs::write(root.join("plain.css"), ".p-one, .p-two:hover { d: e }\n").unwrap();
+        fs.write(root.join("plain.css"), ".p-one, .p-two:hover { d: e }\n")
+            .unwrap();
         let plain = Style {
             at: 1,
             scss: false,
             path: root.join("plain.css"),
         };
         let outputs = run_style(
+            fs,
             &plain,
             None,
             None,
@@ -3867,19 +3995,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(style_classes(&outputs), ["p-one", "p-two"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn classes_are_written_only_when_stale_and_fail_when_locked() {
-        let root = std::env::temp_dir().join(format!("trug-write-classes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "write-classes");
+        fs.write(root.join("Cargo.toml"), "").unwrap();
         let mut config = Config::default();
         config.style.classes = Some(crate::config::Classes::Path("gen/classes.rs".into()));
         config.style.prefix = Some("app-".into());
         let mut request = BuildRequest {
+            fs: fs.clone(),
             config,
             root: root.clone(),
             query: Query::default(),
@@ -3891,7 +4018,7 @@ mod tests {
             reporter: Reporter::default(),
         };
         let paths = request.config.paths(&root);
-        let plan = Plan::new(&[], &paths).unwrap();
+        let plan = Plan::new(fs, &[], &paths).unwrap();
         assert!(plan.rust_app);
         let classes = |names: &[&str]| {
             let outputs = Outputs {
@@ -3918,18 +4045,15 @@ mod tests {
         };
 
         write(&request, &classes(&["app-b", "app-a"])).unwrap();
-        let text = std::fs::read_to_string(&target).unwrap();
+        let text = fs.read_to_string(&target).unwrap();
         assert!(text.starts_with(crate::classes::HEADER), "{text}");
         assert!(text.contains("pub const A: &str = \"app-a\";"), "{text}");
         assert_eq!(written.lock().unwrap().len(), 1);
-        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let mtime = fs.metadata(&target).unwrap().modified().unwrap();
 
         // Unchanged: not written again.
         write(&request, &classes(&["app-a", "app-b"])).unwrap();
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().modified().unwrap(),
-            mtime
-        );
+        assert_eq!(fs.metadata(&target).unwrap().modified().unwrap(), mtime);
         assert_eq!(written.lock().unwrap().len(), 1);
 
         // Stale under --locked: an error naming the file, which is left alone.
@@ -3941,7 +4065,7 @@ mod tests {
             error.contains(&target.display().to_string()) && error.contains("--locked"),
             "{error}"
         );
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(fs.read_to_string(&target).unwrap(), text);
         // Fresh under --locked is fine.
         write(&request, &classes(&["app-a", "app-b"])).unwrap();
 
@@ -3957,7 +4081,7 @@ mod tests {
             ("mod mine;\n", true),
             ("\u{0}", false),
         ] {
-            std::fs::write(&target, text).unwrap();
+            fs.write(&target, text).unwrap();
             request.query.locked = locked;
             let error = write(&request, &classes(&["app-a"]))
                 .unwrap_err()
@@ -3969,16 +4093,16 @@ mod tests {
                 )) && error.contains("[style] classes = \"<path>\""),
                 "{error}"
             );
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+            assert_eq!(fs.read_to_string(&target).unwrap(), text);
         }
         request.query.locked = false;
-        std::fs::write(&target, "\n").unwrap();
+        fs.write(&target, "\n").unwrap();
         write(&request, &classes(&["app-a"])).unwrap();
         // Checked out with other line ends, it is still trug's.
-        let text = std::fs::read_to_string(&target).unwrap();
-        std::fs::write(&target, text.replace('\n', "\r\n")).unwrap();
+        let text = fs.read_to_string(&target).unwrap();
+        fs.write(&target, text.replace('\n', "\r\n")).unwrap();
         write(&request, &classes(&["app-a"])).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(fs.read_to_string(&target).unwrap(), text);
 
         // Nor anything outside the package.
         for path in [
@@ -3993,8 +4117,7 @@ mod tests {
                 .to_string();
             assert!(error.contains("inside the app's package"), "{error}");
         }
-        assert!(!root.join("../outside.rs").exists());
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!fs.exists(root.join("../outside.rs")));
     }
 
     fn module(package: &str, dir: Option<&str>) -> crate::config::Module {
@@ -4029,10 +4152,9 @@ mod tests {
 
     #[test]
     fn module_style_sections_follow_the_classes_in_module_order() {
-        let root = std::env::temp_dir().join(format!("trug-style-sections-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        let fs = &crate::testing::memory();
+        let root = crate::testing::temp(fs, "style-sections");
+        fs.write(root.join("Cargo.toml"), "").unwrap();
         let config = Config {
             modules: vec![
                 module("icons", Some("a")),
@@ -4045,6 +4167,7 @@ mod tests {
             ..Config::default()
         };
         let mut request = BuildRequest {
+            fs: fs.clone(),
             config,
             root: root.clone(),
             query: Query::default(),
@@ -4056,7 +4179,7 @@ mod tests {
             reporter: Reporter::default(),
         };
         let paths = request.config.paths(&root);
-        let plan = Plan::new(&[], &paths).unwrap();
+        let plan = Plan::new(fs, &[], &paths).unwrap();
         let target = root.join(crate::classes::DEFAULT_PATH);
         let steps = |first: &str| {
             vec![
@@ -4090,7 +4213,7 @@ mod tests {
 
         // Classes off: a file of sections only, at the default path.
         write(&request, &steps("pub(crate) enum A {}")).unwrap();
-        let text = std::fs::read_to_string(&target).unwrap();
+        let text = fs.read_to_string(&target).unwrap();
         assert_eq!(
             text,
             concat!(
@@ -4113,13 +4236,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("--locked"), "{error}");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(fs.read_to_string(&target).unwrap(), text);
         request.query.locked = false;
 
         // Classes on: the constants, then the sections; the class part is what check compares.
         request.config.style.classes = Some(crate::config::Classes::On(true));
         write(&request, &steps("pub(crate) enum A {}")).unwrap();
-        let text = std::fs::read_to_string(&target).unwrap();
+        let text = fs.read_to_string(&target).unwrap();
         let classes =
             crate::classes::render(["app-a"], &crate::classes::Naming::default()).unwrap();
         assert_eq!(crate::classes::class_part(&text), classes);
@@ -4127,7 +4250,7 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), 2);
 
         // On or off, never over a file trug did not generate.
-        std::fs::write(&target, "mod mine;\n").unwrap();
+        fs.write(&target, "mod mine;\n").unwrap();
         for (classes, what) in [
             (Some(crate::config::Classes::On(true)), "class constants"),
             (None, "module style sections"),
@@ -4140,12 +4263,11 @@ mod tests {
                 error.contains("did not generate") && error.contains(what),
                 "{error}"
             );
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "mod mine;\n");
+            assert_eq!(fs.read_to_string(&target).unwrap(), "mod mine;\n");
         }
 
         // No sections and classes off: nothing to do, whatever the file holds.
         let none = vec![module_step(0, "icons", None)];
         write(&request, &none).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

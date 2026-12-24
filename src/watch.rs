@@ -16,6 +16,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use terrarium::{Filesystem, Real};
+
 use crate::config;
 use crate::inputs::{Inputs, normalize};
 use crate::report::{Event, Reporter};
@@ -112,7 +114,7 @@ impl Ignore {
     /// Also ignores what git's ignore files ignore (see [`GitIgnore`]), unless a build step
     /// reads it.
     pub fn with_gitignore(mut self, on: bool) -> Self {
-        self.git = on.then(GitIgnore::default);
+        self.git = on.then(|| GitIgnore::new(Real.into()));
         self
     }
 
@@ -158,8 +160,9 @@ impl Ignore {
 /// precedence (a nearer file wins, `!` re-includes, nothing under an ignored directory comes
 /// back). Outside a git repository only `.ignore` files count. Each directory's files are read
 /// when first needed, and again after one of them changes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GitIgnore {
+    fs: Filesystem,
     dirs: Mutex<HashMap<PathBuf, Arc<DirRules>>>,
 }
 
@@ -173,10 +176,10 @@ struct DirRules {
 }
 
 impl DirRules {
-    fn read(dir: &Path) -> Self {
+    fn read(fs: &Filesystem, dir: &Path) -> Self {
         let git = dir.join(".git");
-        let repo = git.exists().then(|| {
-            let mut rules: Vec<Gitignore> = read_rules(dir, &git.join("info").join("exclude"))
+        let repo = fs.exists(&git).then(|| {
+            let mut rules: Vec<Gitignore> = read_rules(fs, dir, &git.join("info").join("exclude"))
                 .into_iter()
                 .collect();
             let (global, _) = GitignoreBuilder::new(dir).build_global();
@@ -186,8 +189,8 @@ impl DirRules {
             rules
         });
         Self {
-            ignore: read_rules(dir, &dir.join(".ignore")),
-            gitignore: read_rules(dir, &dir.join(".gitignore")),
+            ignore: read_rules(fs, dir, &dir.join(".ignore")),
+            gitignore: read_rules(fs, dir, &dir.join(".gitignore")),
             repo,
         }
     }
@@ -195,16 +198,36 @@ impl DirRules {
 
 /// The rules of the ignore file `path`, relative to `dir`; none when it is missing or empty.
 /// A line that is not a valid pattern is skipped, as git does.
-fn read_rules(dir: &Path, path: &Path) -> Option<Gitignore> {
-    if !path.is_file() {
+fn read_rules(fs: &Filesystem, dir: &Path, path: &Path) -> Option<Gitignore> {
+    if !fs.is_file(path) {
         return None;
     }
+    let text = fs.read(path).ok()?;
     let mut builder = GitignoreBuilder::new(dir);
-    let _ = builder.add(path);
+    for (n, line) in text.split(|b| *b == b'\n').enumerate() {
+        // As the builder reads a file: up to the first line which is no text.
+        let Ok(line) = std::str::from_utf8(line) else {
+            break;
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = match n {
+            0 => line.trim_start_matches('\u{feff}'),
+            _ => line,
+        };
+        let _ = builder.add_line(Some(path.to_owned()), line);
+    }
     builder.build().ok().filter(|rules| !rules.is_empty())
 }
 
 impl GitIgnore {
+    /// Reads the ignore files of `fs`.
+    pub fn new(fs: Filesystem) -> Self {
+        Self {
+            fs,
+            dirs: Mutex::default(),
+        }
+    }
+
     /// Whether `path`, absolute, or a directory above it is ignored.
     pub fn is_ignored(&self, path: &Path) -> bool {
         // The directories above `path` with their rules, nearest first, up to the repository's
@@ -216,7 +239,7 @@ impl GitIgnore {
             for dir in path.ancestors().skip(1) {
                 let rules = dirs
                     .entry(dir.to_owned())
-                    .or_insert_with(|| Arc::new(DirRules::read(dir)))
+                    .or_insert_with(|| Arc::new(DirRules::read(&self.fs, dir)))
                     .clone();
                 let top = rules.repo.is_some();
                 chain.push((dir, rules));
@@ -230,7 +253,7 @@ impl GitIgnore {
         // ignored, so is everything under it.
         let below = chain.iter().rev().skip(1).map(|(dir, _)| (*dir, true));
         below
-            .chain(std::iter::once((path, path.is_dir())))
+            .chain(std::iter::once((path, self.fs.is_dir(path))))
             .any(|(candidate, is_dir)| decide(&chain, candidate, is_dir, in_repo))
     }
 
@@ -505,7 +528,7 @@ impl Built {
     /// it is from before the build ended, and made no difference to a step.
     fn made(&self, path: &Path) -> bool {
         !path.ancestors().any(|path| self.stale.contains(path))
-            && !crate::stamp::is_newer(path, self.ended)
+            && !crate::stamp::is_newer(&Real.into(), path, self.ended)
     }
 }
 
@@ -1271,7 +1294,7 @@ mod tests {
         }
         write(&dep.join(".git/info/exclude"), "/.kanban/slots/\n");
         let mut inputs = Inputs::new();
-        inputs.add_package(&dep, &[]);
+        inputs.add_package(&Real.into(), &dep, &[]);
         let handle = WatchHandle::default();
         handle.add_inputs(&inputs);
         let watched = handle.watched.lock().unwrap();
@@ -1302,8 +1325,13 @@ mod tests {
 
     #[test]
     fn gitignore_rules_follow_git() {
-        let repo = temp("git-rules");
-        std::fs::create_dir(repo.join(".git")).unwrap();
+        let fs = &crate::testing::memory();
+        let repo = crate::testing::temp(fs, "git-rules");
+        let write = |path: &Path, text: &str| {
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, text).unwrap();
+        };
+        fs.create_dir_all(repo.join(".git")).unwrap();
         write(
             &repo.join(".gitignore"),
             "*.db*\n.claude/\nbuild\n!keep.db\n",
@@ -1311,10 +1339,10 @@ mod tests {
         write(&repo.join("site/.gitignore"), "gen/\n!build\n");
         write(&repo.join("site/.ignore"), "notes.md\n");
         write(&repo.join(".git/info/exclude"), "local.txt\n");
-        std::fs::create_dir_all(repo.join("site/gen")).unwrap();
-        std::fs::create_dir_all(repo.join(".claude")).unwrap();
-        std::fs::create_dir_all(repo.join("site/build")).unwrap();
-        let git = GitIgnore::default();
+        fs.create_dir_all(repo.join("site/gen")).unwrap();
+        fs.create_dir_all(repo.join(".claude")).unwrap();
+        fs.create_dir_all(repo.join("site/build")).unwrap();
+        let git = GitIgnore::new(fs.clone());
         assert!(git.is_ignored(&repo.join("app.db")));
         assert!(git.is_ignored(&repo.join("site/app.db-wal")));
         assert!(!git.is_ignored(&repo.join("keep.db")));
@@ -1333,18 +1361,21 @@ mod tests {
         assert!(!git.is_ignored(&repo.join("site/index.html")));
         git.forget(&repo.join("site/.gitignore"));
         assert!(git.is_ignored(&repo.join("site/index.html")));
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn outside_a_repository_only_ignore_files_count() {
-        let dir = temp("no-git");
+        let fs = &crate::testing::memory();
+        let dir = crate::testing::temp(fs, "no-git");
+        let write = |path: &Path, text: &str| {
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, text).unwrap();
+        };
         write(&dir.join(".gitignore"), "a.txt\n");
         write(&dir.join(".ignore"), "b.txt\n");
-        let git = GitIgnore::default();
+        let git = GitIgnore::new(fs.clone());
         assert!(!git.is_ignored(&dir.join("a.txt")));
         assert!(git.is_ignored(&dir.join("b.txt")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
