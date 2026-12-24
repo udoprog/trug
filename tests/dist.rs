@@ -75,6 +75,8 @@ impl Project {
         Command::new(env!("CARGO_BIN_EXE_trug"))
             .current_dir(&self.app)
             .env("TRUG_CACHE_DIR", self.top.join("cache"))
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
             .args(["--color", "never"])
             .args(args)
             .output()
@@ -213,6 +215,101 @@ fn the_apps_sources_are_refused() {
     project.config("[build]\ndist = \"src\"\n");
     project.refuses(&["build"], "it is the app's sources");
     project.refuses(&["clean"], "it is the app's sources");
+}
+
+/// `serve` with an address it can't use, so that it ends whatever it makes of `dist`.
+const SERVE: &[&str] = &["serve", "--address", "my-laptop"];
+
+/// What a `dist` colliding with trug's caches is told.
+const CACHES: &str = "where trug keeps its caches; set `dist` to another directory";
+
+#[test]
+fn a_dist_colliding_with_trugs_caches_is_refused() {
+    let project = Project::new("caches");
+    for dir in ["bindgen", "include", "modules"] {
+        let dir = project.app.join("target/trug").join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept"), "kept").unwrap();
+    }
+    for dist in [
+        "target",
+        "target/trug",
+        "target/trug/bindgen",
+        "target/trug/include/x",
+        "target/trug/modules/target",
+    ] {
+        project.config(&format!("[build]\ndist = {dist:?}\n"));
+        for command in [&["build"][..], &["check"], &["clean"], SERVE] {
+            project.refuses(command, CACHES);
+            let output = project.run(command);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("trug clean"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_dist_beside_trugs_caches_is_built() {
+    let project = Project::new("beside-caches");
+    project.config("[build]\ndist = \"target/trug/dist\"\n");
+    for _ in 0..2 {
+        project.succeeds(&["build"]);
+        assert!(project.app.join("target/trug/dist/index.html").is_file());
+    }
+    for command in [&["check"][..], SERVE] {
+        let output = project.run(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(CACHES), "{stderr}");
+    }
+    project.succeeds(&["clean"]);
+    assert!(!project.app.join("target/trug/dist").exists());
+}
+
+#[test]
+fn the_caches_are_where_cargo_says() {
+    let project = Project::new("caches-app");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
+    );
+    std::fs::create_dir(project.app.join(".cargo")).unwrap();
+    project.write(".cargo/config.toml", "[build]\ntarget-dir = \"../out\"\n");
+    // Writes Cargo.lock, which the snapshots would otherwise find new.
+    project.run(&["check"]);
+    assert!(project.app.join("Cargo.lock").is_file());
+
+    // The hooks come before the app's metadata, and the dist is refused before them. Neither
+    // directory is there yet.
+    for dist in ["../out/trug", "../out/trug/bindgen"] {
+        project.config(&format!("[build]\ndist = {dist:?}\n"));
+        for command in [&["build"][..], &["check"], &["clean"], SERVE] {
+            project.refuses(command, CACHES);
+        }
+    }
+    // Without hooks, whether or not something is there which no build would replace.
+    project.write("Trug.toml", "[build]\ndist = \"../out/trug\"\n");
+    project.refuses(&["build"], CACHES);
+    std::fs::create_dir_all(project.top.join("out/trug/bindgen")).unwrap();
+    project.write("../out/trug/bindgen/kept", "kept");
+    project.refuses(&["build"], CACHES);
+
+    // `target` beside the app is not cargo's here.
+    project.config("[build]\ndist = \"target/trug\"\n");
+    project.succeeds(&["clean"]);
+
+    // The environment comes before the configuration.
+    for command in ["build", "check", "clean"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_trug"))
+            .current_dir(&project.app)
+            .env("TRUG_CACHE_DIR", project.top.join("cache"))
+            .env("CARGO_TARGET_DIR", project.app.join("target"))
+            .args(["--color", "never", command])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command}: {stderr}");
+        assert!(stderr.contains(CACHES), "{command}: {stderr}");
+    }
 }
 
 #[test]

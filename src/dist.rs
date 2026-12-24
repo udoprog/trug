@@ -251,21 +251,58 @@ pub(crate) fn check_as(role: &str, dist: &Path, keep: &[(&str, PathBuf)]) -> io:
     let real = resolve(dist)?;
     for (what, path) in keep {
         let path = absolute(path);
-        let target = resolve(&path).unwrap_or_else(|_| path.clone());
-        let relation = if same(&target, &real) {
-            "is"
-        } else if places(&path)
-            .chain([target])
-            .any(|place| place.ancestors().any(|dir| same(dir, &real)))
-        {
-            "contains"
-        } else {
+        let Some(relation) = holds(&real, &path) else {
             continue;
         };
         return Err(refused(format!(
             "cannot be used as {role}: it {relation} {what} ({})",
             path.display()
         )));
+    }
+    Ok(())
+}
+
+/// How the resolved `real` holds the absolute `path`, if it does: it "is" or "contains" it.
+fn holds(real: &Path, path: &Path) -> Option<&'static str> {
+    let target = resolve(path).unwrap_or_else(|_| path.to_owned());
+    if same(&target, real) {
+        return Some("is");
+    }
+    places(path)
+        .chain([target])
+        .any(|place| place.ancestors().any(|dir| same(dir, real)))
+        .then_some("contains")
+}
+
+/// Fails when `dist` is or contains the directory trug keeps its caches in under the cargo
+/// target directory `target`, or is in one of them: a build fills them before it replaces
+/// `dist`. Any other directory beside them is fine.
+pub fn check_caches(dist: &Path, target: &Path) -> io::Result<()> {
+    let real = resolve(dist)?;
+    let refuse = |relation: &str, path: &Path| {
+        Err(refused(format!(
+            "cannot be used as dist: it {relation} {}, where trug keeps its caches; set `dist` \
+             to another directory",
+            path.display()
+        )))
+    };
+    let root = absolute(&crate::caches::root(target));
+    if let Some(relation) = holds(&real, &root) {
+        return refuse(relation, &root);
+    }
+    let given = absolute(dist);
+    for name in crate::caches::ALL {
+        let cache = root.join(name);
+        if let Some(relation) = holds(&real, &cache) {
+            return refuse(relation, &cache);
+        }
+        let at = resolve(&cache).unwrap_or_else(|_| cache.clone());
+        if places(&given)
+            .chain([real.clone()])
+            .any(|place| place.ancestors().any(|dir| same(dir, &at)))
+        {
+            return refuse("is in", &cache);
+        }
     }
     Ok(())
 }
@@ -595,6 +632,74 @@ mod tests {
     fn clean_of_missing_parent_is_empty() {
         let root = temp("clean-missing");
         assert!(clean(&root.join("nope/dist")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dist_colliding_with_the_caches_is_refused() {
+        let root = temp("caches");
+        let target = root.join("target");
+        let refused = |dist: &str| {
+            let error = check_caches(&root.join(dist), &target).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("trug keeps its caches"), "{dist}: {error}");
+            assert!(error.contains("to another directory"), "{dist}: {error}");
+            assert!(!error.contains("trug clean"), "{dist}: {error}");
+            error
+        };
+        // Whether or not a build has made them yet.
+        for made in [false, true] {
+            if made {
+                for name in crate::caches::ALL {
+                    std::fs::create_dir_all(crate::caches::dir(&target, name)).unwrap();
+                }
+            }
+            assert!(refused("target/trug").contains("it is "));
+            assert!(refused("target/x/../trug").contains("it is "));
+            assert!(refused("target").contains("it contains "));
+            assert!(refused(".").contains("it contains "));
+            for name in crate::caches::ALL {
+                assert!(refused(&format!("target/trug/{name}")).contains("it is "));
+                assert!(refused(&format!("target/trug/{name}/a/b")).contains("it is in "));
+            }
+            for dist in [
+                "dist",
+                "target/dist",
+                "target/trug/dist",
+                "target/trug/bindgen-dist",
+                "target/trugs",
+            ] {
+                check_caches(&root.join(dist), &target).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dist_colliding_with_the_caches_through_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp("caches-linked");
+        let target = root.join("target");
+        for dir in ["target/trug/bindgen", "www", "elsewhere"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let check = |dist: &str| check_caches(&root.join(dist), &target);
+        // A dist which links to the caches, and one below a link to the target directory.
+        symlink(target.join("trug"), root.join("dist")).unwrap();
+        assert!(check("dist").is_err());
+        symlink(&target, root.join("linked")).unwrap();
+        assert!(check("linked/trug").is_err());
+        assert!(check("linked/trug/modules/x").is_err());
+        check("linked/trug/dist").unwrap();
+        // A link kept in a cache goes with it, wherever it points.
+        symlink(root.join("www"), target.join("trug/bindgen/out")).unwrap();
+        assert!(check("target/trug/bindgen/out").is_err());
+        check("www").unwrap();
+        // A cache which is a link itself.
+        symlink(root.join("elsewhere"), target.join("trug/include")).unwrap();
+        assert!(check("elsewhere").is_err());
+        assert!(check("elsewhere/x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -144,21 +144,26 @@ pub fn target_dir(root: &Path, query: &Query) -> PathBuf {
         .manifest_path
         .clone()
         .unwrap_or_else(|| root.join("Cargo.toml"));
-    if manifest.is_file() {
-        let mut command = MetadataCommand::new();
-        command.manifest_path(&manifest).no_deps();
-        if let Ok(metadata) = crate::packages::metadata(&command, &query.stop) {
-            return metadata.target_directory.into_std_path_buf();
-        }
+    cargo_target_dir(&manifest, &query.stop).unwrap_or_else(|| root.join("target"))
+}
+
+/// The target directory cargo uses for `manifest`, without resolving its dependencies; `None`
+/// when there is no such file or cargo fails.
+pub(crate) fn cargo_target_dir(manifest: &Path, stop: &Stop) -> Option<PathBuf> {
+    if !manifest.is_file() {
+        return None;
     }
-    root.join("target")
+    let mut command = MetadataCommand::new();
+    command.manifest_path(manifest).no_deps();
+    let metadata = crate::packages::metadata(&command, stop).ok()?;
+    Some(metadata.target_directory.into_std_path_buf())
 }
 
 impl Workspace {
     pub fn new(root: &Path, target: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            dir: target.join("trug").join("modules"),
+            dir: crate::caches::dir(target, crate::caches::MODULES),
         }
     }
 

@@ -124,7 +124,10 @@ libraries of crates shipping styles included (undefined),
 or a `scss` stylesheet over
 [`[style] budget`](trug-toml.md#style). See [Checking classes in
 CI](../sass-from-crates.md#checking-classes-in-ci) and
-[`[style]`](trug-toml.md#style).
+[`[style]`](trug-toml.md#style). It also fails when `dist` collides with [the
+caches trug keeps in the target
+directory](dist.md#which-directories-can-be-dist), which no build could
+replace.
 
 Run in a library crate with no page (no `index.html`, or `[build] target`)
 that declares a [class module](crate-metadata.md#classes), it checks the
@@ -151,7 +154,8 @@ and the kept output of wasm-bindgen and wasm-opt (`<target>/trug/bindgen`), but
 not what a running build uses of it.
 A missing `dist` is not an error. A `dist` trug did not build is removed too,
 but not one that is or contains
-[something the build needs](dist.md#which-directories-can-be-dist). When `dist`
+[something the build needs](dist.md#which-directories-can-be-dist), nor one
+that collides with trug's own caches. When `dist`
 is a symbolic link, the link stays and the directory it points at is emptied,
 if trug built what is in it. Nothing else is removed unless asked.
 

@@ -53,13 +53,18 @@ the build fails, and deletes nothing, when `dist`:
 - is or contains the project root, the current directory, the page, the source
   of one of its directives, the app's `Cargo.toml`, `src` or `build.rs`, the
   crate of a [path module](modules.md) or a `[style] sources` path;
+- is or contains `<target>/trug`, or is one of the directories trug keeps
+  [its caches](#build-caches) in there (`bindgen`, `include` and `modules`) or
+  inside one. Set `dist` to another directory: any other one below
+  `<target>/trug`, such as `<target>/trug/dist`, is fine;
 - is a directory that is not empty and has no `.trug/manifest.json`, so trug did
   not build it: another tool's output, a trug's too old to write
   [the manifest](#the-manifest), or something else altogether. Delete it if
   nothing in it matters, or run `trug clean`, which deletes it whole;
 - is a file.
 
-The first rule holds for `trug clean` as well.
+The first two rules hold for `trug clean` as well, and the second for
+`trug check`.
 
 `dist` may be a symbolic link to a directory, such as a web root. The link stays
 as it is, and the directory it points at is what is replaced, with staging

@@ -25,7 +25,7 @@ const ATTEMPTS: usize = 16;
 
 /// Where the outputs of every app are.
 pub fn dir(target: &Path) -> PathBuf {
-    target.join("trug").join("bindgen")
+    crate::caches::dir(target, crate::caches::BINDGEN)
 }
 
 /// One app's outputs, none of which is removed until this is dropped.

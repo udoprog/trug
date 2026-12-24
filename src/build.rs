@@ -599,6 +599,49 @@ impl Pipeline {
             beside: None,
         };
 
+        let mut query = request.query.clone();
+        query.manifest_path = Some(plan.manifest.clone());
+        query.target = Some(WASM_TARGET.to_owned());
+
+        // One `cargo metadata` per build at most: the app's, or without one the packages
+        // `--manifest-path` names to style with. Its errors are reported as a failed
+        // stylesheet when one needs it.
+        let first_scss = plan.styles.iter().find(|style| style.scss);
+        let metadata_query = if plan.rust_app {
+            Some(query.clone())
+        } else if let (Some(_), Some(manifest)) = (first_scss, &request.query.manifest_path) {
+            let mut query = query.clone();
+            query.manifest_path = Some(manifest.clone());
+            Some(query)
+        } else {
+            None
+        };
+        let metadata_key = metadata_query
+            .as_ref()
+            .map(|query| Key::new("metadata").debug(query).finish());
+
+        // Refused before the hooks run, and before a dist holding trug's caches is taken for
+        // another tool's. The app's metadata is read after the hooks, which may change it, so
+        // unless the last build's still holds cargo is asked for the directory alone. Without
+        // hooks and with a dist to replace, the check below comes before any step.
+        let target = if !plan.rust_app {
+            Some(paths.root.join("target"))
+        } else if let Some((metadata, _)) = metadata_key
+            .as_ref()
+            .and_then(|key| records.metadata.reuse(key, &walk))
+        {
+            Some(metadata.target_directory.clone().into_std_path_buf())
+        } else if !request.config.hooks.is_empty()
+            || crate::dist::check_replaceable(&paths.dist).is_err()
+        {
+            crate::modules::cargo_target_dir(&plan.manifest, stop)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            check_caches(&paths, &target)?;
+        }
+
         let staging = Staging::create(&paths.dist).map_err(|e| Error::Io(paths.dist.clone(), e))?;
         walk.start_beside(staging.parent());
         records.walk = Some(walk.clone());
@@ -690,26 +733,8 @@ impl Pipeline {
             records.declared.clear();
         }
 
-        let mut query = request.query.clone();
-        query.manifest_path = Some(plan.manifest.clone());
-        query.target = Some(WASM_TARGET.to_owned());
-
-        // One `cargo metadata` per build at most: the app's, or without one the packages
-        // `--manifest-path` names to style with. Its errors are reported as a failed
-        // stylesheet when one needs it.
-        let first_scss = plan.styles.iter().find(|style| style.scss);
-        let metadata_query = if plan.rust_app {
-            Some(query.clone())
-        } else if let (Some(_), Some(manifest)) = (first_scss, &request.query.manifest_path) {
-            let mut query = query.clone();
-            query.manifest_path = Some(manifest.clone());
-            Some(query)
-        } else {
-            None
-        };
-        let metadata = match &metadata_query {
-            Some(query) => {
-                let key = Key::new("metadata").debug(query).finish();
+        let metadata = match metadata_query.as_ref().zip(metadata_key) {
+            Some((query, key)) => {
                 let found = match records.metadata.reuse(&key, &walk) {
                     Some(found) => {
                         timer.report.reused.push(StepId::Metadata);
@@ -726,6 +751,9 @@ impl Pipeline {
                             })?
                     }
                 };
+                if plan.rust_app {
+                    check_caches(&paths, found.0.target_directory.as_std_path())?;
+                }
                 walk.skip
                     .push(found.0.target_directory.clone().into_std_path_buf());
                 records.walk = Some(walk.clone());
@@ -1206,6 +1234,32 @@ pub fn check_dist_to_build(config: &Config, root: &Path) -> Result<(), Error> {
     crate::dist::check_replaceable(&dist).map_err(|e| Error::Io(dist, e))
 }
 
+/// Fails when the `dist` of `config` collides with what trug keeps under the target directory of
+/// the page's app, or under `target` in `root` without one: see [`crate::dist::check_caches`].
+pub fn check_dist_caches(config: &Config, root: &Path, stop: &Stop) -> Result<(), Error> {
+    let paths = config.paths(root);
+    let html = std::fs::read_to_string(&paths.target).unwrap_or_default();
+    let manifest = app_manifest(&paths, &html::directives(&html));
+    let target = crate::modules::cargo_target_dir(&manifest, stop)
+        .unwrap_or_else(|| paths.root.join("target"));
+    check_caches(&paths, &target)
+}
+
+fn check_caches(paths: &Paths, target: &Path) -> Result<(), Error> {
+    crate::dist::check_caches(&paths.dist, target).map_err(|e| Error::Io(paths.dist.clone(), e))
+}
+
+/// The `Cargo.toml` of the page's app, whether or not it is there.
+fn app_manifest(paths: &Paths, directives: &[Directive]) -> PathBuf {
+    let dir = paths.target.parent().unwrap_or(&paths.root);
+    let href = directives
+        .iter()
+        .rfind(|directive| directive.attr("rel") == Some("rust"))
+        .and_then(|directive| directive.value("href"))
+        .unwrap_or_else(|| "Cargo.toml".to_owned());
+    manifest_at(dir.join(href))
+}
+
 /// What a build of `config` needs, and what to call each in an error.
 fn dist_keep(
     config: &Config,
@@ -1218,17 +1272,14 @@ fn dist_keep(
         keep.push(("the current directory", current));
     }
     keep.push(("the page", paths.target.clone()));
-    let mut manifest = dir.join("Cargo.toml");
     for directive in directives {
-        let Some(href) = directive.value("href") else {
-            continue;
-        };
-        if directive.attr("rel") == Some("rust") {
-            manifest = manifest_at(dir.join(href));
-        } else {
+        if directive.attr("rel") != Some("rust")
+            && let Some(href) = directive.value("href")
+        {
             keep.push(("a directive's source", dir.join(href)));
         }
     }
+    let manifest = app_manifest(paths, directives);
     if manifest.is_file() {
         for (what, name) in [
             ("the app's sources", "src"),
@@ -2107,6 +2158,11 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         Some(query) => Some(Arc::new(query.metadata().map_err(Error::Packages)?)),
         None => None,
     };
+    let target = match metadata.as_deref().filter(|_| plan.rust_app) {
+        Some(metadata) => metadata.target_directory.clone().into_std_path_buf(),
+        None => paths.root.join("target"),
+    };
+    check_caches(&paths, &target)?;
     let app_id = module_metadata_package(&query, metadata.as_deref())
         .filter(|_| plan.rust_app)
         .map(|package| package.id.repr.clone());
@@ -2261,12 +2317,8 @@ fn staged_files(staging: &Path) -> Result<Vec<StagedFile>, Error> {
 /// workspace, `CARGO_TARGET_DIR`) each get their own; the path stays the same between one
 /// app's builds, so cargo's `rerun-if-env-changed` does not fire.
 fn include_dir(metadata: &Metadata, query: &Query) -> PathBuf {
-    metadata
-        .target_directory
-        .as_std_path()
-        .join("trug")
-        .join("include")
-        .join(app_key(metadata, query))
+    let target = metadata.target_directory.as_std_path();
+    crate::caches::dir(target, crate::caches::INCLUDE).join(app_key(metadata, query))
 }
 
 /// A name for the app's own directories under the cargo target directory: a hash of its

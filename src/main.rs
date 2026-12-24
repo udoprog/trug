@@ -384,6 +384,15 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             let (config, root) = load_config(config, dist, warn(scope))?;
             let dist = config.paths(&root).dist;
             trug::build::check_dist(&config, &root)?;
+            let query = Query {
+                manifest_path: manifest_path.clone(),
+                ..Query::default()
+            };
+            trug::build::check_dist_caches(&config, &root, &query.stop)?;
+            // `--manifest-path` may name another package than the page's app.
+            let target = trug::modules::target_dir(&root, &query);
+            trug::dist::check_caches(&dist, &target)
+                .map_err(|e| format!("{}: {e}", dist.display()))?;
             let cache = tools.then(trug::build::cache_dir).transpose()?;
             if let Some(cache) = &cache {
                 trug::build::check_cache(cache, &config, &root)?;
@@ -393,11 +402,6 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             for path in cleaned.map_err(|e| format!("{}: {e}", dist.display()))? {
                 removed.push(shown_path(&root, &path));
             }
-            let query = Query {
-                manifest_path: manifest_path.clone(),
-                ..Query::default()
-            };
-            let target = trug::modules::target_dir(&root, &query);
             let modules = trug::modules::Workspace::new(&root, &target);
             if trug::dist::remove(&modules.dir)? {
                 removed.push(shown_path(&root, &modules.dir));
@@ -872,6 +876,9 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     // The first build reads the file again and gives its warnings.
     let (config, root) = load_config(config, dist, |_| {})?;
     // Nothing in a refused dist is ever served: it may be the project itself.
+    trug::build::check_dist(&config, &root)?;
+    let query: Query = cargo.into();
+    trug::build::check_dist_caches(&config, &root, &query.stop)?;
     trug::build::check_dist_to_build(&config, &root)?;
     let startup = config.clone();
     let serve = config.serve.clone();
@@ -880,7 +887,7 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
     let request = trug::build::BuildRequest {
         config,
         root,
-        query: cargo.into(),
+        query,
         release,
         jobs,
         public_url,
