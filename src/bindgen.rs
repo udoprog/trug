@@ -45,7 +45,9 @@ impl Cache {
         let mut lock = None;
         for _ in 0..ATTEMPTS {
             std::fs::create_dir_all(&dir)?;
+            // Some file systems, NFS among them, share a lock only on a file open for reading.
             let file = match File::options()
+                .read(true)
                 .create(true)
                 .truncate(false)
                 .write(true)
@@ -78,8 +80,9 @@ impl Cache {
 
     /// Notes that the output in `dir` was used now.
     pub fn used(dir: &Path) {
-        // Only what is kept depends on it.
-        let _ = std::fs::write(dir.join(USED), "");
+        // Only what is kept depends on it. The time is set, as writing nothing to an empty file
+        // leaves it alone on Windows.
+        let _ = File::create(dir.join(USED)).and_then(|file| file.set_modified(SystemTime::now()));
     }
 
     /// Removes all but `current` and the outputs used last, and what killed builds left, unless
@@ -283,6 +286,7 @@ mod tests {
         assert_eq!(cache.prune(&app.join(key(0))), 4);
         assert_eq!(names(&app), [&key(0), &key(1), &key(5), LOCK, "notes"]);
         assert_eq!(names(&other.dir).len(), 5);
+        drop(other);
         std::fs::remove_dir_all(&target).unwrap();
     }
 

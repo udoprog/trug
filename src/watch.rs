@@ -30,6 +30,10 @@ const LONGEST_WAIT: u32 = 10;
 /// those directories are watched whose changes count. Elsewhere one watch covers a tree.
 const WATCH_EACH: bool = cfg!(target_os = "linux");
 
+/// On Windows a watch goes with its directory when that is renamed, and tells nothing of it: the
+/// directory holding it does, so that is watched too.
+const WATCH_PARENTS: bool = cfg!(windows);
+
 #[derive(Debug)]
 pub enum Error {
     Pattern(String, globset::Error),
@@ -691,6 +695,12 @@ impl Watched {
             .filter(|(_, mode)| **mode == RecursiveMode::Recursive);
         let trees: HashSet<PathBuf> = trees.map(|(dir, _)| dir.clone()).collect();
         plan.retain(|dir, _| !dir.ancestors().skip(1).any(|above| trees.contains(above)));
+        if WATCH_PARENTS {
+            let parents = plan.keys().filter_map(|dir| dir.parent());
+            for parent in parents.map(Path::to_owned).collect::<Vec<_>>() {
+                plan.entry(parent).or_insert(RecursiveMode::NonRecursive);
+            }
+        }
         plan
     }
 
@@ -753,7 +763,8 @@ impl Watched {
     /// Warns that `dir` can't be watched, unless it is only watched for something to appear.
     fn warn(&mut self, dir: PathBuf, error: notify::Error) {
         let is_limit = matches!(error.kind, notify::ErrorKind::MaxFilesWatch);
-        let holds = |path: &Path| dir.starts_with(path) || path.parent() == Some(&dir);
+        let holds =
+            |path: &Path| dir.starts_with(path) || path.parent() == Some(&dir) && !path.is_dir();
         if !is_limit && !self.wanted.keys().any(|path| holds(path) && path.exists()) {
             return;
         }
@@ -1162,6 +1173,10 @@ fn changes(event: notify::Event, ignore: &Ignore, read: &Read) -> Option<Changes
             continue;
         }
         let covered = read.covers(&path);
+        // Windows tells of a directory too when something in it changed, which is told of itself.
+        if WATCH_PARENTS && !moves && path.is_dir() {
+            continue;
+        }
         // What is watched may be below a directory git ignores.
         if !covered && !moves && ignore.is_gitignored(&path) {
             continue;
@@ -1781,7 +1796,15 @@ mod tests {
             settled();
             edited(file);
             settled();
-            std::fs::rename(dir.join(path), dir.join("aside")).unwrap();
+            match std::fs::rename(dir.join(path), dir.join("aside")) {
+                // Windows renames no directory while one below it is watched.
+                Err(error) if cfg!(windows) && path == "dep" => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    edited(file);
+                    break;
+                }
+                renamed => renamed.unwrap(),
+            }
             edited(file);
             settled();
             edited(file);

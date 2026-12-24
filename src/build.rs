@@ -3907,7 +3907,7 @@ mod tests {
                 (StepId::Hooks, Outputs::default()),
             ]
         };
-        let target = root.join("gen/classes.rs");
+        let target = root.join("gen").join("classes.rs");
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = written.clone();
         let on_write: OnWrite = Box::new(move |path: &Path, bytes: &[u8]| {
@@ -3938,7 +3938,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("gen/classes.rs") && error.contains("--locked"),
+            error.contains(&target.display().to_string()) && error.contains("--locked"),
             "{error}"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
@@ -3963,8 +3963,10 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("gen/classes.rs holds code trug did not generate")
-                    && error.contains("[style] classes = \"<path>\""),
+                error.contains(&format!(
+                    "{} holds code trug did not generate",
+                    target.display()
+                )) && error.contains("[style] classes = \"<path>\""),
                 "{error}"
             );
             assert_eq!(std::fs::read_to_string(&target).unwrap(), text);

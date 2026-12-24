@@ -11,6 +11,16 @@ fn work_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/trug-tests/rustless")
 }
 
+/// `dist` as trug prints it: with symbolic links resolved, but on Windows, where such a path is a
+/// verbatim one, as it was named.
+fn printed(dist: &std::path::Path) -> PathBuf {
+    if cfg!(windows) {
+        dist.to_owned()
+    } else {
+        dist.canonicalize().unwrap()
+    }
+}
+
 /// Locks `site`'s modules to this repo's `Cargo.lock`. A fresh offline resolve sees only the
 /// downloaded crates, and fails once the index has yanked the versions that were built here.
 fn seed_lock(site: &std::path::Path) {
@@ -616,7 +626,7 @@ fn not_found_copy_manifest_and_dist_on_stdout() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let dist = site.join("out").canonicalize().unwrap();
+    let dist = printed(&site.join("out"));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().last().map(PathBuf::from), Some(dist.clone()));
 
@@ -752,7 +762,7 @@ fn message_format_json_writes_only_json_lines_to_stdout() {
     assert!(finished["took_ms"].is_u64());
     assert_eq!(
         finished["dist"].as_str().map(std::path::PathBuf::from),
-        Some(site.join("dist").canonicalize().unwrap())
+        Some(printed(&site.join("dist")))
     );
     let outputs = finished["outputs"].as_array().unwrap();
     let css = outputs.iter().find(|o| o["kind"] == "css").unwrap();

@@ -168,7 +168,8 @@ also after a rebuild.
   input. Files are watched through their directory, so editors that replace
   a file are seen. A path that does not exist is watched through its nearest
   existing directory, so creating it rebuilds, also after it was deleted. A
-  directory that can't be watched is named in a warning.
+  directory that can't be watched is named in a warning. Windows refuses to
+  rename a directory while one below it is watched: stop `trug serve` first.
 - **What is ignored:** `dist`, its staging directories, `target` and `.git`
   in the project root, the app's cargo target directory, the `outputs` of
   `[[hooks]]`, and paths matching `[watch] ignore` or `--ignore`. Paths git

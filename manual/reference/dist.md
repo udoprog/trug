@@ -35,9 +35,11 @@ Each build writes into a fresh hidden directory beside `dist`, named
 `.<dist>.trug-*`. When every step has succeeded, it takes `dist`'s place:
 where the platform supports an atomic exchange (Linux), the two swap in one
 step, so there is never a moment without a complete `dist`; elsewhere, the old
-`dist` is moved aside and staging renamed over it. A failed build removes its
-staging directory and leaves `dist` untouched. Leftovers from a killed build
-are removed by the next build and by `trug clean`.
+`dist` is moved aside and staging renamed over it. Windows does not move a
+directory while a file in it is open, so there the build tries again for half a
+second, and then fails. A failed build removes its staging directory and leaves
+`dist` untouched. Leftovers from a killed build are removed by the next build and
+by `trug clean`.
 
 Builds into the same `dist` may overlap, such as a `trug build` while
 `trug serve` rebuilds. Each has staging of its own, and `dist` is the output of

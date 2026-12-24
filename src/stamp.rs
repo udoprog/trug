@@ -535,7 +535,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trug-stamp-beside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
+        // As dist's directory is given to it.
+        let dir = crate::dist::real(&dir);
         std::fs::write(dir.join("a.scss"), "").unwrap();
         let inputs = Inputs {
             dirs: [dir.clone()].into(),

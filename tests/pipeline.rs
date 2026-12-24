@@ -624,8 +624,9 @@ fn class_constants_are_generated_before_cargo_and_only_when_they_change() {
     let mut request = builder.request.clone();
     request.query.locked = true;
     let error = Pipeline::new(request).build().unwrap_err().to_string();
+    let file = Path::new("src").join("style.rs").display().to_string();
     assert!(
-        error.contains("src/style.rs") && error.contains("--locked"),
+        error.contains(&file) && error.contains("--locked"),
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(&generated).unwrap(), text);

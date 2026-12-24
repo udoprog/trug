@@ -61,6 +61,7 @@ trug-module = { path = "crates/trug-module" }
 wat = "1.264.0"
 
 [target."cfg(windows)".dependencies]
+same-file = "1.0.6"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [profile.dev]

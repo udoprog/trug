@@ -9,9 +9,10 @@
 //! own.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::inputs::absolute;
 
@@ -59,24 +60,37 @@ impl Lock {
 }
 
 /// Whether `file` is still what is at `path`, not removed or replaced.
+#[cfg(unix)]
 pub(crate) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
     let there = match path.metadata() {
         Ok(there) => there,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     let ours = file.metadata()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
-    }
-    // Elsewhere the name of an open file is not free to be used again.
-    #[cfg(not(unix))]
-    {
-        let _ = (ours, there);
-        Ok(true)
-    }
+    Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
+}
+
+/// Whether `file` is still what is at `path`, not removed or replaced.
+#[cfg(windows)]
+pub(crate) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    use same_file::Handle;
+    let there = match Handle::from_path(path) {
+        Ok(there) => there,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        // Some file systems keep the name of a removed file, which can't be opened, until all
+        // have closed it.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(Handle::from_file(file.try_clone()?)? == there)
+}
+
+/// Whether `file` is still what is at `path`, which can't be told but by the name.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn is_at(_: &File, path: &Path) -> io::Result<bool> {
+    path.try_exists()
 }
 
 impl Drop for Lock {
@@ -118,8 +132,15 @@ fn sweep(parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
         // waits, and then sees it gone.
         let lock = match File::options().write(true).open(&path) {
             // Another build may have removed it, and a new one taken its place, meanwhile.
-            Ok(file) if file.try_lock().is_ok() && is_at(&file, &path)? => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Ok(file) if file.try_lock().is_ok() && is_at(&file, &path)? => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && dirs.is_empty() => continue,
+            // Made here, so that no new build takes the id, and makes its directories, meanwhile.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match File::options().write(true).create_new(true).open(&path) {
+                    Ok(file) if !matches!(file.try_lock(), Err(TryLockError::WouldBlock)) => file,
+                    _ => continue,
+                }
+            }
             // In use, or no telling.
             _ => continue,
         };
@@ -128,15 +149,18 @@ fn sweep(parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
                 removed.push(dir);
             }
         }
-        if lock.is_some() {
-            remove(&path)?;
-        }
+        remove(&path)?;
+        drop(lock);
     }
     Ok(removed)
 }
 
-/// How often to try again what another build got in the way of.
-const ATTEMPTS: usize = 16;
+/// How often to try again what another build got in the way of, each time after waiting a
+/// millisecond longer: for half a second in all.
+const ATTEMPTS: u64 = 32;
+
+/// How often to look again at a directory which seems not to be a build's.
+const LOOKS: u64 = 4;
 
 /// How many builds of one process may share a dist.
 const MAX_BUILDS: usize = 1000;
@@ -327,7 +351,20 @@ enum Found {
     Other,
 }
 
+/// What is at `real`. Another build may move its dist there or away between any two steps, and
+/// then it looks like something else for a moment.
 fn find(real: &Path) -> io::Result<Found> {
+    for n in 1..LOOKS {
+        let found = look(real)?;
+        if found != Found::Other {
+            return Ok(found);
+        }
+        std::thread::sleep(Duration::from_millis(n));
+    }
+    look(real)
+}
+
+fn look(real: &Path) -> io::Result<Found> {
     match std::fs::symlink_metadata(real) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Empty),
         Err(error) => return Err(error),
@@ -337,10 +374,28 @@ fn find(real: &Path) -> io::Result<Found> {
     if real.join(crate::manifest::PATH).is_file() {
         return Ok(Found::Built);
     }
-    Ok(match std::fs::read_dir(real)?.next() {
-        None => Found::Empty,
-        Some(_) => Found::Other,
-    })
+    match std::fs::read_dir(real) {
+        Ok(mut entries) => Ok(match entries.next() {
+            None => Found::Empty,
+            Some(_) => Found::Other,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Found::Empty),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a directory could not be renamed for what another build, or program, is doing with
+/// it now.
+fn is_passing(error: &io::Error) -> bool {
+    use io::ErrorKind::{AlreadyExists, DirectoryNotEmpty, NotFound, PermissionDenied};
+    /// `ERROR_SHARING_VIOLATION`
+    const SHARED: i32 = 32;
+    match error.kind() {
+        AlreadyExists | DirectoryNotEmpty | NotFound => true,
+        // Windows renames no directory while a file in it is open.
+        PermissionDenied => cfg!(windows),
+        _ => cfg!(windows) && error.raw_os_error() == Some(SHARED),
+    }
 }
 
 fn is_link(path: &Path) -> bool {
@@ -488,7 +543,9 @@ impl Staging {
             self.lock.id
         ));
         // Another build may put its dist there, or move one away, between any two steps.
-        for _ in 0..ATTEMPTS {
+        let mut last = None;
+        for n in 0..ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(n));
             replaceable(&self.dist, &self.real)?;
             if !self.path.is_dir() {
                 return Err(io::Error::new(
@@ -502,9 +559,14 @@ impl Staging {
                     self.done = true;
                     return Ok(());
                 }
+                // One moved away before, whose place another build's took.
+                let _ = remove(&old);
                 match std::fs::rename(&self.real, &old) {
                     Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) if is_passing(&error) => {
+                        last = Some(error);
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -514,16 +576,27 @@ impl Staging {
                     self.done = true;
                     return Ok(());
                 }
-                Err(_) if self.path.is_dir() && self.real.exists() => {
-                    let _ = std::fs::remove_dir_all(&old);
-                }
                 Err(error) => {
-                    let _ = std::fs::rename(&old, &self.real);
-                    return Err(error);
+                    // Unless another build's took its place.
+                    if error.kind() != io::ErrorKind::DirectoryNotEmpty {
+                        let _ = std::fs::rename(&old, &self.real);
+                    }
+                    if !is_passing(&error) {
+                        return Err(error);
+                    }
+                    last = Some(error);
                 }
             }
         }
-        Err(io::Error::other("other builds keep replacing it"))
+        // Fails when a dist is there.
+        let _ = std::fs::rename(&old, &self.real);
+        Err(match last {
+            Some(error) if error.kind() != io::ErrorKind::DirectoryNotEmpty => io::Error::new(
+                error.kind(),
+                format!("{error}; another program may have a file in it open"),
+            ),
+            _ => io::Error::other("other builds keep replacing it"),
+        })
     }
 }
 
@@ -802,6 +875,44 @@ mod tests {
         });
         assert_eq!(names(&dist), [".trug", "page"]);
         assert_eq!(names(&root), ["dist"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_dist_being_read_is_replaced_once_closed() {
+        let root = temp("read");
+        let dist = root.join("dist");
+        built(&dist);
+        std::fs::write(dist.join("page"), "old").unwrap();
+        let staging = Staging::create(&dist).unwrap();
+        built(staging.path());
+        std::fs::write(staging.path().join("page"), "new").unwrap();
+        let read = File::open(dist.join("page")).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(read);
+            });
+            staging.swap().unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(dist.join("page")).unwrap(), "new");
+        assert_eq!(names(&root), ["dist"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_name_another_took_is_not_there() {
+        let root = temp("taken");
+        let path = root.join("lock");
+        let file = File::create(&path).unwrap();
+        assert!(is_at(&file, &path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        // Where the name is not free before the file is closed, nothing can take it.
+        if let Ok(other) = File::create_new(&path) {
+            assert!(!is_at(&file, &path).unwrap());
+            assert!(is_at(&other, &path).unwrap());
+        }
+        drop(file);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

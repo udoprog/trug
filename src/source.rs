@@ -1204,21 +1204,15 @@ mod tests {
             ("/c/inner.rs", "#![cfg(test)]\nmod deep;"),
             ("/c/inner/deep.rs", ""),
         ]);
-        let found: Vec<String> = test_files(&texts)
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        assert_eq!(
-            found,
-            [
-                "/c/a/tests/util.rs",
-                "/c/a/tests.rs",
-                "/c/inner/deep.rs",
-                "/c/t.rs",
-                "/c/tests/mod.rs",
-                "/c/tests/util.rs",
-            ]
-        );
+        let tests = [
+            "/c/a/tests/util.rs",
+            "/c/a/tests.rs",
+            "/c/inner/deep.rs",
+            "/c/t.rs",
+            "/c/tests/mod.rs",
+            "/c/tests/util.rs",
+        ];
+        assert_eq!(test_files(&texts), tests.map(PathBuf::from).into());
     }
 
     #[test]

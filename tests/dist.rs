@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Every file below a directory, with its contents.
+/// Every file below a directory, with its contents, but for what cargo notes of rustc in its
+/// target directory whenever it is asked something.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let mut pending = vec![dir.to_owned()];
@@ -13,7 +14,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, String)> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 pending.push(path);
-            } else {
+            } else if !path.ends_with(".rustc_info.json") {
                 let text = std::fs::read_to_string(&path).unwrap();
                 out.push((path, text));
             }
@@ -326,7 +327,11 @@ fn a_directory_trug_did_not_build_is_kept_until_cleaned() {
 
     std::fs::remove_dir_all(project.app.join("public/.trug")).unwrap();
     project.write("public/mine.txt", "mine");
-    project.refuses(&["build", "-d", "public"], "app/public: is not empty");
+    let public = Path::new("app").join("public");
+    project.refuses(
+        &["build", "-d", "public"],
+        &format!("{}: is not empty", public.display()),
+    );
     project.refuses(&["build", "-d", "public"], "`trug clean`");
     project.succeeds(&["clean", "-d", "public"]);
     assert!(!project.app.join("public").exists());

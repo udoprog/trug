@@ -281,8 +281,9 @@ fn icons_reach_dist_and_style_rs() {
     let mut locked = request(&app);
     locked.query.locked = true;
     let error = Pipeline::new(locked).build().unwrap_err().to_string();
+    let file = Path::new("src").join("style.rs").display().to_string();
     assert!(
-        error.contains("src/style.rs") && error.contains("--locked"),
+        error.contains(&file) && error.contains("--locked"),
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(&style_rs).unwrap(), after);

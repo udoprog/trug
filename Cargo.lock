@@ -3314,6 +3314,7 @@ dependencies = [
  "notify",
  "reinstallme",
  "reqwest",
+ "same-file",
  "sasso",
  "semver",
  "serde",
