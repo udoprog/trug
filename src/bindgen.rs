@@ -43,8 +43,21 @@ impl Cache {
         let dir = dir(target).join(app);
         let path = dir.join(LOCK);
         let mut lock = None;
-        for _ in 0..ATTEMPTS {
-            std::fs::create_dir_all(&dir)?;
+        for n in 1..=ATTEMPTS {
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => {}
+                // One of them was removed since it was made, or found there.
+                Err(error)
+                    if n < ATTEMPTS
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             // Some file systems, NFS among them, share a lock only on a file open for reading.
             let file = match File::options()
                 .read(true)
