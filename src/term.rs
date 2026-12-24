@@ -12,7 +12,7 @@ use fanfare::{App, Stream};
 use trug::build::{OutputKind, Report, StepId};
 use trug::{Event, Reporter};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::json::{Json, Message, Proxy};
 

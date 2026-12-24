@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use terrarium::{DirBuilder, File, Filesystem, OpenOptions};
+use terrarium_core::{DirBuilder, File, Filesystem, OpenOptions};
 
 /// How often to look again at a lock file which others keep replacing.
 const ATTEMPTS: usize = 16;
@@ -40,7 +40,7 @@ pub(crate) fn open_lock(fs: &Filesystem, path: &Path) -> io::Result<File> {
 
 /// Whether `file` is still what is at `path`, not removed or replaced.
 ///
-/// A [`terrarium::Lock`] is taken by path, and is on whatever was there then. While `file` is
+/// A [`terrarium_core::Lock`] is taken by path, and is on whatever was there then. While `file` is
 /// open nothing else gets its identity, so when it was opened before the lock was taken, and is
 /// still there after, the lock is on it.
 pub(crate) fn is_at(fs: &Filesystem, file: &File, path: &Path) -> io::Result<bool> {

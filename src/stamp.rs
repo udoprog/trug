@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use terrarium::{FileId, Filesystem};
+use terrarium_core::{FileId, Filesystem};
 
 use crate::inputs::Inputs;
 
@@ -483,7 +483,10 @@ mod tests {
         for name in ["a", "b", "gone", "tree/c", "tree/sub/d"] {
             fs.write(dir.join(name), name).unwrap();
             let file = fs
-                .open_with(dir.join(name), terrarium::OpenOptions::new().write(true))
+                .open_with(
+                    dir.join(name),
+                    terrarium_core::OpenOptions::new().write(true),
+                )
                 .unwrap();
             file.set_modified(old).unwrap();
         }
@@ -622,7 +625,7 @@ mod tests {
         let mtime = fs.metadata(&file).unwrap().modified().unwrap();
         fs.write(&file, "b").unwrap();
         let edited = fs
-            .open_with(&file, terrarium::OpenOptions::new().write(true))
+            .open_with(&file, terrarium_core::OpenOptions::new().write(true))
             .unwrap();
         edited.set_modified(mtime).unwrap();
         drop(edited);

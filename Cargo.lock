@@ -3338,6 +3338,7 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "terrarium",
+ "terrarium-core",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml",

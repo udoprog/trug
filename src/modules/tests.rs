@@ -213,6 +213,7 @@ fn reads_module_metadata() {
 
 #[test]
 fn prebuilt_or_source_precedence() {
+    let fs = &terrarium::Real.into();
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny/prebuilt.wasm");
     let prebuilt: Result<Obtain, String> = Ok(Obtain::Prebuilt(wasm.clone()));
     let build: Result<Obtain, String> = Ok(Obtain::Build);
@@ -226,13 +227,23 @@ fn prebuilt_or_source_precedence() {
         (ModuleBuild::Prebuilt, SourceKind::Path, w, &prebuilt),
     ];
     for (mode, source, wasm, want) in cases {
-        let got = obtain(mode, &resolved(source, wasm)).map_err(|e| e.to_string());
+        let got = obtain(fs, mode, &resolved(source, wasm)).map_err(|e| e.to_string());
         assert_eq!(&got, want, "{mode:?} {source:?} {wasm:?}");
     }
-    let error = obtain(ModuleBuild::Prebuilt, &resolved(SourceKind::Registry, None)).unwrap_err();
+    let error = obtain(
+        fs,
+        ModuleBuild::Prebuilt,
+        &resolved(SourceKind::Registry, None),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("no `wasm`"));
     let missing = Some(Path::new("/no/such.wasm"));
-    let error = obtain(ModuleBuild::Auto, &resolved(SourceKind::Registry, missing)).unwrap_err();
+    let error = obtain(
+        fs,
+        ModuleBuild::Auto,
+        &resolved(SourceKind::Registry, missing),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("does not exist"));
     assert_eq!(Obtain::Build.label(), "built");
     assert_eq!(Obtain::Prebuilt(wasm).label(), "prebuilt");

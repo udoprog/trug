@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::stop::Stop;
 use cargo_metadata::{CargoOpt, DependencyKind, Metadata, MetadataCommand, Package, PackageId};
+use terrarium_core::Filesystem;
 
 use crate::class_module::ClassModule;
 use crate::resolve::Target;
@@ -379,8 +380,8 @@ impl Query {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    pub fn packages(&self) -> Result<Packages, Error> {
-        style_packages(&self.metadata()?)
+    pub fn packages(&self, fs: &Filesystem) -> Result<Packages, Error> {
+        style_packages(fs, &self.metadata()?)
     }
 }
 
@@ -420,7 +421,7 @@ fn tree_packages<'m>(text: &str, packages: &'m [Package]) -> Vec<&'m Package> {
 /// The opted-in packages the app (the resolve's root, or every workspace member of a
 /// virtual manifest) reaches through normal dependencies, itself included, with the graph
 /// between them that `pkg:` resolves names by.
-pub fn style_packages(metadata: &Metadata) -> Result<Packages, Error> {
+pub fn style_packages(fs: &Filesystem, metadata: &Metadata) -> Result<Packages, Error> {
     let Some(resolve) = &metadata.resolve else {
         return Ok(Packages::default());
     };
@@ -456,7 +457,7 @@ pub fn style_packages(metadata: &Metadata) -> Result<Packages, Error> {
     while let Some((id, depth)) = queue.pop_front() {
         let Some(node) = nodes.get(id) else { continue };
         if let Some(package) = packages.get(id)
-            && let Some(style) = style_package(package, &node.features)?
+            && let Some(style) = style_package(fs, package, &node.features)?
         {
             found.push((style, depth, normal(node)));
         }
@@ -562,6 +563,7 @@ pub fn dependencies(
 }
 
 fn style_package<F: AsRef<str>>(
+    fs: &Filesystem,
     package: &Package,
     features: &[F],
 ) -> Result<Option<StylePackage>, Error> {
@@ -596,15 +598,15 @@ fn style_package<F: AsRef<str>>(
     let dir = crate::inputs::normalize(&root.join(field("dir", DEFAULT_DIR)?));
     let entry = crate::inputs::normalize(&dir.join(field("entry", DEFAULT_ENTRY)?));
     for path in [&dir, &entry] {
-        if !Path::new(path).exists() {
+        if !fs.exists(path) {
             return Err(Error::Missing {
                 package: name,
                 path: path.clone(),
             });
         }
     }
-    let gate = gate(package, &name, &dir, table.get("gate"))?;
-    let classes = class_module(package, &name, &root, table)?;
+    let gate = gate(fs, package, &name, &dir, table.get("gate"))?;
+    let classes = class_module(fs, package, &name, &root, table)?;
     Ok(Some(StylePackage {
         id: package.id.repr.clone(),
         name: normalize(&name),
@@ -623,6 +625,7 @@ fn style_package<F: AsRef<str>>(
 
 /// `classes` and `unstyled`, the file read. `unstyled` needs `classes`.
 fn class_module(
+    fs: &Filesystem,
     package: &Package,
     name: &str,
     root: &Path,
@@ -652,7 +655,8 @@ fn class_module(
         Some(_) => return Err(error("`classes` must be a path".to_owned())),
     };
     let path = root.join(file);
-    let text = std::fs::read_to_string(&path)
+    let text = fs
+        .read_to_string(&path)
         .map_err(|e| error(format!("classes: {}: {e}", path.display())))?;
     let lib = package
         .targets
@@ -679,6 +683,7 @@ fn class_module(
 }
 
 fn gate(
+    fs: &Filesystem,
     package: &Package,
     name: &str,
     dir: &Path,
@@ -710,8 +715,7 @@ fn gate(
         }
         let mut miscased = Vec::new();
         let found = Target::new(dir, file)
-            // Beside a manifest cargo read.
-            .find(&terrarium::Real.into(), false, &mut miscased)
+            .find(fs, false, &mut miscased)
             .map_err(|e| error(format!("gate.{file}: {e}")))?
             .ok_or_else(|| {
                 error(match miscased.first() {
@@ -755,7 +759,7 @@ mod tests {
         let dir = dir.trim_matches('"');
         let json = std::fs::read_to_string(two().join("metadata.json")).unwrap();
         let metadata = serde_json::from_str(&json.replace("{two}", dir)).unwrap();
-        style_packages(&metadata).unwrap()
+        style_packages(&terrarium::Real.into(), &metadata).unwrap()
     }
 
     fn by<'a>(packages: &'a Packages, name: &str, version: &str) -> &'a StylePackage {

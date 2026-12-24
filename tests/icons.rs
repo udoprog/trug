@@ -5,6 +5,12 @@
 //! Each builds a Rust app, so like `tests/build.rs` they are ignored by default: they need
 //! wasm-bindgen 0.2.130 in `target/trug-tests/cache`, which the first run downloads.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -74,7 +80,7 @@ fn app(name: &str, entry: &str) -> PathBuf {
 fn request(app: &Path) -> BuildRequest {
     BuildRequest {
         fs: terrarium::Real.into(),
-        config: Config::load(&app.join("Trug.toml")).unwrap(),
+        config: Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap(),
         root: app.to_owned(),
         query: Query {
             offline: true,

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use cargo_metadata::{Metadata, Package, Target, TargetKind};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::build::BuildRequest;
 use crate::class_module::ClassModule;

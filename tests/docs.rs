@@ -1,6 +1,11 @@
 //! The examples in the crate docs, the READMEs and the manual name the versions of trug's
 //! library crates and the module ABI that are current, so that what they show builds.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::arithmetic_side_effects)]
 

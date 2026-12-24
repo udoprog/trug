@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use terrarium::{Filesystem, Lock, OpenOptions};
+use terrarium_core::{Filesystem, Lock, OpenOptions};
 
 use crate::dist::is_passing;
 use crate::files::{is_at, open_lock};

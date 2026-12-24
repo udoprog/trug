@@ -1,6 +1,6 @@
 //! Cargo's dep-info (`.d`) files: the sources and `rerun-if-changed` paths behind an artifact.
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use std::path::{Path, PathBuf};
 

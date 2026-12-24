@@ -11,7 +11,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1396,7 +1396,7 @@ fn give(caller: &mut Caller<'_, State>, data: &[u8]) -> wasmtime::Result<i64> {
     Ok((i64::from(ptr) << 32) | i64::from(len))
 }
 
-fn kind(meta: &terrarium::Metadata) -> Kind {
+fn kind(meta: &terrarium_core::Metadata) -> Kind {
     if meta.is_file() {
         Kind::File
     } else if meta.is_dir() {

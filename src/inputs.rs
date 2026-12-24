@@ -1,6 +1,6 @@
 //! What build steps read: the paths `trug serve` watches.
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};

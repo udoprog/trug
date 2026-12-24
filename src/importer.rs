@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sasso::{CanonicalUrl, CanonicalizeContext, Importer, ImporterError, ImporterResult, Syntax};
 
-use terrarium::{Filesystem, Real};
+use terrarium_core::Filesystem;
 
 use crate::inputs::Inputs;
 use crate::packages::{Packages, StylePackage, Unresolved};
@@ -55,7 +55,8 @@ pub struct PackageImporter {
 }
 
 impl PackageImporter {
-    pub fn new(packages: Packages, load_paths: Vec<PathBuf>) -> Self {
+    /// Loads stylesheets from `fs`.
+    pub fn new(fs: &Filesystem, packages: Packages, load_paths: Vec<PathBuf>) -> Self {
         let gated_off = packages
             .iter()
             .flat_map(|package| {
@@ -67,7 +68,7 @@ impl PackageImporter {
             })
             .collect();
         Self {
-            fs: Real.into(),
+            fs: fs.clone(),
             packages,
             gated_off,
             load_paths,
@@ -77,12 +78,6 @@ impl PackageImporter {
             library_classes: RefCell::new(BTreeSet::new()),
             app_classes: RefCell::new(BTreeSet::new()),
         }
-    }
-
-    /// Loads stylesheets from `fs` instead of the machine's own filesystem.
-    pub fn with_filesystem(mut self, fs: &Filesystem) -> Self {
-        self.fs = fs.clone();
-        self
     }
 
     /// Counts the stylesheets of the package with id `app` as the app's own in
@@ -140,10 +135,10 @@ impl PackageImporter {
     }
 
     /// An importer for a page without a Cargo project: plain files only.
-    pub fn without_cargo(load_paths: Vec<PathBuf>) -> Self {
+    pub fn without_cargo(fs: &Filesystem, load_paths: Vec<PathBuf>) -> Self {
         Self {
             cargo: false,
-            ..Self::new(Packages::default(), load_paths)
+            ..Self::new(fs, Packages::default(), load_paths)
         }
     }
 
@@ -410,7 +405,7 @@ mod tests {
             deps: Default::default(),
             classes: None,
         }]);
-        let importer = PackageImporter::new(packages, Vec::new()).with_filesystem(fs);
+        let importer = PackageImporter::new(fs, packages, Vec::new());
         let mut inputs = Inputs::new();
         let css = compile(&dir.join("App.scss"), &importer, &mut inputs).unwrap();
         assert!(
@@ -476,7 +471,7 @@ mod tests {
             package("git+https://example.com/kit#1.0.0", "one", false),
             package("registry+https://example.com#kit@1.0.0", "two", true),
         ]);
-        let importer = PackageImporter::new(packages, Vec::new()).with_filesystem(fs);
+        let importer = PackageImporter::new(fs, packages, Vec::new());
         let css = compile(&dir.join("app.scss"), &importer, &mut Inputs::new()).unwrap();
         assert!(css.contains(".two") && !css.contains(".one"), "{css}");
     }
@@ -491,7 +486,7 @@ mod tests {
                 "ambiguous",
                 &[("app.scss", &source), ("_part.scss", ""), ("part.scss", "")],
             );
-            let importer = PackageImporter::without_cargo(Vec::new()).with_filesystem(fs);
+            let importer = PackageImporter::without_cargo(fs, Vec::new());
             let error = compile(&dir.join("app.scss"), &importer, &mut Inputs::new())
                 .unwrap_err()
                 .to_string();

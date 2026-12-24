@@ -15,7 +15,7 @@ use cargo_metadata::diagnostic::{Diagnostic, DiagnosticLevel};
 use cargo_metadata::{Message, Metadata, PackageId};
 use sha2::{Digest, Sha256};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::bindgen::Cache;
 use crate::config::{Config, Hook, Paths, Stage};
@@ -822,7 +822,8 @@ impl Pipeline {
                                 };
                                 packages = Some(match &metadata {
                                     Some((metadata, _)) => Some(
-                                        crate::packages::style_packages(metadata).map_err(css)?,
+                                        crate::packages::style_packages(fs, metadata)
+                                            .map_err(css)?,
                                     ),
                                     None => None,
                                 });
@@ -1969,11 +1970,10 @@ fn compile_style(
 ) -> Result<Compiled, Error> {
     if style.scss {
         let importer = match packages {
-            Some(packages) => crate::PackageImporter::new(packages.clone(), Vec::new()),
-            None => crate::PackageImporter::without_cargo(Vec::new()),
+            Some(packages) => crate::PackageImporter::new(fs, packages.clone(), Vec::new()),
+            None => crate::PackageImporter::without_cargo(fs, Vec::new()),
         }
-        .with_app(app)
-        .with_filesystem(fs);
+        .with_app(app);
         // Pruning moves the rules a source map points at: a pruned stylesheet has none.
         let compiled = crate::compile_with_importer(
             &style.path,
@@ -2245,7 +2245,7 @@ pub(crate) fn scan_styles(request: &BuildRequest) -> Result<Scanned, Error> {
         .map(|package| package.id.repr.clone());
     let packages = match (&metadata, first_scss) {
         (Some(metadata), Some(style)) => Some(
-            crate::packages::style_packages(metadata)
+            crate::packages::style_packages(fs, metadata)
                 .map_err(|e| Error::Css(format!("{}: {e}", style.path.display())))?,
         ),
         _ => None,

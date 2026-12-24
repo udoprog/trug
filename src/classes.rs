@@ -7,7 +7,7 @@
 //!
 //! A class is its name, as Rust and HTML write it: `sm:p-4` for the selector `.sm\:p-4`.
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

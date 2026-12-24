@@ -149,14 +149,13 @@ pub(crate) fn check(request: &BuildRequest) -> Result<Option<Report>, Error> {
             package.name
         ))
     };
-    let packages = crate::packages::style_packages(&metadata)
+    let packages = crate::packages::style_packages(fs, &metadata)
         .map_err(|e| Error::Build(crate::build::Error::Packages(e)))?;
     let style = packages.get(&package.id.repr).ok_or_else(no_module)?;
     let module = style.classes.as_ref().ok_or_else(no_module)?;
 
-    let importer = crate::PackageImporter::new(packages.clone(), Vec::new())
-        .with_app(Some(&package.id.repr))
-        .with_filesystem(fs);
+    let importer = crate::PackageImporter::new(fs, packages.clone(), Vec::new())
+        .with_app(Some(&package.id.repr));
     let mut inputs = crate::Inputs::new();
     let compiled = crate::compile_with_importer(
         &style.entry,

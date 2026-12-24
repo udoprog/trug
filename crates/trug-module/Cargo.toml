@@ -16,6 +16,8 @@ categories = ["development-tools", "wasm"]
 musli = { version = "0.2.1", features = ["json"] }
 
 [lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

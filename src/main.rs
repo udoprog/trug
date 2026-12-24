@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "tests may use the disk"
+    )
+)]
+
 mod json;
 mod serving;
 mod steps;
@@ -16,7 +25,12 @@ use fanfare::{App, Cell, Diagnostic, List, Scope, Table};
 use serving::{Out, Shown};
 use steps::Steps;
 use term::Term;
-use terrarium::{Filesystem, Real};
+#[allow(
+    clippy::disallowed_types,
+    reason = "`main` makes the filesystem everything else is given"
+)]
+use terrarium::Real;
+use terrarium_core::Filesystem;
 use trug::{CssRequest, OutputStyle, Query};
 
 #[derive(Parser)]
@@ -245,6 +259,7 @@ impl From<CargoArgs> for Query {
 }
 
 fn main() -> ExitCode {
+    let fs = &Filesystem::from(Real);
     let cli = Cli::parse();
     let options = term::Options::stderr(&cli.flags);
     let (format, name) = match &cli.command {
@@ -255,17 +270,17 @@ fn main() -> ExitCode {
     };
     if format == json::MessageFormat::Human {
         let app = App::builder("trug").flags(cli.flags).start();
-        return app.run(|scope| run(cli.command, scope, options));
+        return app.run(|scope| run(fs, cli.command, scope, options));
     }
     let term = match json::stdout() {
-        Ok(out) => Term::new(json::Json::new(out), options),
+        Ok(out) => Term::new(json::Json::new(fs, out), options),
         Err(error) => {
             eprintln!("error: stdout for --message-format json: {error}");
             return ExitCode::FAILURE;
         }
     };
     term.hello(name);
-    match run_term(cli.command, &term) {
+    match run_term(fs, cli.command, &term) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             term.failed(&error_chain(error.as_ref()));
@@ -292,9 +307,12 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 /// Runs a command under fanfare: everything but `--message-format json`.
-fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCode> {
-    let fs = &Filesystem::from(Real);
-
+fn run(
+    fs: &Filesystem,
+    command: Command,
+    scope: &Scope,
+    options: term::Options,
+) -> Result<ExitCode> {
     let request =
         |config, root, query, release, jobs, public_url, reporter| trug::build::BuildRequest {
             fs: fs.clone(),
@@ -324,6 +342,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             let name = format!("compiling {}", entry.display());
             let css = scope.step(name).run(|scope| {
                 trug::build_css(&CssRequest {
+                    fs: fs.clone(),
                     query: cargo.into(),
                     entry,
                     load_paths,
@@ -360,7 +379,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 built(scope, &report, release, None);
                 Ok::<_, trug::build::Error>(report)
             })?;
-            print_report(scope, &report);
+            print_report(fs, scope, &report);
             // The last line on stdout, for scripts: `dist=$(trug build | tail -n 1)`.
             scope.print(List::new([report.dist.display().to_string()]));
         }
@@ -373,11 +392,11 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             let (config, root) = load_config(fs, config, None, warn(scope))?;
             return scope
                 .step("check")
-                .run(|scope| check(scope, config, root, cargo, inventory, options));
+                .run(|scope| check(fs, scope, config, root, cargo, inventory, options));
         }
         command @ Command::Serve { .. } => {
             let shown = Shown::new(scope);
-            let result = serve(command, &Out::Watch(shown.clone()), options);
+            let result = serve(fs, command, &Out::Watch(shown.clone()), options);
             shown.end(result)?;
         }
         Command::Clean {
@@ -484,7 +503,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
             let (config, root) = load_config(fs, config, None, warn(scope))?;
             let rows = scope
                 .step("checking modules")
-                .run(|_| trug::modules::outdated::outdated(&root, &config.modules))?;
+                .run(|_| trug::modules::outdated::outdated(fs, &root, &config.modules))?;
             outdated(scope, &rows);
         }
         Command::Packages { cargo } => {
@@ -493,7 +512,7 @@ fn run(command: Command, scope: &Scope, options: term::Options) -> Result<ExitCo
                 .column("version")
                 .column("features")
                 .column("directory");
-            for package in Query::from(cargo).packages()?.iter() {
+            for package in Query::from(cargo).packages(fs)?.iter() {
                 let features = package.features.iter().cloned().collect::<Vec<_>>();
                 table.row([
                     Cell::from(package.name.as_str()),
@@ -517,6 +536,7 @@ fn warn(scope: &Scope) -> impl Fn(&str) + '_ {
 
 /// `trug check`: its findings are diagnostics, and fail the command without being an error.
 fn check(
+    fs: &Filesystem,
     scope: &Scope,
     config: trug::config::Config,
     root: PathBuf,
@@ -524,7 +544,6 @@ fn check(
     inventory: Option<PathBuf>,
     options: term::Options,
 ) -> Result<ExitCode> {
-    let fs = &Filesystem::from(Real);
     let report = trug::check::check(&trug::build::BuildRequest {
         fs: fs.clone(),
         config,
@@ -626,7 +645,7 @@ fn built(scope: &Scope, report: &trug::build::Report, release: bool, reloaded: O
 }
 
 /// The files a build wrote, with their gzipped sizes, then its stylesheets and modules.
-fn print_report(scope: &Scope, report: &trug::build::Report) {
+fn print_report(fs: &Filesystem, scope: &Scope, report: &trug::build::Report) {
     use trug::build::{OutputKind, WasmOpt};
 
     let mut files = Table::new()
@@ -635,7 +654,7 @@ fn print_report(scope: &Scope, report: &trug::build::Report) {
         .number("size")
         .number("gzip")
         .column("note");
-    let gzips = term::gzip_sizes(&Real.into(), report);
+    let gzips = term::gzip_sizes(fs, report);
     for (file, gzip) in report.files.iter().zip(gzips) {
         let mut name = file.path.display().to_string();
         let note = match file.kind {
@@ -764,8 +783,7 @@ fn outdated(scope: &Scope, rows: &[trug::modules::outdated::Outdated]) {
 }
 
 /// Runs `build`, `check` and `serve` with `--message-format json`.
-fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
-    let fs = &Filesystem::from(Real);
+fn run_term(fs: &Filesystem, command: Command, term: &Arc<Term>) -> Result<()> {
     let quiet = term.options().quiet;
     match command {
         Command::Build {
@@ -852,7 +870,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
             );
         }
         command @ Command::Serve { .. } => {
-            serve(command, &Out::Json(term.clone()), term.options())?
+            serve(fs, command, &Out::Json(term.clone()), term.options())?
         }
         _ => return Err("only `build`, `check` and `serve` have JSON output".into()),
     }
@@ -860,8 +878,7 @@ fn run_term(command: Command, term: &Arc<Term>) -> Result<()> {
 }
 
 /// `trug serve`, until Ctrl-C or, on Unix, SIGTERM.
-fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
-    let fs = &Filesystem::from(Real);
+fn serve(fs: &Filesystem, command: Command, out: &Out, options: term::Options) -> Result<()> {
     let Command::Serve {
         config,
         dist,
@@ -916,7 +933,7 @@ fn serve(command: Command, out: &Out, options: term::Options) -> Result<()> {
         addresses
     };
     let port = port.or(serve.port).unwrap_or(8080);
-    let mut site = trug::serve::Site::new(dist.clone(), &serve.headers)?
+    let mut site = trug::serve::Site::new(fs, dist.clone(), &serve.headers)?
         .with_allowed_hosts(&serve.allowed_hosts)?
         .with_proxies(&proxies)?
         .with_reporter(out.reporter());
@@ -1187,6 +1204,7 @@ impl WatchSettings {
     /// declared outputs.
     fn ignore(
         &self,
+        fs: &Filesystem,
         watch: &trug::config::Watch,
         hooks: &[trug::config::Hook],
     ) -> Result<trug::watch::Ignore, trug::watch::Error> {
@@ -1196,7 +1214,7 @@ impl WatchSettings {
         ignored.extend(trug::hooks::all_outputs(hooks, &self.root));
         Ok(
             trug::watch::Ignore::new(&self.root, &patterns, ignored, Some(&self.dist))?
-                .with_gitignore(watch.gitignore.unwrap_or(true)),
+                .with_gitignore(fs, watch.gitignore.unwrap_or(true)),
         )
     }
 }
@@ -1288,7 +1306,7 @@ impl Watching {
         let handle = trug::watch::WatchHandle::default();
         let prepared = trug::watch::Prepared::new(trug::watch::WatchRequest {
             paths: roots.clone(),
-            ignore: settings.ignore(&config.watch, &config.hooks)?,
+            ignore: settings.ignore(fs, &config.watch, &config.hooks)?,
             debounce: config.watch.debounce_ms.map_or(
                 trug::watch::DEFAULT_DEBOUNCE,
                 std::time::Duration::from_millis,
@@ -1337,13 +1355,13 @@ fn start_watch(
         && !settings.ignored.contains(&target)
     {
         settings.ignored.push(target);
-        handle.set_ignore(settings.ignore(&applied, &applied_hooks)?);
+        handle.set_ignore(settings.ignore(&request.fs, &applied, &applied_hooks)?);
     }
     let file = pipeline.config_read_path().map_or_else(
         || trug::config::FILE_NAME.to_owned(),
         |path| shown_path(&settings.root, path),
     );
-    let ignore = settings.ignore(&applied, &applied_hooks)?;
+    let ignore = settings.ignore(&request.fs, &applied, &applied_hooks)?;
     for warning in trug::watch::lint(&applied, &settings.root, &ignore) {
         out.warning(&format!("{file}: {warning}"));
     }
@@ -1371,7 +1389,7 @@ fn start_watch(
         |path: &PathBuf| path.ends_with("Cargo.lock") || path.ends_with(trug::modules::LOCK_FILE);
     let mut stale = pipeline.stale();
     stale.retain(|path| !is_lock(path));
-    prepared.built(stale);
+    prepared.built(&request.fs, stale);
     let watcher = prepared.run(
         {
             let handle = handle.clone();
@@ -1420,7 +1438,7 @@ fn start_watch(
                         || read.watch.gitignore != applied.gitignore
                         || outputs(&read.hooks) != outputs(&applied_hooks)
                     {
-                        match settings.ignore(&read.watch, &read.hooks) {
+                        match settings.ignore(&pipeline.request().fs, &read.watch, &read.hooks) {
                             Ok(ignore) => {
                                 handle.set(&settings.roots(&read.watch), ignore);
                                 applied = read.watch.clone();

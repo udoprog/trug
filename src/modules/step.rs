@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use super::{Error, Obtain, Workspace, obtain};
 use crate::config::{Module, ModuleLimits};
@@ -106,7 +106,7 @@ pub fn run(
                 module.package
             )));
         };
-        let how = obtain(module.build, package)?;
+        let how = obtain(fs, module.build, package)?;
         let wasm_path = match &how {
             Obtain::Prebuilt(path) => path.clone(),
             Obtain::Build => {

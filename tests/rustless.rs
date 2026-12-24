@@ -1,5 +1,11 @@
 //! A static page without a Rust app, built with the tiny path module; needs no network.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 mod common;
 
 use std::path::PathBuf;

@@ -597,7 +597,7 @@ fn reads_a_registry_dependency_shipping_styles() {
     dep.source = Some(cargo_metadata::Source {
         repr: "registry+https://github.com/rust-lang/crates.io-index".into(),
     });
-    let packages = crate::packages::style_packages(&metadata).unwrap();
+    let packages = crate::packages::style_packages(&terrarium::Real.into(), &metadata).unwrap();
     let dirs = style_package_dirs(&metadata, &packages);
     assert!(
         dirs.iter().any(|dir| dir.ends_with("dep-a/src")),

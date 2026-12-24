@@ -77,6 +77,10 @@ fn bindgen_url(version: &str, target: &str) -> String {
 
 /// `wasm-opt` on `PATH`, else the cached binaryen one, else downloaded; `None` after a warning
 /// when none can be had.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "installs programs to run, shared between processes"
+)]
 pub fn wasm_opt(reporter: &Reporter, stop: &Stop) -> Option<PathBuf> {
     let on_path = PathBuf::from("wasm-opt");
     let found = if runs(&on_path) {
@@ -167,6 +171,10 @@ fn cached_or_install(
 
 /// Locks the installation at `root` until the file is dropped. The file stays: another process
 /// may be waiting on it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "installs programs to run, shared between processes"
+)]
 fn lock(root: &Path, reporter: &Reporter) -> Result<File, String> {
     let name = root.file_name().unwrap_or_default().to_string_lossy();
     let path = root.with_file_name(format!(".{name}.lock"));
@@ -313,6 +321,10 @@ enum Checksum {
 
 /// Downloads the tar.gz at `url`, checks it against `checksum`, and extracts the files `pick`
 /// maps to a path into `root`, which replaces any previous `root` in one rename.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "installs programs to run, shared between processes"
+)]
 fn install(
     client: &reqwest::blocking::Client,
     root: &Path,
@@ -412,6 +424,10 @@ impl<'a> Progress<'a> {
 }
 
 /// Streams `url` into `to`; returns its sha256.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "installs programs to run, shared between processes"
+)]
 pub(crate) fn download(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -468,6 +484,10 @@ fn checksum_matches(text: &str, digest: &str) -> bool {
 
 /// Extracts each regular file `pick` maps (by its path below the archive's first `skip`
 /// directories) to a path under `out`; returns how many it extracted.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "installs programs to run, shared between processes"
+)]
 pub(crate) fn extract(
     archive: &Path,
     skip: usize,

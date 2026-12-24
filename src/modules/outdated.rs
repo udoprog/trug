@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use terrarium_core::Filesystem;
 
 use super::{Error, LOCK_FILE, PACKAGE};
 use crate::config::Module;
@@ -51,9 +52,9 @@ fn newer(a: Option<&str>, b: Option<&str>) -> bool {
 
 /// Every module `Trug.toml` takes from crates.io, in order, with its locked, compatible and
 /// latest versions. Path modules are left out. Asks the crates.io index once per module.
-pub fn outdated(root: &Path, modules: &[Module]) -> Result<Vec<Outdated>, Error> {
+pub fn outdated(fs: &Filesystem, root: &Path, modules: &[Module]) -> Result<Vec<Outdated>, Error> {
     let lock_path = root.join(LOCK_FILE);
-    let lock = match std::fs::read_to_string(&lock_path) {
+    let lock = match fs.read_to_string(&lock_path) {
         Ok(text) => Some(
             toml::from_str::<Lock>(&text)
                 .map_err(|e| Error::Registry(format!("{}: {e}", lock_path.display())))?,

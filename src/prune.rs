@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::class_module::ClassModule;
 use crate::classes::{matches, selector_list};

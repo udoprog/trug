@@ -18,6 +18,7 @@ use axum::http::header::{
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use terrarium_core::Filesystem;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
@@ -145,6 +146,7 @@ pub struct Site {
 /// same dist, state and reload channel.
 #[derive(Clone)]
 struct Inner {
+    fs: Filesystem,
     dist: Arc<RwLock<PathBuf>>,
     headers: HeaderMap,
     /// In lower case.
@@ -159,7 +161,12 @@ struct Inner {
 }
 
 impl Site {
-    pub fn new(dist: PathBuf, headers: &BTreeMap<String, String>) -> Result<Self, Error> {
+    /// Serves what `fs` has in `dist`, each response with `headers`.
+    pub fn new(
+        fs: &Filesystem,
+        dist: PathBuf,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             let invalid = || Error::Header(name.clone());
@@ -170,6 +177,7 @@ impl Site {
         }
         Ok(Self {
             inner: Arc::new(Inner {
+                fs: fs.clone(),
                 dist: Arc::new(RwLock::new(dist)),
                 headers: map,
                 allowed_hosts: Vec::new(),
@@ -445,8 +453,20 @@ fn is_windows_file_name(part: &str) -> bool {
         )
 }
 
-async fn read_file(path: &Path) -> Option<Vec<u8>> {
-    tokio::fs::read(path).await.ok()
+/// The file served for `rel`, with its contents: the page of a directory, and `dist`'s for a path
+/// without an extension which has no file.
+fn find_file(fs: &Filesystem, dist: &Path, rel: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    let read = |path: PathBuf| fs.read(&path).ok().map(|data| (path, data));
+    let mut path = dist.join(rel);
+    if fs.is_dir(&path) {
+        path.push("index.html");
+    }
+    read(path).or_else(|| {
+        rel.extension()
+            .is_none()
+            .then(|| read(dist.join("index.html")))
+            .flatten()
+    })
 }
 
 fn reload_events(site: &Site, tx: &broadcast::Sender<Bytes>) -> Body {
@@ -628,15 +648,11 @@ async fn handle(State(site): State<Site>, request: Request) -> Response {
     // Before any file is read: a page read just before a build replaced it must not have the
     // new build's id.
     let build = site.state().build();
-    let mut path = dist.join(&rel);
-    if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
-        path.push("index.html");
-    }
-    let mut found = read_file(&path).await.map(|data| (path.clone(), data));
-    if found.is_none() && rel.extension().is_none() {
-        let index = dist.join("index.html");
-        found = read_file(&index).await.map(|data| (index, data));
-    }
+    let found = tokio::task::spawn_blocking({
+        let (fs, rel) = (site.inner.fs.clone(), rel.clone());
+        move || find_file(&fs, &dist, &rel)
+    });
+    let found = found.await.ok().flatten();
     let Some((path, data)) = found else {
         let failed = site.state().error.is_some();
         if site.inner.reload.is_some() && failed && rel.extension().is_none() {
@@ -905,10 +921,31 @@ mod tests {
     }
 
     #[test]
+    fn a_path_finds_its_file_its_page_or_the_app() {
+        let fs = &crate::testing::memory();
+        let dist = crate::testing::temp(fs, "find-file");
+        fs.create_dir_all(dist.join("docs")).unwrap();
+        for file in ["index.html", "app.js", "docs/index.html"] {
+            fs.write(dist.join(file), file).unwrap();
+        }
+        for (path, file) in [
+            ("", Some("index.html")),
+            ("app.js", Some("app.js")),
+            ("docs", Some("docs/index.html")),
+            ("some/route", Some("index.html")),
+            ("gone.js", None),
+        ] {
+            let found = find_file(fs, &dist, Path::new(path));
+            let want = file.map(|file| (dist.join(file), file.as_bytes().to_vec()));
+            assert_eq!(found, want, "{path}");
+        }
+    }
+
+    #[test]
     fn allowed_hosts_are_names_or_everything_below_one() {
         let site = |hosts: &[&str]| {
             let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
-            Site::new(PathBuf::new(), &BTreeMap::new())
+            Site::new(&crate::testing::memory(), PathBuf::new(), &BTreeMap::new())
                 .unwrap()
                 .with_allowed_hosts(&hosts)
         };

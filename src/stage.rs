@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::build::{Assets, Error, Output, OutputKind, copy_dir};
 use crate::dist::Place;

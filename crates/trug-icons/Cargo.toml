@@ -27,6 +27,8 @@ sha2 = "0.11.3"
 trug-module = { version = "0.4.1", path = "../trug-module" }
 
 [lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

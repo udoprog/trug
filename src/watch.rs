@@ -16,7 +16,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use terrarium::{Filesystem, Real};
+use terrarium_core::Filesystem;
 
 use crate::config;
 use crate::inputs::{Inputs, normalize};
@@ -112,9 +112,9 @@ impl Ignore {
     }
 
     /// Also ignores what git's ignore files ignore (see [`GitIgnore`]), unless a build step
-    /// reads it.
-    pub fn with_gitignore(mut self, on: bool) -> Self {
-        self.git = on.then(|| GitIgnore::new(Real.into()));
+    /// reads it. They are read from `fs`.
+    pub fn with_gitignore(mut self, fs: &Filesystem, on: bool) -> Self {
+        self.git = on.then(|| GitIgnore::new(fs.clone()));
         self
     }
 
@@ -363,6 +363,10 @@ enum Seen {
     Unread,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "follows what the system tells of real files"
+)]
 impl Seen {
     /// What is at `path` now, `None` when nothing is.
     fn at(path: &Path) -> Option<Self> {
@@ -378,6 +382,10 @@ impl Seen {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "follows what the system tells of real files"
+)]
 impl Contents {
     fn scan(&mut self, dir: &Path, ignore: &Ignore) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -518,6 +526,8 @@ struct Changes {
 /// What is known of a build whose changes were kept while it ran.
 #[derive(Clone, Debug)]
 struct Built {
+    /// Where the changed files are.
+    fs: Filesystem,
     ended: SystemTime,
     /// What it read that changed since.
     stale: BTreeSet<PathBuf>,
@@ -528,7 +538,7 @@ impl Built {
     /// it is from before the build ended, and made no difference to a step.
     fn made(&self, path: &Path) -> bool {
         !path.ancestors().any(|path| self.stale.contains(path))
-            && !crate::stamp::is_newer(&Real.into(), path, self.ended)
+            && !crate::stamp::is_newer(&self.fs, path, self.ended)
     }
 }
 
@@ -683,6 +693,10 @@ struct Watched {
     warned: HashSet<PathBuf>,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "follows what the system tells of real files"
+)]
 impl Watched {
     /// Whether `path` is below a directory all of which is watched.
     fn covers(&self, path: &Path) -> bool {
@@ -912,6 +926,10 @@ impl WatchHandle {
     /// differs from what was last seen of them, none when that is unknown, and `None` when
     /// nothing did. A file is written in steps, emptied first, so this is asked once writes have
     /// stopped rather than at each event: the steps in between are not changes.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "follows what the system tells of real files"
+    )]
     fn settle(&self, changes: &Changes) -> Option<Vec<PathBuf>> {
         let mut wanted = Vec::new();
         let paths: Vec<&PathBuf>;
@@ -1019,6 +1037,10 @@ impl WatchHandle {
 
 /// Adds `top` and each directory below it whose changes count to `plan`, those behind symbolic
 /// links included, as a recursive watch has them.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "follows what the system tells of real files"
+)]
 fn directories(
     top: &Path,
     hidden: &impl Fn(&Path) -> bool,
@@ -1126,12 +1148,13 @@ impl Prepared {
 
     /// A build has ended which ran since [`Prepared::new`], and `stale` is what it read that
     /// changed meanwhile. The rest of what changed is taken for its own doing.
-    pub fn built(&self, stale: Vec<PathBuf>) {
+    pub fn built(&self, fs: &Filesystem, stale: Vec<PathBuf>) {
         let stale: BTreeSet<_> = stale.into_iter().collect();
         let _ = self.tx.send(Changes {
             paths: stale.clone(),
             read: true,
             built: Some(Built {
+                fs: fs.clone(),
                 ended: crate::stamp::racy_since(),
                 stale,
             }),
@@ -1177,6 +1200,10 @@ impl Prepared {
 }
 
 /// What `event` tells of that isn't ignored.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "follows what the system tells of real files"
+)]
 fn changes(event: notify::Event, ignore: &Ignore, read: &Read) -> Option<Changes> {
     if event.need_rescan() {
         return Some(Changes {
@@ -1294,7 +1321,7 @@ mod tests {
         }
         write(&dep.join(".git/info/exclude"), "/.kanban/slots/\n");
         let mut inputs = Inputs::new();
-        inputs.add_package(&Real.into(), &dep, &[]);
+        inputs.add_package(&terrarium::Real.into(), &dep, &[]);
         let handle = WatchHandle::default();
         handle.add_inputs(&inputs);
         let watched = handle.watched.lock().unwrap();
@@ -1390,7 +1417,7 @@ mod tests {
             Some(&root.join("dist")),
         )
         .unwrap()
-        .with_gitignore(true);
+        .with_gitignore(&terrarium::Real.into(), true);
         let watch = config::Watch {
             watch: Some(vec![".".into(), "../shared".into(), "style".into()]),
             ignore: [
@@ -1456,7 +1483,7 @@ mod tests {
                 paths: vec![dir.clone()],
                 ignore: Ignore::new(&dir, &[], vec![dir.join(".git")], None)
                     .unwrap()
-                    .with_gitignore(true),
+                    .with_gitignore(&terrarium::Real.into(), true),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
@@ -1893,6 +1920,7 @@ mod tests {
         inputs.files.insert(dir.join("outside.css"));
         handle.add_inputs(&inputs);
         prepared.built(
+            &terrarium::Real.into(),
             ["app/a.css", "app/same.css", "outside.css"]
                 .map(|p| dir.join(p))
                 .into(),
@@ -2033,7 +2061,7 @@ mod tests {
                 paths: vec![dir.clone()],
                 ignore: Ignore::new(&dir, &[], vec![dir.join("target"), dir.join(".git")], None)
                     .unwrap()
-                    .with_gitignore(true),
+                    .with_gitignore(&terrarium::Real.into(), true),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),

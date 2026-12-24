@@ -1,5 +1,11 @@
 //! `trug check` on a fixture app: each finding, the allow-lists and the CLI.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -41,7 +47,7 @@ fn app(name: &str, toml: Option<&str>) -> PathBuf {
 fn request(app: &Path) -> BuildRequest {
     BuildRequest {
         fs: terrarium::Real.into(),
-        config: Config::load(&app.join("Trug.toml")).unwrap(),
+        config: Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap(),
         root: app.to_owned(),
         query: Query {
             offline: true,
@@ -267,7 +273,7 @@ fn a_library_class_kept_by_dynamic_is_no_stale_pattern() {
     let toml = "[style]\nprune = true\ndynamic = [\"lc-fancy\"]\n";
     std::fs::write(app.join("Trug.toml"), toml).unwrap();
     let mut request = request_at(&app);
-    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    request.config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let report = check(&request).unwrap();
     assert!(report.pruned.is_empty(), "{:?}", report.pruned);
     assert!(report.is_clean(), "{:?}", report.findings());
@@ -327,7 +333,7 @@ fn the_page_writes_library_classes() {
     let (_, app) = with_lib("page-prune", "prune-app");
     write_page(&app, "", "lc-fancy lc-extra");
     let mut request = request_at(&app);
-    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    request.config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let report = check(&request).unwrap();
     assert!(report.pruned.is_empty(), "{:?}", report.pruned);
     let omitted: Vec<_> = report
@@ -351,7 +357,7 @@ fn prune_reads_no_file_of_tests() {
     )
     .unwrap();
     let mut request = request_at(&app);
-    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    request.config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let report = check(&request).unwrap();
     assert_eq!(report.pruned, ["lc-fancy"]);
 }
@@ -568,7 +574,7 @@ fn prune_checks_the_pruned_css() {
     let (_, app) = with_lib("prune", "prune-app");
     let loaded = |app: &Path| BuildRequest {
         fs: terrarium::Real.into(),
-        config: Config::load(&app.join("Trug.toml")).unwrap(),
+        config: Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap(),
         ..request_at(app)
     };
     let report = check(&request_at(&app)).unwrap();
@@ -598,7 +604,7 @@ fn prune_keeps_a_class_the_apps_sass_nests() {
     )
     .unwrap();
     let mut request = request_at(&app);
-    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    request.config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let report = check(&request).unwrap();
     // Nothing the app reaches writes `.lc-built` either, and its Sass no longer spells it out.
     assert_eq!(report.pruned, ["lc-built"]);
@@ -626,7 +632,7 @@ fn prune_reads_the_crates_between_the_app_and_a_library() {
     std::fs::write(&manifest, toml).unwrap();
 
     let mut request = request_at(&app);
-    request.config = Config::load(&app.join("Trug.toml")).unwrap();
+    request.config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let report = check(&request).unwrap();
     assert!(report.pruned.is_empty(), "{:?}", report.pruned);
 }
@@ -648,7 +654,7 @@ fn build_prunes_unreached_library_rules_only() {
     };
     let build = |prune: bool| {
         std::fs::write(app.join("Trug.toml"), toml(prune)).unwrap();
-        let config = Config::load(&app.join("Trug.toml")).unwrap();
+        let config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
         let mut request = request_at(&app);
         request.config = config;
         request.query.manifest_path = Some(app.join("Cargo.toml"));
@@ -688,7 +694,7 @@ fn build_prunes_unreached_library_rules_only() {
         format!("{}budget = {}\n", toml(true), css.len()),
     )
     .unwrap();
-    let config = Config::load(&app.join("Trug.toml")).unwrap();
+    let config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let mut request = request_at(&app);
     request.config = config;
     request.query.manifest_path = Some(app.join("Cargo.toml"));

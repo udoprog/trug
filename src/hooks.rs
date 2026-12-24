@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::config::Hook;
 use crate::inputs::normalize;

@@ -1,5 +1,11 @@
 //! The modules' hidden workspace against path-module fixtures; needs no network.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -45,7 +51,7 @@ fn write_config(root: &Path, modules: &[&str]) {
 }
 
 fn config(root: &Path) -> Config {
-    Config::load(&root.join("Trug.toml")).unwrap()
+    Config::load(&terrarium::Real.into(), &root.join("Trug.toml")).unwrap()
 }
 
 fn offline(locked: bool) -> Query {
@@ -151,7 +157,10 @@ fn builds_a_path_module_from_source() {
         panic!("one module");
     };
     // A path package ignores its prebuilt file unless asked for it.
-    assert_eq!(obtain(ModuleBuild::Auto, tiny).unwrap(), Obtain::Build);
+    assert_eq!(
+        obtain(&terrarium::Real.into(), ModuleBuild::Auto, tiny).unwrap(),
+        Obtain::Build
+    );
     let wasm = workspace.build(tiny, &offline(true), None, true).unwrap();
     assert!(wasm.starts_with(workspace.dir.join("target")), "{wasm:?}");
 

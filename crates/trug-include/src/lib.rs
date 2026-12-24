@@ -117,6 +117,10 @@ pub fn include(path: &str, fallback: &[u8]) -> Result<PathBuf, Error> {
 }
 
 /// [`include()`] with the environment and cargo's stdout given.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs in an app's build script, on files shared with cargo"
+)]
 fn include_with(
     include_dir: Option<&OsStr>,
     out_dir: &Path,
@@ -169,6 +173,7 @@ fn relative(path: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests may use the disk")]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;

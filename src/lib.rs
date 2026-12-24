@@ -159,6 +159,14 @@
 //! - [Build tools and the cache](https://udoprog.github.io/trug/#/manual/reference/tools) and
 //!   [environment variables](https://udoprog.github.io/trug/#/manual/reference/environment).
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "tests may use the disk"
+    )
+)]
 #![doc(html_logo_url = "https://udoprog.github.io/trug/icon.svg")]
 #![doc(html_favicon_url = "https://udoprog.github.io/trug/icon.svg")]
 
@@ -200,7 +208,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 pub use importer::PackageImporter;
 pub use inputs::Inputs;
@@ -240,6 +248,8 @@ impl From<packages::Error> for Error {
 /// app's stylesheet, extra load paths and the output style.
 #[derive(Clone, Debug)]
 pub struct CssRequest {
+    /// Where stylesheets are read.
+    pub fs: Filesystem,
     pub query: Query,
     pub entry: PathBuf,
     pub load_paths: Vec<PathBuf>,
@@ -251,8 +261,9 @@ pub struct CssRequest {
 }
 
 impl CssRequest {
-    pub fn new(entry: impl Into<PathBuf>) -> Self {
+    pub fn new(fs: &Filesystem, entry: impl Into<PathBuf>) -> Self {
         Self {
+            fs: fs.clone(),
             query: Query::default(),
             entry: entry.into(),
             load_paths: Vec::new(),
@@ -266,8 +277,9 @@ impl CssRequest {
 /// Discovers the packages that ship styles and compiles the request's
 /// stylesheet with them available as `pkg:` URLs.
 pub fn build_css(request: &CssRequest) -> Result<String, Error> {
-    let packages = request.query.packages()?;
+    let packages = request.query.packages(&request.fs)?;
     compile(
+        &request.fs,
         &request.entry,
         packages,
         request.load_paths.clone(),
@@ -280,6 +292,7 @@ pub fn build_css(request: &CssRequest) -> Result<String, Error> {
 /// Compiles the stylesheet at `entry` with `packages` available as `pkg:` URLs; warnings and
 /// `@debug` output go to `reporter`.
 pub fn compile(
+    fs: &Filesystem,
     entry: &Path,
     packages: Packages,
     load_paths: Vec<PathBuf>,
@@ -289,6 +302,7 @@ pub fn compile(
 ) -> Result<String, Error> {
     let mut inputs = Inputs::new();
     compile_with_inputs(
+        fs,
         entry,
         Some(packages),
         load_paths,
@@ -302,7 +316,9 @@ pub fn compile(
 /// [`compile`], adding to `inputs` what the compile read, the entry included, and the
 /// directories it resolved URLs in. A failed compile still adds what it read before failing.
 /// `packages` is `None` without a Cargo project, where `pkg:` URLs fail.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_with_inputs(
+    fs: &Filesystem,
     entry: &Path,
     packages: Option<Packages>,
     load_paths: Vec<PathBuf>,
@@ -312,8 +328,8 @@ pub fn compile_with_inputs(
     inputs: &mut Inputs,
 ) -> Result<String, Error> {
     let importer = match packages {
-        Some(packages) => PackageImporter::new(packages, load_paths),
-        None => PackageImporter::without_cargo(load_paths),
+        Some(packages) => PackageImporter::new(fs, packages, load_paths),
+        None => PackageImporter::without_cargo(fs, load_paths),
     };
     compile_with_importer(entry, &importer, style, source_map, reporter, inputs).map(|c| c.css)
 }

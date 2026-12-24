@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use musli::Encode;
+use terrarium_core::Filesystem;
 use trug::Event;
 use trug::build::{OutputKind, Report, StepId, WasmOpt};
 
@@ -183,14 +184,17 @@ pub enum Message<'a> {
 
 /// Writes messages as lines, flushing each.
 pub struct Json {
+    /// Where the outputs a build reports are.
+    fs: Filesystem,
     out: Mutex<Box<dyn Write + Send>>,
     /// The step that failed, until the next one starts or the build ends.
     failed_step: Mutex<Option<&'static str>>,
 }
 
 impl Json {
-    pub fn new(out: Box<dyn Write + Send>) -> Self {
+    pub fn new(fs: &Filesystem, out: Box<dyn Write + Send>) -> Self {
         Self {
+            fs: fs.clone(),
             out: Mutex::new(out),
             failed_step: Mutex::new(None),
         }
@@ -289,7 +293,7 @@ impl Json {
     /// `build_finished` with what `report` holds; gzips the outputs as the summary does.
     pub fn finished(&self, report: &Report, release: bool, took: Duration) {
         self.set_failed_step(None);
-        let gzips = crate::term::gzip_sizes(&terrarium::Real.into(), report);
+        let gzips = crate::term::gzip_sizes(&self.fs, report);
         let outputs = report
             .files
             .iter()
@@ -494,7 +498,7 @@ mod tests {
     #[test]
     fn build_failed_names_only_the_step_that_just_failed() {
         let lines = Lines::default();
-        let json = Json::new(Box::new(lines.clone()));
+        let json = Json::new(&crate::testing::memory(), Box::new(lines.clone()));
         let took = Duration::ZERO;
         let fail = Event::StepFailed {
             step: "cargo",

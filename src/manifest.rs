@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use musli::Encode;
 use sha2::{Digest, Sha256};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::build::{Assets, Error, Output, OutputKind};
 

@@ -1,6 +1,12 @@
 //! Rebuilds with a kept [`Pipeline`]: which steps run again after an edit, and that the dist
 //! they leave is the one a fresh build makes.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -258,7 +264,7 @@ fn rustless_page_reruns_only_what_an_edit_reaches() {
     let tiny = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny");
     let toml = format!("[[module]]\npackage = \"tiny-module\"\npath = {tiny:?}\ndir = \"built\"\n");
     std::fs::write(site.join("Trug.toml"), &toml).unwrap();
-    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let config = Config::load(&terrarium::Real.into(), &site.join("Trug.toml")).unwrap();
     let mut builder = Builder::new(&site, config);
 
     let first = builder.build();
@@ -329,7 +335,7 @@ fn removed_steps_are_forgotten() {
     std::fs::create_dir(root.join("gen")).unwrap();
     std::fs::write(root.join("gen/a.txt"), "").unwrap();
     let path = root.join("Trug.toml");
-    let mut builder = Builder::new(&root, Config::load(&path).unwrap());
+    let mut builder = Builder::new(&root, Config::load(&terrarium::Real.into(), &path).unwrap());
     let file = ConfigFile {
         path: path.clone(),
         dist: None,
@@ -376,7 +382,7 @@ fn declared_hooks_run_only_when_their_inputs_change_or_outputs_are_missing() {
          inputs = [\"gen/*.txt\"]\noutputs = [\"_gen.scss\"]\n"
     );
     std::fs::write(site.join("Trug.toml"), &toml).unwrap();
-    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let config = Config::load(&terrarium::Real.into(), &site.join("Trug.toml")).unwrap();
     let dist = site.join("dist");
     let mut builder = Builder::new(&site, config);
 
@@ -445,7 +451,7 @@ fn a_dist_written_with_dots_is_no_hooks_input() {
         ),
     )
     .unwrap();
-    let config = Config::load(&site.join("Trug.toml")).unwrap();
+    let config = Config::load(&terrarium::Real.into(), &site.join("Trug.toml")).unwrap();
     let mut builder = Builder::new(&site, config);
     assert_eq!(builder.build().ran.first(), Some(&StepId::Hooks));
     std::fs::write(site.join("index.html"), "<head><title>a</title></head>").unwrap();
@@ -520,7 +526,7 @@ fn full_app_with(name: &str, toml: Option<&str>, edit: impl FnOnce(&Path)) -> (P
         std::fs::write(app.join("Trug.toml"), toml).unwrap();
     }
     edit(&app);
-    let config = Config::load(&app.join("Trug.toml")).unwrap();
+    let config = Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap();
     let builder = Builder::new(&app, config);
     (root, builder)
 }

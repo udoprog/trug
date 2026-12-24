@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::class_module::ClassModule;
 use crate::inputs::Inputs;

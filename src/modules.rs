@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 
 use cargo_metadata::{Message, Metadata, MetadataCommand, Package, TargetKind};
 use serde::Deserialize;
+use terrarium_core::Filesystem;
 
 use crate::config::{Module, ModuleBuild};
 use crate::packages::{METADATA_KEY, Query, normalize};
@@ -149,6 +150,10 @@ pub fn target_dir(root: &Path, query: &Query) -> PathBuf {
 
 /// The target directory cargo uses for `manifest`, without resolving its dependencies; `None`
 /// when there is no such file or cargo fails.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "asks cargo, which reads the manifest itself"
+)]
 pub(crate) fn cargo_target_dir(manifest: &Path, stop: &Stop) -> Option<PathBuf> {
     if !manifest.is_file() {
         return None;
@@ -159,6 +164,10 @@ pub(crate) fn cargo_target_dir(manifest: &Path, stop: &Stop) -> Option<PathBuf> 
     Some(metadata.target_directory.into_std_path_buf())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cargo reads and writes the hidden workspace too"
+)]
 impl Workspace {
     pub fn new(root: &Path, target: &Path) -> Self {
         Self {
@@ -366,6 +375,10 @@ impl Workspace {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "for the hidden workspace, which cargo reads and writes too"
+)]
 fn write_if_changed(path: &Path, contents: &[u8]) -> Result<(), Error> {
     if std::fs::read(path).is_ok_and(|old| old == contents) {
         return Ok(());
@@ -677,9 +690,9 @@ pub fn module_metadata(
 
 /// Picks prebuilt or source for `module` (`docs/wasm-modules.md` §1): a path
 /// package always builds from source unless `build = "prebuilt"`.
-pub fn obtain(build: ModuleBuild, module: &Resolved) -> Result<Obtain, Error> {
+pub fn obtain(fs: &Filesystem, build: ModuleBuild, module: &Resolved) -> Result<Obtain, Error> {
     let prebuilt = |wasm: &Path| {
-        if wasm.is_file() {
+        if fs.is_file(wasm) {
             Ok(Obtain::Prebuilt(wasm.to_owned()))
         } else {
             Err(Error::Metadata {

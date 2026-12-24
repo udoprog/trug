@@ -1,3 +1,9 @@
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;

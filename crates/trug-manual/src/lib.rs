@@ -420,4 +420,5 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests may use the disk")]
 mod tests;

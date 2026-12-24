@@ -1,6 +1,12 @@
 //! What `trug build` and `trug clean` do with a `dist` that is not theirs to delete. Each test
 //! works on a project it makes in a temporary directory of its own.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests may use the disk"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

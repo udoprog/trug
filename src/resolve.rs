@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::inputs::{Inputs, normalize};
 

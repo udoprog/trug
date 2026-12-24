@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::inputs::normalize;
 
@@ -532,8 +532,10 @@ impl Config {
     }
 
     /// Loads a `Trug.toml`, strictly as [`Config::parse`] does whatever the file is called.
-    pub fn load(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_owned(), e))?;
+    pub fn load(fs: &Filesystem, path: &Path) -> Result<Self, Error> {
+        let text = fs
+            .read_to_string(path)
+            .map_err(|e| Error::Io(path.to_owned(), e))?;
         Self::parse(&text).map_err(|e| Error::Parse(path.to_owned(), e))
     }
 }

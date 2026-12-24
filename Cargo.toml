@@ -17,6 +17,8 @@ members = ["crates/trug-icons", "crates/trug-include", "crates/trug-manual", "cr
 exclude = [".claude", ".kanban", "target", "tests/fixtures", "tests/modules"]
 
 [lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
@@ -49,7 +51,8 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 tar = { version = "0.4.47", default-features = false }
 terrarium = "0.10.1"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "fs", "macros", "signal", "sync", "time"] }
+terrarium-core = "1.0.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 toml = "1.2.3"
 tracing = "0.1.45"

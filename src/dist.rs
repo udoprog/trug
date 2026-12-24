@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use terrarium::Filesystem;
+use terrarium_core::Filesystem;
 
 use crate::files::{create_dir, discard_lock, is_at, open_lock};
 use crate::inputs::absolute;
@@ -39,7 +39,7 @@ struct Lock {
     id: String,
     /// `None` where files can't be locked: trying to fails for the other builds too, and they
     /// leave these directories alone.
-    _lock: Option<terrarium::Lock>,
+    _lock: Option<terrarium_core::Lock>,
 }
 
 impl Lock {
@@ -125,7 +125,7 @@ fn sweep(fs: &Filesystem, parent: &Path, prefix: &str) -> io::Result<Vec<PathBuf
 /// missing, so that no new build takes the id, and makes its directories, meanwhile. `None` when
 /// there is nothing to lock, it is in use, or there is no telling; `Some(None)` when it was made
 /// here where files can't be locked.
-fn lock_left(fs: &Filesystem, path: &Path, make: bool) -> Option<Option<terrarium::Lock>> {
+fn lock_left(fs: &Filesystem, path: &Path, make: bool) -> Option<Option<terrarium_core::Lock>> {
     // Another build may remove it, and a new one take its place, between any two steps.
     for _ in 0..LOOKS {
         let (file, made) = match open_lock(fs, path) {
