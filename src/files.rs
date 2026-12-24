@@ -44,7 +44,8 @@ pub(crate) fn open_lock(fs: &Filesystem, path: &Path) -> io::Result<File> {
 /// open nothing else gets its identity, so when it was opened before the lock was taken, and is
 /// still there after, the lock is on it.
 pub(crate) fn is_at(fs: &Filesystem, file: &File, path: &Path) -> io::Result<bool> {
-    let there = match fs.metadata(path) {
+    // Opened, as Windows still tells of a file which is being removed, but opens it no more.
+    let there = match open_lock(fs, path).and_then(|file| file.metadata()) {
         Ok(there) => there,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         // Windows keeps the name of a removed file, which can't be opened, until all have

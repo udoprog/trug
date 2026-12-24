@@ -378,15 +378,16 @@ fn look(fs: &Filesystem, real: &Path) -> io::Result<Found> {
     }
 }
 
-/// Whether a directory could not be renamed for what another build, or program, is doing with
-/// it now.
-fn is_passing(error: &io::Error) -> bool {
+/// Whether a file or directory could not be renamed, made or opened for what another build, or
+/// program, is doing with it now.
+pub(crate) fn is_passing(error: &io::Error) -> bool {
     use io::ErrorKind::{AlreadyExists, DirectoryNotEmpty, NotFound, PermissionDenied};
     /// `ERROR_SHARING_VIOLATION`
     const SHARED: i32 = 32;
     match error.kind() {
         AlreadyExists | DirectoryNotEmpty | NotFound => true,
-        // Windows renames no directory while a file in it is open.
+        // Windows renames no directory while a file in it is open, and opens nothing which is
+        // being removed.
         PermissionDenied => cfg!(windows),
         _ => cfg!(windows) && error.raw_os_error() == Some(SHARED),
     }

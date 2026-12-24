@@ -7,11 +7,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use terrarium::{Filesystem, Lock, OpenOptions};
 
-use crate::files::{discard_lock, is_at, open_lock};
+use crate::dist::is_passing;
+use crate::files::{is_at, open_lock};
 
 /// How many outputs of an app are kept: going back to a recent build, or between a debug and a
 /// release one, is fast.
@@ -24,7 +25,7 @@ const LOCK: &str = "lock";
 const USED: &str = "used";
 
 /// How often to try again to lock a file another trug removed meanwhile.
-const ATTEMPTS: usize = 16;
+const ATTEMPTS: u64 = 16;
 
 /// Where the outputs of every app are.
 pub fn dir(target: &Path) -> PathBuf {
@@ -48,31 +49,30 @@ impl Cache {
         let path = dir.join(LOCK);
         let mut lock = None;
         for n in 1..=ATTEMPTS {
+            // `trug clean` may remove any of it between two steps. Windows denies access to what
+            // is being removed until all have closed it, so that gets a moment.
+            let again = |error: &io::Error| {
+                let again = n < ATTEMPTS && is_passing(error);
+                if again {
+                    std::thread::sleep(Duration::from_millis(n));
+                }
+                again
+            };
             match fs.create_dir_all(&dir) {
                 Ok(()) => {}
-                // One of them was removed since it was made, or found there.
-                Err(error)
-                    if n < ATTEMPTS
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
-                        ) =>
-                {
-                    continue;
-                }
+                Err(error) if again(&error) => continue,
                 Err(error) => return Err(error),
             }
             let mut options = OpenOptions::new();
             options.write(true).create(true);
             let file = match fs.open_with(&path, &options) {
                 Ok(file) => file,
-                // Removed since it was made.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if again(&error) => continue,
                 Err(error) => return Err(error),
             };
             let shared = match fs.lock_shared(&path) {
                 Ok(shared) => shared,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if again(&error) => continue,
                 Err(_) => break,
             };
             if is_at(fs, &file, &path)? {
@@ -194,16 +194,17 @@ pub fn clean(fs: &Filesystem, target: &Path) -> io::Result<bool> {
 
 /// The file at `path`, locked, or `None` when a build holds it or that can't be told.
 fn lock_alone(fs: &Filesystem, path: &Path) -> io::Result<Option<Lock>> {
-    let file = open_lock(fs, path)?;
-    let Ok(Some(lock)) = fs.try_lock(path) else {
-        return Ok(None);
-    };
-    if is_at(fs, &file, path)? {
-        return Ok(Some(lock));
+    for _ in 0..ATTEMPTS {
+        let file = open_lock(fs, path)?;
+        let Ok(Some(lock)) = fs.try_lock(path) else {
+            return Ok(None);
+        };
+        if is_at(fs, &file, path)? {
+            return Ok(Some(lock));
+        }
+        // Removed meanwhile, and locking it may have made it again. That one is not removed
+        // here: outputs without a lock are not found to be any trug's.
     }
-    // Locking it may have made it again.
-    drop(lock);
-    discard_lock(fs, path);
     Ok(None)
 }
 
@@ -417,8 +418,17 @@ mod tests {
                     });
                 }
             });
+            // Where a file is only gone once all have closed it, the lock may go after a build has
+            // taken it, and the outputs beside it stay until one makes it again.
+            drop(Cache::open(fs, &target, APP).unwrap());
             clean(fs, &target).unwrap();
-            assert!(!fs.exists(dir(&target)));
+            let left: Vec<_> = fs
+                .read_dir(dir(&target).join(APP))
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
         });
     }
 }

@@ -3806,8 +3806,7 @@ mod tests {
         let plan = Plan::new(fs, &directives, &paths).unwrap();
         assert_eq!(plan.styles.len(), 2);
         // Given packages, not ones found by `cargo metadata`: dep-a with `extra` enabled.
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
-        copy_fixture(fs, &dir);
+        let dir = dep_a_styles(fs);
         let package = crate::StylePackage {
             id: "dep-a".into(),
             name: "dep-a".into(),
@@ -3889,23 +3888,30 @@ mod tests {
 
     const DEP_A: &str = "path+file:///dep-a#1.0.0";
 
-    /// Puts what the directory `dir` holds on this machine at the same place in `fs`.
-    fn copy_fixture(fs: &Filesystem, dir: &Path) {
-        fs.create_dir_all(dir).unwrap();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                copy_fixture(fs, &path);
-            } else {
-                fs.write(&path, std::fs::read(&path).unwrap()).unwrap();
+    /// Copies the styles of the fixture dep-a into `fs`; returns where they are. Not where they
+    /// are on this machine: that may be on a drive which `fs` doesn't have.
+    fn dep_a_styles(fs: &Filesystem) -> PathBuf {
+        fn copy(fs: &Filesystem, from: &Path, to: &Path) {
+            fs.create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let (from, to) = (entry.path(), to.join(entry.file_name()));
+                if from.is_dir() {
+                    copy(fs, &from, &to);
+                } else {
+                    fs.write(to, std::fs::read(from).unwrap()).unwrap();
+                }
             }
         }
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
+        let to = crate::testing::temp(fs, "dep-a");
+        copy(fs, &from, &to);
+        to
     }
 
     /// The fixture's styles, copied into `fs`.
     fn dep_a(fs: &Filesystem, features: &[&str]) -> StylePackage {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dep-a/style");
-        copy_fixture(fs, &dir);
+        let dir = dep_a_styles(fs);
         StylePackage {
             id: DEP_A.into(),
             name: "dep-a".into(),
