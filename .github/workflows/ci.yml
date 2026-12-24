@@ -83,5 +83,5 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: wasm32-unknown-unknown
-    - run: cargo run --release --locked -- check -c site/Trug.toml --locked
-    - run: cargo run --release --locked -- build -c site/Trug.toml --release --locked --public-url /trug/
+    - run: cargo run --release --locked -- check -c site/Trug.toml
+    - run: cargo run --release --locked -- build -c site/Trug.toml --release --public-url /trug/
