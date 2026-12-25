@@ -337,7 +337,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709d5bdb6c5e9d983427bebe3908a4f8eb87334695b0dced97a9721ac697448e"
 dependencies = [
  "reinstallme",
- "trug-module 0.4.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "trug-module 0.4.0",
 ]
 
 [[package]]
@@ -542,25 +542,18 @@ checksum = "9bb3d8bd52d7c0b9afa759094d0c539ccc2f641df916b7861bf002c78d4ed4a0"
 dependencies = [
  "musli",
  "sha2",
- "trug-module 0.4.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "trug-module 0.4.0",
 ]
 
 [[package]]
 name = "trug-manual"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "musli",
  "pulldown-cmark",
  "syntect",
- "trug-module 0.4.0",
+ "trug-module 0.4.1",
  "two-face",
-]
-
-[[package]]
-name = "trug-module"
-version = "0.4.0"
-dependencies = [
- "musli",
 ]
 
 [[package]]
@@ -568,6 +561,13 @@ name = "trug-module"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1492863f9de3b5311837dd474fa76d03cff86a26bbdf5d8441ce8f7b92a099b"
+dependencies = [
+ "musli",
+]
+
+[[package]]
+name = "trug-module"
+version = "0.4.1"
 dependencies = [
  "musli",
 ]
