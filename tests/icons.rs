@@ -79,8 +79,8 @@ fn app(name: &str, entry: &str) -> PathBuf {
 
 fn request(app: &Path) -> BuildRequest {
     BuildRequest {
-        fs: terrarium::Real.into(),
-        config: Config::load(&terrarium::Real.into(), &app.join("Trug.toml")).unwrap(),
+        fs: terrarium::Real::new().into(),
+        config: Config::load(&terrarium::Real::new().into(), &app.join("Trug.toml")).unwrap(),
         root: app.to_owned(),
         query: Query {
             offline: true,

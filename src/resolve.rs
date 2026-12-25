@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn finds_what_sasso_finds() {
         // Sasso only knows this machine's files.
-        let fs = &Filesystem::from(terrarium::Real);
+        let fs = &Filesystem::from(terrarium::Real::new());
         let root = std::env::temp_dir().join(format!("trug-resolve-{}", std::process::id()));
         let style = root.join("Style");
         let containing = CanonicalUrl::new(style.join("app.scss").to_string_lossy());

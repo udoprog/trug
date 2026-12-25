@@ -46,7 +46,7 @@ fn runs_a_module_built_with_trug_module() {
         read: vec!["name.txt".into()],
         env: vec!["HELLO_USER".into()],
     };
-    let sandbox = Sandbox::new(&terrarium::Real.into(), &root, &grants)
+    let sandbox = Sandbox::new(&terrarium::Real::new().into(), &root, &grants)
         .unwrap()
         .with_env_lookup(|name| (name == "HELLO_USER").then(|| "ann".to_string()));
     let runtime = Runtime::new(None).unwrap();
@@ -67,7 +67,7 @@ fn runs_a_module_built_with_trug_module() {
     let error = runtime
         .run(
             &loaded,
-            &Arc::new(Sandbox::new(&terrarium::Real.into(), &root, &grants).unwrap()),
+            &Arc::new(Sandbox::new(&terrarium::Real::new().into(), &root, &grants).unwrap()),
             b"{}",
         )
         .unwrap_err();
@@ -143,7 +143,7 @@ fn manual_sandbox(root: &std::path::Path) -> Sandbox {
         read: vec!["manual/**/*.md".into()],
         env: Vec::new(),
     };
-    Sandbox::new(&terrarium::Real.into(), root, &grants).unwrap()
+    Sandbox::new(&terrarium::Real::new().into(), root, &grants).unwrap()
 }
 
 const MANUAL_INPUT: &[u8] =
@@ -267,7 +267,7 @@ fn trug_manual_reads_pages_with_headers() {
 
     let sandbox = Arc::new(
         Sandbox::new(
-            &terrarium::Real.into(),
+            &terrarium::Real::new().into(),
             &root,
             &Grants {
                 read: vec!["help/**".into(), "icons/**".into()],
@@ -349,7 +349,7 @@ fn trug_manual_ships_images() {
             read: vec!["manual/**/*.md".into(), "images/**".into()],
             env: Vec::new(),
         };
-        Arc::new(Sandbox::new(&terrarium::Real.into(), root, &grants).unwrap())
+        Arc::new(Sandbox::new(&terrarium::Real::new().into(), root, &grants).unwrap())
     };
 
     // Images go to dist whichever way the JSON is delivered.

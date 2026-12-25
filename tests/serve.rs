@@ -15,7 +15,7 @@ use trug::serve::{Site, bind};
 fn start(dist: &std::path::Path) -> (SocketAddr, Site) {
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
     let headers = BTreeMap::from([("Cache-Control".to_string(), "no-cache".to_string())]);
-    let site = Site::new(&terrarium::Real.into(), dist.to_owned(), &headers).unwrap();
+    let site = Site::new(&terrarium::Real::new().into(), dist.to_owned(), &headers).unwrap();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     let serving = site.clone();
@@ -154,7 +154,7 @@ fn caching_defaults_to_no_cache_and_immutable_for_hashed_files() {
     let dir = dist("cache");
     std::fs::write(dir.join("app-0123456789abcdef.js"), "let b;").unwrap();
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir, &BTreeMap::new()).unwrap();
+    let site = Site::new(&terrarium::Real::new().into(), dir, &BTreeMap::new()).unwrap();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     rt.spawn(async move { site.serve(listeners).await });
@@ -189,9 +189,13 @@ fn get_with(addr: SocketAddr, path: &str, headers: &str) -> String {
 fn unchanged_files_are_not_sent_again() {
     let dir = dist("etag");
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir.clone(), &BTreeMap::new())
-        .unwrap()
-        .with_reload();
+    let site = Site::new(
+        &terrarium::Real::new().into(),
+        dir.clone(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .with_reload();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     let serving = site.clone();
@@ -278,7 +282,7 @@ fn serve_headers_override_caching() {
     std::fs::write(dir.join("app-0123456789abcdef.js"), "let b;").unwrap();
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
     let headers = BTreeMap::from([("Cache-Control".to_string(), "no-store".to_string())]);
-    let site = Site::new(&terrarium::Real.into(), dir, &headers).unwrap();
+    let site = Site::new(&terrarium::Real::new().into(), dir, &headers).unwrap();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     rt.spawn(async move { site.serve(listeners).await });
@@ -443,7 +447,7 @@ mod proxy {
         let dir = std::env::temp_dir().join(format!("trug-proxy-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<p>index</p>").unwrap();
-        let site = Site::new(&terrarium::Real.into(), dir, &Default::default())
+        let site = Site::new(&terrarium::Real::new().into(), dir, &Default::default())
             .unwrap()
             .with_proxies(proxies)
             .unwrap()
@@ -1141,9 +1145,13 @@ mod proxy {
 fn reload_events_follow_notify_and_inject_script() {
     let dir = dist("reload");
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir.clone(), &BTreeMap::new())
-        .unwrap()
-        .with_reload();
+    let site = Site::new(
+        &terrarium::Real::new().into(),
+        dir.clone(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .with_reload();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     let serving = site.clone();
@@ -1196,9 +1204,13 @@ fn reload_events_follow_notify_and_inject_script() {
 fn pages_which_connect_after_their_build_was_replaced_are_told() {
     let site = |dir: &std::path::Path| {
         let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-        let site = Site::new(&terrarium::Real.into(), dir.to_owned(), &BTreeMap::new())
-            .unwrap()
-            .with_reload();
+        let site = Site::new(
+            &terrarium::Real::new().into(),
+            dir.to_owned(),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .with_reload();
         let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
         let addr = listeners[0].local_addr().unwrap();
         let serving = site.clone();
@@ -1234,7 +1246,7 @@ fn plain_site_has_no_reload() {
 fn serves_dist_under_the_public_url() {
     let dir = dist("public-url");
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir, &BTreeMap::new())
+    let site = Site::new(&terrarium::Real::new().into(), dir, &BTreeMap::new())
         .unwrap()
         .with_public_url("/app/");
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
@@ -1252,7 +1264,7 @@ fn serves_dist_under_the_public_url() {
 fn build_errors_reach_connected_and_new_pages_until_a_reload() {
     let dir = dist("overlay");
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir, &BTreeMap::new())
+    let site = Site::new(&terrarium::Real::new().into(), dir, &BTreeMap::new())
         .unwrap()
         .with_reload();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
@@ -1316,9 +1328,13 @@ fn a_failed_first_build_serves_pages_that_show_the_error() {
     let dir = std::env::temp_dir().join(format!("trug-serve-nobuild-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
-    let site = Site::new(&terrarium::Real.into(), dir.clone(), &BTreeMap::new())
-        .unwrap()
-        .with_reload();
+    let site = Site::new(
+        &terrarium::Real::new().into(),
+        dir.clone(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .with_reload();
     let listeners = rt.block_on(bind(&["127.0.0.1".to_string()], 0)).unwrap();
     let addr = listeners[0].local_addr().unwrap();
     let serving = site.clone();

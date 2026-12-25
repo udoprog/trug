@@ -27,7 +27,7 @@ pub(crate) fn temp(fs: &Filesystem, name: &str) -> PathBuf {
 pub(crate) fn on_each(name: &str, test: impl Fn(&Filesystem, PathBuf)) {
     let fs = memory();
     test(&fs, temp(&fs, name));
-    let fs = Filesystem::from(Real);
+    let fs = Filesystem::from(Real::new());
     let dir = std::env::temp_dir().join(format!("trug-{name}-{}", std::process::id()));
     let _ = fs.remove_dir_all(&dir);
     fs.create_dir_all(&dir).unwrap();

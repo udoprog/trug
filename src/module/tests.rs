@@ -458,7 +458,7 @@ fn returns<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 #[test]
 fn only_regular_files_are_read() {
     // A pipe is only made on this machine.
-    let fs: &'static Filesystem = Box::leak(Box::new(terrarium::Real.into()));
+    let fs: &'static Filesystem = Box::leak(Box::new(terrarium::Real::new().into()));
     use std::os::unix::ffi::OsStrExt;
 
     let root = std::env::temp_dir().join(format!("trug-module-pipe-{}", std::process::id()));

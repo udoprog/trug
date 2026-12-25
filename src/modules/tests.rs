@@ -213,7 +213,7 @@ fn reads_module_metadata() {
 
 #[test]
 fn prebuilt_or_source_precedence() {
-    let fs = &terrarium::Real.into();
+    let fs = &terrarium::Real::new().into();
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/modules/tiny/prebuilt.wasm");
     let prebuilt: Result<Obtain, String> = Ok(Obtain::Prebuilt(wasm.clone()));
     let build: Result<Obtain, String> = Ok(Obtain::Build);

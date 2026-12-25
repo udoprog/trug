@@ -14,7 +14,7 @@ fn request(source: &str, tag: &str) -> CssRequest {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("app.scss");
     std::fs::write(&entry, source).unwrap();
-    let mut request = CssRequest::new(&terrarium::Real.into(), entry);
+    let mut request = CssRequest::new(&terrarium::Real::new().into(), entry);
     request.query = query("app");
     request
 }
@@ -182,7 +182,7 @@ fn stylesheet_prunes_by_feature() {
 #[test]
 fn app_fixture_stylesheet() {
     let mut request = CssRequest::new(
-        &terrarium::Real.into(),
+        &terrarium::Real::new().into(),
         fixture("app").join("style/app.scss"),
     );
     request.query = query("app");
@@ -313,7 +313,7 @@ fn a_failed_build_reports_the_styles_it_read_before_the_error() {
     )
     .unwrap();
     let request = trug::build::BuildRequest {
-        fs: terrarium::Real.into(),
+        fs: terrarium::Real::new().into(),
         config: trug::config::Config::default(),
         root: dir.clone(),
         query: query("app"),
@@ -344,7 +344,10 @@ fn a_failed_build_reports_the_styles_it_read_before_the_error() {
 /// than w 2.0.0: each package's `pkg:x` is the one it depends on.
 #[test]
 fn each_package_gets_the_version_it_depends_on() {
-    let mut request = CssRequest::new(&terrarium::Real.into(), fixture("two/app/style/app.scss"));
+    let mut request = CssRequest::new(
+        &terrarium::Real::new().into(),
+        fixture("two/app/style/app.scss"),
+    );
     request.query = query("two/app");
     let css = trug::build_css(&request).unwrap();
     assert!(css.contains(".mid-a {\n  x: \"1.0.0\";"), "{css}");
@@ -359,7 +362,7 @@ fn a_tie_from_the_app_is_an_error() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("app.scss");
     std::fs::write(&entry, "@use \"pkg:x\" as x;").unwrap();
-    let mut request = CssRequest::new(&terrarium::Real.into(), entry);
+    let mut request = CssRequest::new(&terrarium::Real::new().into(), entry);
     request.query = query("two/app");
     let error = trug::build_css(&request).unwrap_err().to_string();
     assert!(error.contains("x 1.0.0 and x 2.0.0"), "{error}");

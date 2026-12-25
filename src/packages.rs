@@ -759,7 +759,7 @@ mod tests {
         let dir = dir.trim_matches('"');
         let json = std::fs::read_to_string(two().join("metadata.json")).unwrap();
         let metadata = serde_json::from_str(&json.replace("{two}", dir)).unwrap();
-        style_packages(&terrarium::Real.into(), &metadata).unwrap()
+        style_packages(&terrarium::Real::new().into(), &metadata).unwrap()
     }
 
     fn by<'a>(packages: &'a Packages, name: &str, version: &str) -> &'a StylePackage {

@@ -259,7 +259,11 @@ impl From<CargoArgs> for Query {
 }
 
 fn main() -> ExitCode {
-    let fs = &Filesystem::from(Real);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "`main` makes the filesystem everything else is given"
+    )]
+    let fs = &Filesystem::from(Real::new());
     let cli = Cli::parse();
     let options = term::Options::stderr(&cli.flags);
     let (format, name) = match &cli.command {

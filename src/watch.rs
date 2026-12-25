@@ -1321,7 +1321,7 @@ mod tests {
         }
         write(&dep.join(".git/info/exclude"), "/.kanban/slots/\n");
         let mut inputs = Inputs::new();
-        inputs.add_package(&terrarium::Real.into(), &dep, &[]);
+        inputs.add_package(&terrarium::Real::new().into(), &dep, &[]);
         let handle = WatchHandle::default();
         handle.add_inputs(&inputs);
         let watched = handle.watched.lock().unwrap();
@@ -1417,7 +1417,7 @@ mod tests {
             Some(&root.join("dist")),
         )
         .unwrap()
-        .with_gitignore(&terrarium::Real.into(), true);
+        .with_gitignore(&terrarium::Real::new().into(), true);
         let watch = config::Watch {
             watch: Some(vec![".".into(), "../shared".into(), "style".into()]),
             ignore: [
@@ -1483,7 +1483,7 @@ mod tests {
                 paths: vec![dir.clone()],
                 ignore: Ignore::new(&dir, &[], vec![dir.join(".git")], None)
                     .unwrap()
-                    .with_gitignore(&terrarium::Real.into(), true),
+                    .with_gitignore(&terrarium::Real::new().into(), true),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),
@@ -1920,7 +1920,7 @@ mod tests {
         inputs.files.insert(dir.join("outside.css"));
         handle.add_inputs(&inputs);
         prepared.built(
-            &terrarium::Real.into(),
+            &terrarium::Real::new().into(),
             ["app/a.css", "app/same.css", "outside.css"]
                 .map(|p| dir.join(p))
                 .into(),
@@ -2061,7 +2061,7 @@ mod tests {
                 paths: vec![dir.clone()],
                 ignore: Ignore::new(&dir, &[], vec![dir.join("target"), dir.join(".git")], None)
                     .unwrap()
-                    .with_gitignore(&terrarium::Real.into(), true),
+                    .with_gitignore(&terrarium::Real::new().into(), true),
                 debounce: Duration::from_millis(50),
                 reporter: Reporter::default(),
                 handle: handle.clone(),

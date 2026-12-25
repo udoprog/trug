@@ -51,7 +51,7 @@ fn write_config(root: &Path, modules: &[&str]) {
 }
 
 fn config(root: &Path) -> Config {
-    Config::load(&terrarium::Real.into(), &root.join("Trug.toml")).unwrap()
+    Config::load(&terrarium::Real::new().into(), &root.join("Trug.toml")).unwrap()
 }
 
 fn offline(locked: bool) -> Query {
@@ -158,7 +158,7 @@ fn builds_a_path_module_from_source() {
     };
     // A path package ignores its prebuilt file unless asked for it.
     assert_eq!(
-        obtain(&terrarium::Real.into(), ModuleBuild::Auto, tiny).unwrap(),
+        obtain(&terrarium::Real::new().into(), ModuleBuild::Auto, tiny).unwrap(),
         Obtain::Build
     );
     let wasm = workspace.build(tiny, &offline(true), None, true).unwrap();
@@ -168,7 +168,7 @@ fn builds_a_path_module_from_source() {
     let loaded = runtime
         .load(&tiny.name, &std::fs::read(&wasm).unwrap())
         .unwrap();
-    let sandbox = Sandbox::new(&terrarium::Real.into(), &root, &Grants::default()).unwrap();
+    let sandbox = Sandbox::new(&terrarium::Real::new().into(), &root, &Grants::default()).unwrap();
     let outcome = runtime
         .run(&loaded, &Arc::new(sandbox), br#"{"config":{}}"#)
         .unwrap();
