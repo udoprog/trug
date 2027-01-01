@@ -252,25 +252,30 @@ crate has no dependencies.
 
 ## With sockel
 
-The `sockel-core026` feature makes a [`Manual`] a manual for the `Manual`
-component of [sockel](https://docs.rs/sockel) 0.26. It implements
-sockel-core's `ManualSource`, so the included manual goes straight into
-the component:
+The `sockel` feature makes a [`Manual`] a manual for the `Manual` component of
+[sockel](https://udoprog.github.io/sockel/), by implementing sockel-core's
+`ManualSource`. With [sockel-yew023](https://docs.rs/sockel-yew023), turn on
+`yew023` as well, and the included manual goes straight into the component:
 
 ```toml
-trug-manual = { version = "0.4", default-features = false, features = ["sockel-core026"] }
+trug-manual = { version = "0.4", default-features = false, features = ["sockel", "yew023"] }
 ```
 
 ```rust
-html! { <sockel::Manual manual={trug_manual::include!()} {route} /> }
+html! { <sockel_yew023::Manual manual={trug_manual::include!()} {route} /> }
 ```
 
 The `manual` prop also takes an owned `Manual`, such as one from
-`fetch`, an `Rc<Manual>`, or an `Option` of an `Rc` or a `&'static` one
+`fetch`, an `Arc<Manual>`, or an `Option` of an `Arc` or a `&'static` one
 for a manual still loading.
 
-For sockel 0.24, use the `sockel-core024` feature instead. Each feature is
-named for the sockel-core it implements, so both can be enabled together.
+[sockel-leptos08](https://docs.rs/sockel-leptos08) needs the `sockel` feature
+alone, and takes the same manuals as a `ManualRef`:
+
+```rust
+let manual = sockel_leptos08::ManualRef::from(trug_manual::include!());
+view! { <sockel_leptos08::Manual manual=manual route=route /> }
+```
 
 [`Manual`]: https://docs.rs/trug-manual/latest/trug_manual/struct.Manual.html
 [`include!`]: https://docs.rs/trug-manual/latest/trug_manual/macro.include.html

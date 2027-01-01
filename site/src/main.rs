@@ -14,7 +14,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
-use sockel::{BrandLogo, Cluster, Gap, Justify};
+use sockel_yew023::{BrandLogo, Cluster, Gap, Justify};
 
 use manual::ManualPage;
 use route::Route;

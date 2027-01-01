@@ -14,8 +14,8 @@ config = { name = "trug", repo = "udoprog/trug", platforms = ["x86_64-linux", "a
 [[module]]
 package = "trug-icons"
 version = "0.2"
-read = ["pkg:sockel/brands/github/*.svg"]
-config = { sets = { "sockel:github" = ["github-invertocat-black", "github-invertocat-white"] } }
+read = ["pkg:sockel-style/brands/github/*.svg"]
+config = { sets = { "sockel-style:github" = ["github-invertocat-black", "github-invertocat-white"] } }
 
 [[module]]
 package = "trug-manual"

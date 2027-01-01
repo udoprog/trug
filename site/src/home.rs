@@ -1,7 +1,7 @@
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use yew::prelude::*;
 
-use sockel::{
+use sockel_yew023::{
     Button, ButtonVariant, Card, CardGrid, Cluster, CodeSnippet, Gap, GridSize, Inset, SectionHead,
     Stack,
 };
@@ -89,7 +89,7 @@ struct CommandProps {
 fn Command(props: &CommandProps) -> Html {
     html! {
         <Cluster nowrap=true class={class::MEASURE}>
-            <CodeSnippet code={props.text.clone()} class={classes!(class::TERMINAL, sockel::class::GROW)} />
+            <CodeSnippet code={props.text.clone()} class={classes!(class::TERMINAL, sockel_yew023::class::GROW)} />
             <CopyButton text={props.text.clone()} />
         </Cluster>
     }

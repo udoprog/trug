@@ -16,7 +16,7 @@ pub struct ManualProps {
 pub fn ManualPage(props: &ManualProps) -> Html {
     html! {
         <main class={class::MANUAL}>
-            <sockel::Manual manual={props.manual} route={props.route.clone()} />
+            <sockel_yew023::Manual manual={props.manual} route={props.route.clone()} />
         </main>
     }
 }
