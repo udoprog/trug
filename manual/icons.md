@@ -153,8 +153,8 @@ grants the module the crate's folder with a `pkg:` read grant:
 [[module]]
 package = "trug-icons"
 version = "0.2"
-read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
-config = { sets = { sockel = ["x-mark", "chevron-*"] } }
+read = ["icons/*.svg", "pkg:sockel-style/icons/*.svg"]
+config = { sets = { sockel-style = ["x-mark", "chevron-*"] } }
 ```
 
 Only the icons a pattern matches are bundled and become variants, so the app
@@ -163,7 +163,7 @@ own icons in the one `Icon` enum, and their doc comments name where they came
 from:
 
 ```rust
-    /// `pkg:sockel/icons/chevron-down.svg`
+    /// `pkg:sockel-style/icons/chevron-down.svg`
     ChevronDown,
 ```
 
@@ -209,14 +209,14 @@ and grants nothing for an `icons` folder. If it does have one, grant it with
 [[module]]
 package = "trug-icons"
 version = "0.2"
-read = ["pkg:sockel/icons/*.svg", "pkg:sockel/brands/github/*.svg"]
-config = { sets = { sockel = ["x-mark"], "sockel:github" = ["github-*"] } }
+read = ["pkg:sockel-style/icons/*.svg", "pkg:sockel-style/brands/github/*.svg"]
+config = { sets = { sockel-style = ["x-mark"], "sockel-style:github" = ["github-*"] } }
 ```
 
 - A named set follows the same rules as the `icons` set: only `.svg` files
   directly in its folder are read, so a README can sit beside them.
 - A set the crate does not ship fails the build, listing the sets it does.
-- Errors and warnings name the set as it is keyed (`set sockel:github: ...`).
+- Errors and warnings name the set as it is keyed (`set sockel-style:github: ...`).
 
 ## Configuration
 
@@ -227,7 +227,7 @@ Everything is optional:
 dir = "icons"         # the project's icon folder
 out = "icons"         # where the files go in dist
 dynamic = ["flag-*"]  # the icons Icon::from_name knows
-sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
+sets = { sockel-style = ["x-mark", "chevron-*"] }  # icons taken from other crates
 ```
 
 | Key | Default | Meaning |

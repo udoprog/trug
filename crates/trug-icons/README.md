@@ -21,13 +21,13 @@ guide.
 [[module]]
 package = "trug-icons"
 version = "0.2"
-read = ["icons/*.svg", "pkg:sockel/icons/*.svg"]
+read = ["icons/*.svg", "pkg:sockel-style/icons/*.svg"]
 
 [module.config]
 dir = "icons"           # the project's icon folder; "icons" by default
 out = "icons"           # where they go in dist, below the entry's `dir`
 dynamic = ["flag-*"]    # icons the app looks up by name at runtime
-sets = { sockel = ["x-mark", "chevron-*"] }  # icons taken from other crates
+sets = { sockel-style = ["x-mark", "chevron-*"] }  # icons taken from other crates
 ```
 
 A crate ships a set by naming its icon folder in its `Cargo.toml`, and
@@ -43,7 +43,7 @@ github = "brands/github"
 
 The app keys `sets` by the crate's name for its `icons` set, and by
 `"<crate>:<set>"` for a named one, such as
-`sets = { sockel = ["x-mark"], "sockel:github" = ["github-*"] }`. A set is
+`sets = { sockel-style = ["x-mark"], "sockel-style:github" = ["github-*"] }`. A set is
 read through a `pkg:<crate>/<folder>/*.svg` read grant on the crate as the
 app's dependency graph has it, only the `.svg` files directly in its folder,
 and only the stems its filter matches are bundled. A crate the graph lacks

@@ -54,8 +54,8 @@ env = ["SITE_URL"]
 ```
 
 A grant can also reach into a crate of the app's dependency graph:
-`read = ["pkg:sockel/icons/*.svg"]` lets the module read
-`pkg:sockel/icons/x-mark.svg`, relative to that crate's directory. A crate the
+`read = ["pkg:sockel-style/icons/*.svg"]` lets the module read
+`pkg:sockel-style/icons/x-mark.svg`, relative to that crate's directory. A crate the
 graph lacks, such as an optional dependency turned off, reads as a missing
 folder rather than an error. This needs a module built for ABI 1.2.
 
